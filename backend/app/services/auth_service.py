@@ -41,7 +41,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_db
-from app.mcp.tools import normalize_requested_scopes
+from app.mcp.tools import expand_effective_scopes, normalize_requested_scopes
 from app.services.github_service import GitHubService
 
 logger = logging.getLogger(__name__)
@@ -105,6 +105,33 @@ async def _identity_for_login(db: AsyncSession, login: str, github_id: int | Non
         return None
     row = await _one_or_first(db, select(User.github_id).where(User.login == norm))
     return int(row) if row is not None else None
+
+
+async def _identity_for_roster_mutation(
+    db: AsyncSession,
+    login: str,
+    github_id: int | None = None,
+) -> int | None:
+    """Resolve the immutable identity targeted by a roster operation.
+
+    A renamed member keeps their old login as the AccessRoster/BlockedUser primary
+    key while their User row carries the new login. Admin UIs still address the row
+    by that old key, so when the User lookup misses, fall back to the github_id
+    pinned on the existing ledger row.
+    """
+    if github_id is not None:
+        return int(github_id)
+    norm = str(login or "").strip().lower()
+    gh_id = await _identity_for_login(db, norm, None)
+    if gh_id is not None:
+        return gh_id
+    if not norm:
+        return None
+    for model in (AccessRoster, BlockedUser):
+        row = await db.get(model, norm)
+        if row is not None and getattr(row, "github_id", None) is not None:
+            return int(row.github_id)
+    return None
 
 
 async def _find_identity_row(
@@ -300,6 +327,29 @@ async def upsert_github_user(db: AsyncSession, profile: dict[str, Any]) -> User:
                     f"login '{login}' is already bound to github_id {existing_gh_id}"
                 )
             user.github_id = int(gh_id)
+        if gh_id is not None and user.login != login:
+            conflict = await _one_or_first(
+                db,
+                select(User).where(User.login == login, User.id != user.id),
+            )
+            if conflict is not None:
+                await record_audit(
+                    db,
+                    actor=login,
+                    actor_tier="",
+                    category="rbac",
+                    action="github_login_conflict",
+                    target=login,
+                    detail={
+                        "session_github_id": int(gh_id),
+                        "conflicting_user_id": int(conflict.id) if conflict.id is not None else 0,
+                        "conflicting_github_id": int(conflict.github_id) if conflict.github_id is not None else None,
+                    },
+                    commit=True,
+                )
+                raise GitHubIdentityConflictError(
+                    f"login '{login}' is already used by another user account"
+                )
         user.login = login
         user.display_name = str(profile.get("name") or user.display_name or login)[:160]
         user.avatar_url = str(profile.get("avatar_url") or user.avatar_url or "")[:512]
@@ -445,7 +495,7 @@ async def mutate_roster(
         return False, "cannot_modify_owner"
 
     clean_note = str(note or "").strip()[:200]
-    gh_id = await _identity_for_login(db, norm, github_id)
+    gh_id = await _identity_for_roster_mutation(db, norm, github_id)
     existing = await _find_identity_row(db, AccessRoster, norm, gh_id)
     prev_tier = existing.tier if existing else ""
     tier_downgraded = False
@@ -474,7 +524,9 @@ async def mutate_roster(
                 )
             )
         else:
-            existing.login = norm
+            # Keep the existing primary key stable: renamed members are addressed
+            # through their pinned github_id while admin snapshots still carry the
+            # original login key.
             existing.tier = target_tier
             existing.added_by = actor
             if gh_id is not None:
@@ -845,9 +897,9 @@ async def get_roster_snapshot(db: AsyncSession, settings: Settings) -> dict[str,
     roster_rows = (await db.execute(select(AccessRoster))).scalars().all()
     blocked_rows = (await db.execute(select(BlockedUser).order_by(BlockedUser.login))).scalars().all()
     cand_rows = (await db.execute(select(GitHubCandidate).order_by(desc(GitHubCandidate.contributions)))).scalars().all()
-    users_by_login = {
-        u.login: u for u in (await db.execute(select(User))).scalars().all()
-    }
+    users = (await db.execute(select(User))).scalars().all()
+    users_by_login = {u.login: u for u in users}
+    users_by_ghid = {int(u.github_id): u for u in users if u.github_id is not None}
     audit_rows = (
         await db.execute(
             select(AuditLog).where(AuditLog.category == "rbac").order_by(desc(AuditLog.id)).limit(40)
@@ -855,48 +907,86 @@ async def get_roster_snapshot(db: AsyncSession, settings: Settings) -> dict[str,
     ).scalars().all()
 
     owners = sorted(settings.normalized_owners)
-    approved_set = {r.login for r in roster_rows} | set(owners)
-    blocked_set = {b.login for b in blocked_rows}
+    approved_logins = {r.login for r in roster_rows} | set(owners)
+    blocked_logins_set = {b.login for b in blocked_rows}
+    approved_ids = {int(r.github_id) for r in roster_rows if r.github_id is not None}
+    blocked_ids = {int(b.github_id) for b in blocked_rows if b.github_id is not None}
+    for owner_login in owners:
+        owner_user = users_by_login.get(owner_login)
+        if owner_user is not None and owner_user.github_id is not None:
+            approved_ids.add(int(owner_user.github_id))
 
     now = utcnow()
     tok_rows = (
         await db.execute(select(McpToken).where(McpToken.revoked_at.is_(None)))
     ).scalars().all()
-    active_tok_counts: dict[str, int] = {}
+    tok_gh_counts: dict[int, int] = {}
+    tok_login_counts: dict[str, int] = {}
     for tk in tok_rows:
         if tk.is_disabled:
             continue
         if tk.expires_at is not None:
-            exp = tk.expires_at.replace(tzinfo=now.tzinfo) if tk.expires_at.tzinfo is None else tk.expires_at
+            exp = _as_utc(tk.expires_at)
             if exp <= now:
                 continue
-        active_tok_counts[tk.login] = active_tok_counts.get(tk.login, 0) + 1
+        if tk.github_id is not None:
+            gid = int(tk.github_id)
+            tok_gh_counts[gid] = tok_gh_counts.get(gid, 0) + 1
+        else:
+            tok_login_counts[tk.login] = tok_login_counts.get(tk.login, 0) + 1
+
+    def _active_token_count(login: str, gh_id: int | None) -> int:
+        if gh_id is not None:
+            by_gh = tok_gh_counts.get(gh_id, 0)
+            if by_gh:
+                return by_gh
+        return tok_login_counts.get(login, 0)
 
     members = []
     for r in sorted(roster_rows, key=lambda x: (-tier_rank(x.tier), x.login)):
         meta = tier_meta(r.tier)
-        u = users_by_login.get(r.login)
+        r_gh_id = int(r.github_id) if r.github_id is not None else None
+        u = users_by_ghid.get(r_gh_id) if r_gh_id is not None else None
+        if u is None:
+            u = users_by_login.get(r.login)
         members.append({
             "login": r.login,
             "tier": r.tier,
             "tier_rank": meta["rank"],
             "tier_code": meta["code"],
             "tier_label": meta["label"],
-            "added_at": int(r.created_at.timestamp()),
-            "updated_at": int(r.updated_at.timestamp()),
+            "added_at": int(_as_utc(r.created_at).timestamp()),
+            "updated_at": int(_as_utc(r.updated_at).timestamp()),
             "added_by": r.added_by,
             "note": r.note,
             "avatar_url": u.avatar_url if u else "",
-            "last_login_at": int(u.last_login_at.timestamp()) if (u and u.last_login_at) else 0,
-            "active_token_count": active_tok_counts.get(r.login, 0),
+            "last_login_at": int(_as_utc(u.last_login_at).timestamp()) if (u and u.last_login_at) else 0,
+            "active_token_count": _active_token_count(r.login, r_gh_id),
         })
 
     candidates = []
     synced_at = 0
+    seen_candidates: set[tuple[str, Any]] = set()
     for c in cand_rows:
-        synced_at = max(synced_at, int(c.synced_at.timestamp()))
-        if c.login in approved_set or c.login in blocked_set:
+        synced_at = max(synced_at, int(_as_utc(c.synced_at).timestamp()))
+        c_gh_id = int(c.github_id) if c.github_id is not None else None
+        if c_gh_id is None:
+            cu = users_by_login.get(c.login)
+            if cu is not None and cu.github_id is not None:
+                c_gh_id = int(cu.github_id)
+        if c_gh_id is not None:
+            key: tuple[str, Any] = ("gh", c_gh_id)
+        else:
+            key = ("login", c.login)
+        if key in seen_candidates:
             continue
+        if c.login in approved_logins or c.login in blocked_logins_set:
+            continue
+        if c_gh_id is not None and (c_gh_id in approved_ids or c_gh_id in blocked_ids):
+            # Renamed member: roster/blocked row keeps the old login key, but the
+            # candidate carries the same GitHub identity under the new login.
+            continue
+        seen_candidates.add(key)
         sources = []
         if c.is_collaborator:
             sources.append("collaborator")
@@ -935,7 +1025,7 @@ async def get_roster_snapshot(db: AsyncSession, settings: Settings) -> dict[str,
         "audit_log": [
             {
                 "id": a.id,
-                "ts": int(a.ts.timestamp()),
+                "ts": int(_as_utc(a.ts).timestamp()),
                 "actor": a.actor,
                 "action": a.action,
                 "target": a.target,
@@ -945,7 +1035,6 @@ async def get_roster_snapshot(db: AsyncSession, settings: Settings) -> dict[str,
         ],
         "synced_at": synced_at,
     }
-
 
 async def get_mcp_policy(db: AsyncSession) -> dict[str, Any]:
     row = await db.get(CatalogOverride, ("mcp_policy", "settings"))
@@ -1018,10 +1107,10 @@ def _token_dict(t: McpToken, *, raw_secret: str | None = None, now=None) -> dict
         "admin_locked": bool(getattr(t, "admin_locked", False)),
         "call_count": int(t.call_count or 0),
         "last_tool": str(t.last_tool or ""),
-        "created_at": int(t.created_at.timestamp()),
-        "last_used_at": int(t.last_used_at.timestamp()) if t.last_used_at else 0,
-        "expires_at": int(t.expires_at.timestamp()) if t.expires_at else 0,
-        "revoked_at": int(t.revoked_at.timestamp()) if t.revoked_at else 0,
+        "created_at": int(_as_utc(t.created_at).timestamp()),
+        "last_used_at": int(_as_utc(t.last_used_at).timestamp()) if t.last_used_at else 0,
+        "expires_at": int(_as_utc(t.expires_at).timestamp()) if t.expires_at else 0,
+        "revoked_at": int(_as_utc(t.revoked_at).timestamp()) if t.revoked_at else 0,
         "status": _token_status(t, now=now),
     }
     if raw_secret is not None:
@@ -1171,11 +1260,16 @@ async def update_mcp_token(
         norm_scopes = normalize_requested_scopes(scopes, rank=owner_rank)
         if not norm_scopes:
             return False, "no_valid_scopes_for_tier", {}
-        if not is_owner and rec.admin_locked and not set(norm_scopes) <= set(rec.scopes or []):
-            # Scopes are always re-normalized against the member's live tier, so a
-            # demotion cannot keep elevated scopes. An Owner-set ceiling is enforced
-            # by `admin_locked`: the member may narrow further but never widen.
-            return False, "admin_locked", {}
+        if not is_owner and rec.admin_locked:
+            # Compare canonical effective scopes: legacy migrated tokens store
+            # ["read"], which must expand to the same scopes as new canonical ids
+            # before checking that the member only narrows.
+            stored_eff = expand_effective_scopes(list(rec.scopes or []), owner_rank)
+            if not set(norm_scopes) <= stored_eff:
+                # Scopes are always re-normalized against the member's live tier, so a
+                # demotion cannot keep elevated scopes. An Owner-set ceiling is enforced
+                # by `admin_locked`: the member may narrow further but never widen.
+                return False, "admin_locked", {}
         rec.scopes = norm_scopes
         changes["scopes"] = norm_scopes
 
@@ -1249,10 +1343,10 @@ async def rotate_mcp_token(
     if not ok_owner:
         return False, "access_revoked", {}
 
-    old_rec.revoked_at = now
-    norm_scopes = normalize_requested_scopes(list(old_rec.scopes or ["telemetry:read"]), rank=tier_rank(owner_tier))
+    norm_scopes = normalize_requested_scopes(list(old_rec.scopes or []), rank=tier_rank(owner_tier))
     if not norm_scopes:
-        norm_scopes = normalize_requested_scopes(None, rank=tier_rank(owner_tier))
+        return False, "no_valid_scopes_for_tier", {}
+    old_rec.revoked_at = now
 
     raw_secret = f"mpt_{secrets.token_hex(24)}"
     h = sha256_hex(raw_secret)
@@ -1473,8 +1567,8 @@ def _req_dict(r: AccessRequest) -> dict[str, Any]:
         "status": r.status,
         "reviewed_by": r.reviewed_by,
         "review_note": r.review_note,
-        "created_at": int(r.created_at.timestamp()),
-        "reviewed_at": int(r.reviewed_at.timestamp()) if r.reviewed_at else 0,
+        "created_at": int(_as_utc(r.created_at).timestamp()),
+        "reviewed_at": int(_as_utc(r.reviewed_at).timestamp()) if r.reviewed_at else 0,
     }
 
 
@@ -1671,10 +1765,11 @@ async def get_mcp_user(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    auth_hdr = request.headers.get("Authorization", "")
-    if not auth_hdr.startswith("Bearer "):
+    auth_hdr = request.headers.get("Authorization", "").strip()
+    scheme, _, rest = auth_hdr.partition(" ")
+    if scheme.lower() != "bearer" or not rest.strip():
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
-    raw_tok = auth_hdr[7:].strip()
+    raw_tok = rest.strip()
     verified = await verify_mcp_bearer_token(db, raw_tok)
     if verified is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_or_revoked_mcp_token")
@@ -1694,6 +1789,9 @@ async def get_mcp_user(
     # a downgrade must immediately pare back scopes that the new rank cannot hold.
     live_rank = int(ctx["tier_rank"])
     narrowed = normalize_requested_scopes(list(scopes or []), rank=live_rank)
-    ctx["token_scopes"] = narrowed or ["telemetry:read"]
+    # Fail closed: if the member's live tier can no longer hold any scope this
+    # token was granted, keep the narrowed (possibly empty) set. Falling back to
+    # ["telemetry:read"] here would silently grant a scope the token never had.
+    ctx["token_scopes"] = narrowed
     ctx["scopes_narrowed"] = set(narrowed) != set(scopes or [])
     return ctx

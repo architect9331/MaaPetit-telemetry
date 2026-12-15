@@ -6,9 +6,9 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 import logging
-import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -43,8 +43,11 @@ _HEAVY_PATH_RE = re.compile(
     r"diff"
     r"|samples/export"
     r"|bundles/download"
+    r"|admin/sync"
+    r"|feedback/attachment(?:/[^/]+){1,2}"
     r"|datasets/[^/]+/export"
     r"|datasets/[^/]+/auto-split"
+    r"|datasets/[^/]+/releases"
     r"|datasets/[^/]+/releases/[^/]+/download"
     r")/?$"
 )
@@ -57,29 +60,148 @@ DEFAULT_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
 def _docs_enabled(cfg: Settings) -> bool:
-    """Expose /docs + /openapi.json only outside production-like deployments.
-
-    `Settings` is owned by another lane and has no docs switch yet, so the flag is
-    read defensively: an explicit `enable_docs` attribute wins, then `MP_ENABLE_DOCS`,
-    and the fallback hides the docs on an HTTPS (production) public origin.
-    """
-    explicit = getattr(cfg, "enable_docs", None)
-    if isinstance(explicit, bool):
-        return explicit
-    raw = os.environ.get("MP_ENABLE_DOCS", "").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    return not str(getattr(cfg, "normalized_origin", "")).startswith("https://")
+    """Expose /docs + /openapi.json only outside production-like deployments."""
+    if cfg.enable_docs is not None:
+        return bool(cfg.enable_docs)
+    return not str(cfg.normalized_origin).startswith("https://")
 
 
-def _heavy_concurrency_limit() -> int:
-    raw = os.environ.get("MP_HEAVY_CONCURRENCY", "").strip()
+def _heavy_concurrency_limit(cfg: Settings) -> int:
     try:
-        return max(1, min(16, int(raw))) if raw else 2
-    except ValueError:
+        return max(1, min(16, int(cfg.heavy_concurrency)))
+    except (TypeError, ValueError):
         return 2
+
+
+_SCHEDULER_ADVISORY_KEY = 0x4D505359  # "MPSY"
+
+
+async def _try_scheduler_lock(engine: Any) -> Any:
+    """Single-flight guard so multiple API replicas do not duplicate scheduled syncs.
+
+    On PostgreSQL a session-level advisory lock serializes ticks across workers;
+    SQLite deployments are single-process and need no cross-process lock.
+    """
+    dialect = str(getattr(getattr(engine, "dialect", None), "name", "") or "")
+    if dialect != "postgresql":
+        return True
+    from sqlalchemy import text
+
+    conn = None
+    try:
+        # Session-level advisory locks are independent of transactions; use an
+        # AUTOCOMMIT connection so we do not hold an idle-in-transaction snapshot
+        # open for the whole sync tick.
+        lock_engine = engine.execution_options(isolation_level="AUTOCOMMIT")
+        conn = await lock_engine.connect()
+        got = await conn.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": _SCHEDULER_ADVISORY_KEY}
+        )
+        if not got:
+            await conn.close()
+            return False
+        return conn
+    except Exception as exc:
+        logger.warning("scheduler_lock_unavailable: %s", exc)
+        if conn is not None:
+            with suppress(BaseException):
+                await conn.close()
+        return False
+
+
+async def _release_scheduler_lock(lock: Any) -> None:
+    if lock is True or lock is False or lock is None:
+        return
+    from sqlalchemy import text
+
+    try:
+        with suppress(BaseException):
+            await lock.execute(
+                text("SELECT pg_advisory_unlock(:key)"), {"key": _SCHEDULER_ADVISORY_KEY}
+            )
+    finally:
+        with suppress(BaseException):
+            await lock.close()
+
+
+async def _run_scheduler_tick(
+    app: FastAPI,
+    cfg: Settings,
+    http_client: httpx.AsyncClient,
+    *,
+    sync_data: bool,
+    sync_releases: bool,
+) -> None:
+    # Imported lazily so module import order stays simple.
+    from app.services.dataset_service import sync_samples_dir
+    from app.services.telemetry_service import ingest_telemetry_dir
+
+    session_factory = app.state.session_factory
+    if sync_data:
+        try:
+            async with session_factory() as db:
+                res = await ingest_telemetry_dir(db, cfg)
+            logger.info("auto_ingest_telemetry: %s", res)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("auto_ingest_telemetry_failed")
+        try:
+            async with session_factory() as db:
+                res = await sync_samples_dir(db, cfg)
+            logger.info("auto_sync_samples: %s", res)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("auto_sync_samples_failed")
+    if sync_releases:
+        try:
+            async with session_factory() as db:
+                res = await GitHubService(cfg, http_client=http_client).sync_official_releases(db)
+            logger.info("auto_sync_official_releases: %s", res)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("auto_sync_official_releases_failed")
+
+
+async def _auto_sync_loop(
+    app: FastAPI,
+    cfg: Settings,
+    http_client: httpx.AsyncClient,
+) -> None:
+    data_interval = max(1, int(cfg.auto_sync_interval_minutes)) * 60
+    release_interval = max(1, int(cfg.auto_release_sync_minutes)) * 60
+    next_data = time.monotonic() + data_interval
+    next_release = time.monotonic() + release_interval
+    while True:
+        now = time.monotonic()
+        delay = min(next_data, next_release) - now
+        await asyncio.sleep(max(1.0, delay))
+        now = time.monotonic()
+        sync_data = now >= next_data
+        sync_releases = now >= next_release
+        if sync_data:
+            next_data = now + data_interval
+        if sync_releases:
+            next_release = now + release_interval
+        lock = await _try_scheduler_lock(app.state.engine)
+        if lock is False or lock is None:
+            continue
+        try:
+            await _run_scheduler_tick(
+                app,
+                cfg,
+                http_client,
+                sync_data=sync_data,
+                sync_releases=sync_releases,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("auto_sync_tick_failed")
+        finally:
+            await _release_scheduler_lock(lock)
 
 
 class SecurityHeadersMiddleware:
@@ -94,6 +216,13 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = str(scope.get("path") or "")
+        is_api = path == "/api" or path.startswith("/api/")
+        api_extra = [
+            (b"cache-control", "Cache-Control", "no-store"),
+            (b"x-robots-tag", "X-Robots-Tag", "noindex, nofollow"),
+        ]
+
         async def _send(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers") or [])
@@ -101,6 +230,10 @@ class SecurityHeadersMiddleware:
                 for lower, name, value in self._extra:
                     if lower not in present:
                         headers.append((name.encode("latin-1"), value.encode("latin-1")))
+                if is_api:
+                    for lower, name, value in api_extra:
+                        if lower not in present:
+                            headers.append((name.encode("latin-1"), value.encode("latin-1")))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -186,7 +319,7 @@ def create_app(
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.settings = cfg
-        app.state.heavy_sem = asyncio.Semaphore(_heavy_concurrency_limit())
+        app.state.heavy_sem = asyncio.Semaphore(_heavy_concurrency_limit(cfg))
 
         # One shared upstream client for GitHub / GlitchTip / Feedback instead of a new
         # connection pool per request (tests inject their own mock transport client).
@@ -209,9 +342,20 @@ def create_app(
         except Exception as exc:
             logger.warning("seed_official_releases_failed: %s", exc)
 
+        scheduler_task: asyncio.Task[None] | None = None
+        if cfg.auto_sync_enabled:
+            scheduler_task = asyncio.create_task(
+                _auto_sync_loop(app, cfg, shared_client),
+                name="maapetit-auto-sync",
+            )
+
         try:
             yield
         finally:
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await scheduler_task
             if owns_http_client:
                 with suppress(Exception):
                     await shared_client.aclose()

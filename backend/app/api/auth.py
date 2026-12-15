@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.services.auth_service import (
+    GitHubIdentityConflictError,
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
     STATE_COOKIE,
@@ -83,8 +84,25 @@ async def auth_github_callback(
         return err_resp
 
     login = str(profile["login"]).lower()
-    await upsert_github_user(db, profile)
-    ok, reason_or_tier = await resolve_user_access(db, settings, login)
+    profile_gh_id = profile.get("github_id")
+    try:
+        await upsert_github_user(db, profile)
+    except GitHubIdentityConflictError as exc:
+        logger.warning("github_identity_conflict: %s", exc.detail)
+        accept = request.headers.get("accept", "")
+        if "application/json" in accept and "text/html" not in accept:
+            err_resp: Response = JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"ok": False, "error": "github_identity_conflict", "login": login},
+            )
+        else:
+            err_resp = RedirectResponse(
+                url=f"/login?error=github_identity_conflict&login={quote(login)}",
+                status_code=302,
+            )
+        err_resp.delete_cookie(STATE_COOKIE, path="/")
+        return err_resp
+    ok, reason_or_tier = await resolve_user_access(db, settings, login, github_id=profile_gh_id)
     if not ok and reason_or_tier == "not_in_allowlist":
         ok, reason_or_tier = await auto_grant_repo_developer_if_eligible(
             db,

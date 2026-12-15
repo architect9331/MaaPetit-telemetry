@@ -400,8 +400,10 @@ class GitHubService:
                 slot["avatar_url"] = avatar_url
             return slot
 
+        contributors_truncated = False
         try:
-            for page in range(1, 4):
+            max_contrib_pages = 3
+            for page in range(1, max_contrib_pages + 1):
                 contribs = await self._gh_api_get(
                     f"/repos/{self.settings.repo}/contributors?per_page=100&page={page}",
                     token=public_tok,
@@ -417,12 +419,19 @@ class GitHubService:
                     slot["contributions"] = max(slot["contributions"], int(u.get("contributions") or 0))
                 if len(contribs) < 100:
                     break
+                if page == max_contrib_pages:
+                    contributors_truncated = True
         except Exception as exc:
             sources_complete = False
             errors.append(f"contributors:{type(exc).__name__}")
+        if contributors_truncated:
+            sources_complete = False
+            errors.append("contributors:page_cap")
 
+        pulls_truncated = False
         try:
-            for page in range(1, 3):
+            max_pr_pages = 20
+            for page in range(1, max_pr_pages + 1):
                 prs = await self._gh_api_get(
                     f"/repos/{self.settings.repo}/pulls?state=all&per_page=100&page={page}",
                     token=public_tok,
@@ -445,9 +454,16 @@ class GitHubService:
                         slot["is_pr_author"] = True
                 if len(prs) < 100:
                     break
+                if page == max_pr_pages:
+                    pulls_truncated = True
         except Exception as exc:
             sources_complete = False
             errors.append(f"pulls:{type(exc).__name__}")
+        if pulls_truncated:
+            # We saw a full page at the cap: there may be more PRs whose authors
+            # would be wiped by an authoritative clear below.
+            sources_complete = False
+            errors.append("pulls:page_cap")
 
         has_api_token = bool(self.settings.github_api_token.strip())
         if not has_api_token:
@@ -457,8 +473,10 @@ class GitHubService:
             # `repo_role` for every member and silently demote them.
             sources_complete = False
         if has_api_token:
+            collaborators_truncated = False
             try:
-                for page in range(1, 3):
+                max_collab_pages = 2
+                for page in range(1, max_collab_pages + 1):
                     collabs = await self._gh_api_get(
                         f"/repos/{self.settings.repo}/collaborators?per_page=100&page={page}",
                     )
@@ -476,9 +494,14 @@ class GitHubService:
                             slot["repo_role"] = role
                     if len(collabs) < 100:
                         break
+                    if page == max_collab_pages:
+                        collaborators_truncated = True
             except Exception as exc:
                 sources_complete = False
                 errors.append(f"collaborators:{type(exc).__name__}")
+            if collaborators_truncated:
+                sources_complete = False
+                errors.append("collaborators:page_cap")
 
         now = utcnow()
         for login, info in merged.items():
@@ -498,11 +521,20 @@ class GitHubService:
                     )
                 )
             else:
-                row.github_id = info["github_id"] or row.github_id
+                incoming_gh_id = info["github_id"]
+                recycled_login = bool(
+                    row.github_id is not None
+                    and incoming_gh_id is not None
+                    and int(row.github_id) != int(incoming_gh_id)
+                )
+                row.github_id = incoming_gh_id or row.github_id
                 row.avatar_url = info["avatar_url"] or row.avatar_url
-                if sources_complete:
+                if recycled_login or sources_complete:
                     # Authoritative overwrite: a removed collaborator / demoted role /
-                    # reverted contribution count must actually be revoked here.
+                    # reverted contribution count must actually be revoked here. A
+                    # recycled username (same login, different github_id) is a
+                    # different account entirely: old flags must never carry over,
+                    # even when this sync was partial.
                     row.is_contributor = info["is_contributor"]
                     row.is_collaborator = info["is_collaborator"]
                     row.repo_role = info["repo_role"]

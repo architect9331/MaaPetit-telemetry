@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
 import csv
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -92,6 +93,28 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _dialect_name(db: AsyncSession) -> str:
+    try:
+        bind = db.get_bind()
+        return str(getattr(getattr(bind, "dialect", None), "name", "") or "")
+    except Exception:
+        return ""
+
+
+def _audit_status_clause(db: AsyncSession, want_ok: bool) -> Any:
+    """SQL predicate matching AuditLog rows whose detail.ok equals `want_ok`.
+
+    Missing `ok` defaults to True, mirroring the old Python filter.
+    """
+    if _dialect_name(db) == "postgresql":
+        ok_expr = AuditLog.detail["ok"].as_boolean()
+        return func.coalesce(ok_expr, True) == want_ok
+    raw = func.json_extract(AuditLog.detail, "$.ok")
+    if want_ok:
+        return or_(raw.is_(None), raw == 1)
+    return raw == 0
 
 
 class AccessMutateBody(BaseModel):
@@ -227,15 +250,23 @@ async def admin_get_mcp(
         )
     ).scalars().all()
     since_24h = utcnow() - timedelta(hours=24)
-    calls_24h_rows = (
-        await db.execute(
-            select(AuditLog).where(
-                AuditLog.category == "mcp",
-                AuditLog.action == "tool_call",
-                AuditLog.ts >= since_24h,
+    base_24h = (
+        AuditLog.category == "mcp",
+        AuditLog.action == "tool_call",
+        AuditLog.ts >= since_24h,
+    )
+    calls_24h = int(
+        (await db.execute(select(func.count()).select_from(AuditLog).where(*base_24h))).scalar_one()
+    )
+    failed_calls_24h = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(AuditLog)
+                .where(*base_24h, _audit_status_clause(db, False))
             )
-        )
-    ).scalars().all()
+        ).scalar_one()
+    )
     return {
         "ok": True,
         "stats": {
@@ -243,8 +274,8 @@ async def admin_get_mcp(
             "disabled_tokens": sum(1 for t in tokens if t["status"] == "disabled"),
             "expired_tokens": sum(1 for t in tokens if t["status"] == "expired"),
             "pending_requests": sum(1 for r in reqs if r["status"] == "pending"),
-            "calls_24h": len(calls_24h_rows),
-            "failed_calls_24h": sum(1 for c in calls_24h_rows if not (c.detail or {}).get("ok", True)),
+            "calls_24h": calls_24h,
+            "failed_calls_24h": failed_calls_24h,
         },
         "policy": policy,
         "scopes": MCP_SCOPES,
@@ -254,7 +285,7 @@ async def admin_get_mcp(
         "recent_calls": [
             {
                 "id": c.id,
-                "ts": int(c.ts.timestamp()),
+                "ts": int(_as_utc(c.ts).timestamp()),
                 "actor": c.actor,
                 "actor_tier": c.actor_tier,
                 "target": c.target,
@@ -335,7 +366,7 @@ async def admin_get_sync(
                 "filename": c.filename,
                 "byte_offset": c.byte_offset,
                 "line_count": c.line_count,
-                "updated_at": int(c.updated_at.timestamp()),
+                "updated_at": int(_as_utc(c.updated_at).timestamp()),
             }
             for c in cps
         ],
@@ -347,8 +378,8 @@ async def admin_get_sync(
                 "result": j.result,
                 "error": j.error,
                 "triggered_by": j.triggered_by,
-                "created_at": int(j.created_at.timestamp()),
-                "finished_at": int(j.finished_at.timestamp()) if j.finished_at else 0,
+                "created_at": int(_as_utc(j.created_at).timestamp()),
+                "finished_at": int(_as_utc(j.finished_at).timestamp()) if j.finished_at else 0,
             }
             for j in jobs
         ],
@@ -486,10 +517,10 @@ async def admin_health(
         "github_oauth_configured": bool(settings.github_client_id and settings.github_client_secret),
         "github_relay_configured": bool(settings.github_relay_url and settings.github_relay_token),
         "storage": {
-            "telemetry_dir": _dir_stats(Path(settings.telemetry_dir)),
-            "samples_dir": _dir_stats(Path(settings.samples_dir)),
-            "bundles_dir": _dir_stats(Path(settings.bundles_dir)),
-            "datasets_dir": _dir_stats(Path(settings.datasets_dir)),
+            "telemetry_dir": await asyncio.to_thread(_dir_stats, Path(settings.telemetry_dir)),
+            "samples_dir": await asyncio.to_thread(_dir_stats, Path(settings.samples_dir)),
+            "bundles_dir": await asyncio.to_thread(_dir_stats, Path(settings.bundles_dir)),
+            "datasets_dir": await asyncio.to_thread(_dir_stats, Path(settings.datasets_dir)),
         },
     }
 
@@ -501,18 +532,22 @@ async def admin_get_catalog(
 ) -> dict[str, Any]:
     overrides = (await db.execute(select(CatalogOverride))).scalars().all()
     effective = await load_effective_catalog(db)
+    visible_effective = {
+        k: v for k, v in effective.items() if k not in RESERVED_CATALOG_SECTIONS
+    }
+    visible_overrides = [o for o in overrides if o.section not in RESERVED_CATALOG_SECTIONS]
     return {
         "ok": True,
-        "catalog": effective,
+        "catalog": visible_effective,
         "overrides": [
             {
                 "section": o.section,
                 "key": o.key,
                 "value": o.value,
                 "updated_by": o.updated_by,
-                "updated_at": int(o.updated_at.timestamp()),
+                "updated_at": int(_as_utc(o.updated_at).timestamp()),
             }
-            for o in overrides
+            for o in visible_overrides
         ],
     }
 
@@ -718,15 +753,15 @@ async def admin_audit_logs(
     user: dict[str, Any] = Depends(require_permission("admin")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    stmt = select(AuditLog).order_by(desc(AuditLog.id)).limit(limit * 2 if status else limit)
+    stmt = select(AuditLog).order_by(desc(AuditLog.id))
     if category:
         stmt = stmt.where(AuditLog.category == category.strip())
     if actor:
         stmt = stmt.where(AuditLog.actor == actor.strip().lstrip("@").lower())
-    rows = (await db.execute(stmt)).scalars().all()
     if status in ("ok", "error"):
-        want_ok = status == "ok"
-        rows = [r for r in rows if bool((r.detail or {}).get("ok", True)) is want_ok][:limit]
+        stmt = stmt.where(_audit_status_clause(db, status == "ok"))
+    stmt = stmt.limit(limit)
+    rows = (await db.execute(stmt)).scalars().all()
 
     if format == "csv":
         buf = io.StringIO()
@@ -735,7 +770,7 @@ async def admin_audit_logs(
         for r in rows:
             writer.writerow([
                 r.id,
-                r.ts.isoformat(),
+                _as_utc(r.ts).isoformat(),
                 _csv_safe(r.actor),
                 _csv_safe(r.actor_tier),
                 _csv_safe(r.category),
@@ -756,7 +791,7 @@ async def admin_audit_logs(
             "logs": [
                 {
                     "id": r.id,
-                    "ts": int(r.ts.timestamp()),
+                    "ts": int(_as_utc(r.ts).timestamp()),
                     "actor": r.actor,
                     "actor_tier": r.actor_tier,
                     "category": r.category,

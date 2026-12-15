@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,22 @@ logger = logging.getLogger(__name__)
 INSECURE_SESSION_SECRETS = frozenset({
     "dev-insecure-session-secret-change-in-prod",
     "replace-with-64-hex-random-secret",
+    "change-me",
+    "changeme",
+    "replace-me",
+    "change-this-secret",
 })
+
+# When probing MP_* env overrides, keep the raw session_secret so placeholder
+# values are not silently replaced with a random one before validation.
+_RAW_SECRET_PROBE: ContextVar[bool] = ContextVar("_RAW_SECRET_PROBE", default=False)
+
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+
+
+def _is_local_origin(origin: str) -> bool:
+    host = (urlsplit(str(origin or "").rstrip("/")).hostname or "").strip().lower()
+    return host in _LOCAL_HOSTS
 
 
 class FeedbackConfig(BaseModel):
@@ -82,6 +98,17 @@ class Settings(BaseSettings):
     annotation_lock_ttl_seconds: int = 180
     cors_origins: list[str] = Field(default_factory=list)
 
+    # Background data pipeline: periodically ingest telemetry / samples and sync
+    # official releases. The loop waits one interval before its first run so a
+    # short-lived process (tests / CLI) never races a sync against startup.
+    auto_sync_enabled: bool = True
+    auto_sync_interval_minutes: int = 5
+    auto_release_sync_minutes: int = 60
+
+    # Runtime switches previously read directly from os.environ in main.py.
+    enable_docs: bool | None = None
+    heavy_concurrency: int = 2
+
     @property
     def normalized_owners(self) -> set[str]:
         return {str(x).strip().lower() for x in self.owner_logins if str(x).strip()}
@@ -92,8 +119,7 @@ class Settings(BaseSettings):
 
     @property
     def is_local_origin(self) -> bool:
-        host = (urlsplit(self.normalized_origin).hostname or "").strip().lower()
-        return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "testserver")
+        return _is_local_origin(self.normalized_origin)
 
     @field_validator("github_relay_url")
     @classmethod
@@ -111,8 +137,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _ensure_session_secret(self) -> "Settings":
+        if _RAW_SECRET_PROBE.get():
+            return self
         secret = (self.session_secret or "").strip()
-        if not secret or secret in INSECURE_SESSION_SECRETS or secret.startswith("dev-insecure"):
+        insecure = secret in INSECURE_SESSION_SECRETS or secret.startswith("dev-insecure")
+        if insecure and not _is_local_origin(self.public_origin):
+            raise RuntimeError(
+                "session_secret is an insecure placeholder for a non-local "
+                f"public_origin ({self.public_origin}); refusing to start with a weak signing key. "
+                "Set MP_SESSION_SECRET explicitly in production."
+            )
+        if not secret or insecure:
             generated = secrets.token_urlsafe(48)
             # Bypass pydantic __setattr__ so this does not mark session_secret as explicitly set.
             object.__setattr__(self, "session_secret", generated)
@@ -136,8 +171,13 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
                 p,
             )
 
-    # Explicit MP_* environment variables win over JSON file values.
-    env_overrides = Settings()
+    # Explicit MP_* environment variables win over JSON file values. Probe with
+    # the raw secret so a placeholder in MP_SESSION_SECRET is detected below.
+    probe_token = _RAW_SECRET_PROBE.set(True)
+    try:
+        env_overrides = Settings()
+    finally:
+        _RAW_SECRET_PROBE.reset(probe_token)
     env_set = env_overrides.model_fields_set
     merged = dict(file_data)
     for field_name in env_set:
@@ -151,10 +191,17 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
             merged[field_name] = val
     secret = str(merged.get("session_secret") or "").strip()
     if not secret or secret in INSECURE_SESSION_SECRETS or secret.startswith("dev-insecure"):
+        origin = str(merged.get("public_origin") or "http://127.0.0.1:19426")
+        if not _is_local_origin(origin):
+            raise RuntimeError(
+                "MP_SESSION_SECRET is unset or an insecure placeholder for a non-local "
+                f"public_origin ({origin}); refusing to start with an ephemeral signing key. "
+                "Set MP_SESSION_SECRET explicitly in production."
+            )
         merged["session_secret"] = secrets.token_urlsafe(48)
         logger.warning(
             "MP_SESSION_SECRET is unset or an insecure placeholder; generated an ephemeral "
-            "random secret. Set MP_SESSION_SECRET explicitly in production."
+            "random secret for local development only. Set MP_SESSION_SECRET explicitly in production."
         )
     return Settings(**merged)
 
