@@ -9,10 +9,12 @@ export function useCanvasViewport({
   state,
   refs,
   imgRef,
+  activeItemId,
 }: {
   state: WorkbenchState;
   refs: WorkbenchRefs;
   imgRef: RefObject<HTMLImageElement | null>;
+  activeItemId: number | null;
 }) {
   const { canvasRef } = refs;
   const { zoom, pan, setZoom, setPan } = state;
@@ -44,5 +46,5 @@ export function useCanvasViewport({
     };
     cvs.addEventListener('wheel', onWheel, { passive: false });
     return () => cvs.removeEventListener('wheel', onWheel);
-  }, [canvasRef, imgRef, pan, setPan, setZoom, zoom]);
+  }, [activeItemId, canvasRef, imgRef, pan, setPan, setZoom, zoom]);
 }

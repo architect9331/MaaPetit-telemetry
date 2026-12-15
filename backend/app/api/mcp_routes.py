@@ -233,6 +233,8 @@ async def mcp_signed_download(
         sample = (await db.execute(select(RawSample).where(RawSample.token == target))).scalar_one_or_none()
         if sample is None:
             raise HTTPException(status_code=404, detail="sample_not_found")
+        if sample.triage_status == "quarantine":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="quarantine_excluded")
         fpath = safe_resolve_under(Path(settings.samples_dir), sample.rel_path)
         if fpath is None or not fpath.is_file():
             raise HTTPException(status_code=404, detail="sample_file_missing")

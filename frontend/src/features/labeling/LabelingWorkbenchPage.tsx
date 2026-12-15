@@ -114,7 +114,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   } = useWorkbenchDataset({ state, refs, datasetId, me, clientSessionId, notify, qc });
 
   const { imgRef, maskImgRef } = useImageLoader({ state, refs, activeItem });
-  useCanvasViewport({ state, refs, imgRef });
+  useCanvasViewport({ state, refs, imgRef, activeItemId: activeItem?.id ?? null });
 
   const mutations = useAnnotationMutations({
     state,

@@ -324,7 +324,7 @@ export function useAutosave({
     let cachedItem: DatasetItem | undefined;
     for (const [, data] of qc.getQueriesData<{
       items?: DatasetItem[];
-    }>({ queryKey: ['dataset-items', s.datasetId] })) {
+    }>({ queryKey: ['dataset-items', s.datasetId], type: 'active' })) {
       const found = data?.items?.find((it) => it.id === itemId);
       if (found) {
         cachedItem = found;
@@ -365,13 +365,13 @@ export function useAutosave({
     // The component can unmount or the user can switch images while the claim is in flight.
     // Drop the stale result; release the just-granted lease instead of stranding it for 180s.
     if (!mountedRef.current || currentItemIdRef.current !== itemId) {
-      if (!intentionallyReleasedRef.current.has(itemId)) {
-        void api.releaseItem(itemId, sid).catch(() => {});
-      }
+      void api.releaseItem(itemId, sid).catch(() => {});
       return;
     }
     if (
       intentionallyReleasedRef.current.has(itemId) ||
+      res.item?.status === 'in_review' ||
+      res.item?.status === 'approved' ||
       latestSaveRef.current.status === 'in_review' ||
       latestSaveRef.current.status === 'approved'
     ) {
@@ -382,10 +382,6 @@ export function useAutosave({
     claimedItemIdRef.current = itemId;
     setLockState(null);
     if (res.item) {
-      if (!latestSaveRef.current.isDirty) {
-        loadedVersionRef.current = Math.max(loadedVersionRef.current, res.item.annotation_version || 0);
-        loadedItemRef.current = { id: res.item.id, ver: res.item.annotation_version };
-      }
       patchItemInCacheRef.current(res.item);
     }
   }, [
@@ -394,8 +390,6 @@ export function useAutosave({
     hasLeaseRef,
     intentionallyReleasedRef,
     latestSaveRef,
-    loadedItemRef,
-    loadedVersionRef,
     me.login,
     mountedRef,
     patchItemInCacheRef,

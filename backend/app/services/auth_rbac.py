@@ -53,7 +53,7 @@ async def mutate_roster(
         return False, "cannot_modify_owner"
 
     clean_note = str(note or "").strip()[:200]
-    gh_id = await _identity_for_roster_mutation(db, norm, github_id)
+    gh_id = await _identity_for_roster_mutation(db, norm, github_id, action=action)
     existing = await _find_identity_row(db, AccessRoster, norm, gh_id)
     prev_tier = existing.tier if existing else ""
     tier_downgraded = False

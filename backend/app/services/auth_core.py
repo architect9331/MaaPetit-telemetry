@@ -111,6 +111,8 @@ async def _identity_for_roster_mutation(
     db: AsyncSession,
     login: str,
     github_id: int | None = None,
+    *,
+    action: str = "",
 ) -> int | None:
     """Resolve the immutable identity targeted by a roster/admin operation.
 
@@ -120,13 +122,19 @@ async def _identity_for_roster_mutation(
     target that new account's `github_id` and leave the old row untouched. Only
     when no ledger row holds the login do we fall back to the User table (for
     example, adding a brand-new member).
+
+    `unblock` targets the BlockedUser ledger specifically: when the same login
+    key is occupied by a roster row bound to a different github_id, checking
+    AccessRoster first would resolve the wrong identity and leave the blocked
+    row unreachable.
     """
     if github_id is not None:
         return int(github_id)
     norm = str(login or "").strip().lower()
     if not norm:
         return None
-    for model in (AccessRoster, BlockedUser):
+    models = (BlockedUser, AccessRoster) if action == "unblock" else (AccessRoster, BlockedUser)
+    for model in models:
         row = await db.get(model, norm)
         if row is not None:
             stored = getattr(row, "github_id", None)

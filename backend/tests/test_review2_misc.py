@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -303,6 +304,66 @@ def test_attachment_ids_strip_query_and_fragment():
     for prefix in ("a", "b", "c", "d"):
         assert prefix * 24 in ids
     assert all("?" not in ref and "#" not in ref for ref in ids)
+
+
+@pytest.mark.asyncio
+async def test_try_scheduler_lock_advisory_lock_paths():
+    from app.main import _try_scheduler_lock
+
+    class _Dialect:
+        name = "postgresql"
+
+    class _Conn:
+        def __init__(self, result=True, exc=None):
+            self.result = result
+            self.exc = exc
+            self.closed = False
+            self.calls = []
+
+        async def scalar(self, stmt, params):
+            if self.exc is not None:
+                raise self.exc
+            self.calls.append((str(stmt), params))
+            return self.result
+
+        async def close(self):
+            self.closed = True
+
+    class _Engine:
+        dialect = _Dialect()
+
+        def __init__(self, conn):
+            self.conn = conn
+            self.options = {}
+
+        def execution_options(self, **kwargs):
+            self.options.update(kwargs)
+            return self
+
+        async def connect(self):
+            return self.conn
+
+    # Non-PostgreSQL deployments skip the cross-process lock entirely.
+    sqlite_engine = SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+    assert await _try_scheduler_lock(sqlite_engine) is True
+
+    # PostgreSQL: acquired lock returns the live connection;
+    # a busy lock closes the probe connection and reports contention.
+    held_conn = _Conn(result=True)
+    engine = _Engine(held_conn)
+    lock = await _try_scheduler_lock(engine)
+    assert lock is held_conn
+    assert engine.options == {"isolation_level": "AUTOCOMMIT"}
+    assert held_conn.calls and "pg_try_advisory_lock" in held_conn.calls[0][0]
+
+    busy_conn = _Conn(result=False)
+    assert await _try_scheduler_lock(_Engine(busy_conn)) is False
+    assert busy_conn.closed is True
+
+    # BaseException during the probe must not escape or leak the connection.
+    cancelled_conn = _Conn(exc=asyncio.CancelledError())
+    assert await _try_scheduler_lock(_Engine(cancelled_conn)) is False
+    assert cancelled_conn.closed is True
 
 
 @pytest.mark.asyncio

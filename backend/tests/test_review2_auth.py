@@ -284,6 +284,45 @@ async def test_block_in_roster_member_with_conflicting_block_pk_returns_error_no
 
 
 @pytest.mark.asyncio
+async def test_unblock_in_roster_collision_targets_blocked_identity(test_env):
+    client = test_env["client"]
+    owner = test_env["cookie_for"]("architect9331", "owner")
+    settings = test_env["settings"]
+    session_factory = test_env["app"].state.session_factory
+
+    async with session_factory() as db:
+        db.add(AccessRoster(login="unblock_key", github_id=9570, tier="maintainer", added_by="owner"))
+        db.add(BlockedUser(login="unblock_key", github_id=9571, reason="blocked", blocked_by="owner"))
+        await db.commit()
+
+    async with session_factory() as db:
+        ok, err = await mutate_roster(
+            db, settings, actor="architect9331", action="unblock", login="unblock_key"
+        )
+        assert ok is True
+        assert err == "ok"
+        assert await db.get(BlockedUser, "unblock_key") is None
+        roster = await db.get(AccessRoster, "unblock_key")
+        assert roster is not None and roster.github_id == 9570
+
+    # Re-seed and exercise the admin HTTP route with an @-prefixed login.
+    async with session_factory() as db:
+        db.add(BlockedUser(login="unblock_key", github_id=9571, reason="blocked", blocked_by="owner"))
+        await db.commit()
+
+    res = await client.post(
+        "/api/admin/access",
+        json={"action": "unblock", "login": "@unblock_key"},
+        cookies=owner,
+    )
+    assert res.status_code == 200
+    async with session_factory() as db:
+        assert await db.get(BlockedUser, "unblock_key") is None
+        roster = await db.get(AccessRoster, "unblock_key")
+        assert roster is not None and roster.github_id == 9570
+
+
+@pytest.mark.asyncio
 async def test_roster_snapshot_returns_current_login_and_excludes_renamed_candidates(test_env):
     settings = test_env["settings"]
     session_factory = test_env["app"].state.session_factory

@@ -111,7 +111,11 @@ export function AccessTab({ onAdminMsg }: Props) {
       m[String(ow).toLowerCase()] = 4;
     }
     for (const mem of accessQ.data?.members || []) {
-      m[String(mem.login).toLowerCase()] = Number(mem.tier_rank || 1);
+      const rank = Number(mem.tier_rank || 1);
+      m[String(mem.login).toLowerCase()] = rank;
+      if (mem.current_login) {
+        m[String(mem.current_login).toLowerCase()] = rank;
+      }
     }
     return m;
   }, [accessQ.data?.members, accessQ.data?.owners]);
