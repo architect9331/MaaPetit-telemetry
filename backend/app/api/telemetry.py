@@ -60,16 +60,19 @@ async def api_telemetry_failures(
     version: str = Query(""),
     action: str = Query(""),
     outcome: str = Query("all"),
+    include_unreleased: bool = Query(False),
     limit: int = Query(80, ge=1, le=200),
     user: dict[str, Any] = Depends(require_tier(2)),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    inc_unrel = bool(include_unreleased and int(user["tier_rank"]) >= 3)
     return await get_recent_failures(
         db,
         days=days,
         version=version,
         action=action,
         outcome=outcome,
+        include_unreleased=inc_unrel,
         limit=limit,
     )
 

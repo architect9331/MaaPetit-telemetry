@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -13,24 +15,42 @@ from app.db.models import CatalogOverride
 
 CATALOG_PATH = Path(__file__).resolve().parent.parent / "data" / "telemetry_catalog.json"
 
+# Internal policy rows share the override table but are not user-facing catalog
+# sections; never leak them through the catalog API/dashboard.
+RESERVED_CATALOG_SECTIONS = frozenset({"rbac_policy", "mcp_policy"})
+
+_CATALOG_CACHE: tuple[tuple[int, int], dict[str, Any]] | None = None
+
 
 def load_base_catalog() -> dict[str, Any]:
+    """Read the base catalog, cached by (mtime_ns, size) and returned as a copy."""
+    global _CATALOG_CACHE
     if not CATALOG_PATH.is_file():
         return {}
     try:
+        st = CATALOG_PATH.stat()
+        cache_key = (st.st_mtime_ns, st.st_size)
+        if _CATALOG_CACHE is not None and _CATALOG_CACHE[0] == cache_key:
+            return copy.deepcopy(_CATALOG_CACHE[1])
         data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        result = data if isinstance(data, dict) else {}
+        _CATALOG_CACHE = (cache_key, result)
+        return copy.deepcopy(result)
     except Exception:
         return {}
 
 
 async def load_effective_catalog(db: AsyncSession) -> dict[str, Any]:
-    base = load_base_catalog()
+    base = await asyncio.to_thread(load_base_catalog)
     merged: dict[str, Any] = {
-        k: dict(v) if isinstance(v, dict) else v for k, v in base.items()
+        k: copy.deepcopy(v)
+        for k, v in base.items()
+        if k not in RESERVED_CATALOG_SECTIONS
     }
     rows = (await db.execute(select(CatalogOverride))).scalars().all()
     for r in rows:
+        if r.section in RESERVED_CATALOG_SECTIONS:
+            continue
         sec = merged.setdefault(r.section, {})
         if isinstance(sec, dict):
             sec[r.key] = r.value

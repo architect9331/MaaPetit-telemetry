@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import asyncio
+import itertools
 import re
 from typing import Any
 import zipfile
@@ -86,11 +87,16 @@ class BundlesService:
 
         files: list[tuple[float, int, Path]] = []
         for p in self.bundles_dir.iterdir():
-            if not p.is_file() or not BUNDLE_NAME_RE.match(p.name):
+            if not BUNDLE_NAME_RE.match(p.name):
+                continue
+            # Resolve through the path jail so a symlink named like a bundle
+            # cannot point outside bundles_dir.
+            resolved = safe_resolve_under(self.bundles_dir, p.name)
+            if resolved is None or not resolved.is_file():
                 continue
             try:
-                st = p.stat()
-                files.append((st.st_mtime, st.st_size, p))
+                st = resolved.stat()
+                files.append((st.st_mtime, st.st_size, resolved))
             except OSError:
                 continue
 
@@ -103,7 +109,10 @@ class BundlesService:
             hint = ""
             try:
                 with zipfile.ZipFile(p, "r") as zf:
-                    infos = [i for i in zf.infolist() if not i.is_dir()]
+                    infos = [
+                        i for i in itertools.islice(zf.infolist(), MAX_INSPECT_ENTRIES)
+                        if not i.is_dir()
+                    ]
                     entry_count = len(infos)
                     for inf in infos:
                         k = _entry_kind(inf.filename)

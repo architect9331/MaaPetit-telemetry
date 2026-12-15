@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,27 @@ class UpdateTokenBody(BaseModel):
 class AccessRequestBody(BaseModel):
     requested_tier: str
     reason: str
+
+
+def _method_not_allowed() -> Response:
+    """Standalone MCP endpoint only accepts POST (Streamable HTTP JSON-RPC)."""
+    return JSONResponse(
+        status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+        content={
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32000, "message": "Method not allowed"},
+        },
+        headers={"Allow": "POST"},
+    )
+
+
+# NOTE: no GET /mcp route here — the dashboard SPA owns the browser URL
+# `/mcp` (McpPage) via the static catch-all. Returning 405 on GET would break
+# navigating to that page; MCP clients use POST /mcp.
+@router.delete("/mcp")
+async def mcp_endpoint_delete() -> Response:
+    return _method_not_allowed()
 
 
 @router.post("/mcp")
@@ -396,9 +418,12 @@ async def api_my_mcp_calls(
     for r in rows:
         det = r.detail or {}
         rtid = str(det.get("token_id") or "")
+        ts = r.ts
+        if ts is not None and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
         out.append({
             "id": r.id,
-            "ts": int(r.ts.timestamp()),
+            "ts": int(ts.timestamp()) if ts is not None else 0,
             "actor": r.actor,
             "target": r.target,
             "token_id": rtid,

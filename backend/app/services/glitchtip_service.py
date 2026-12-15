@@ -14,6 +14,13 @@ from app.core.security import sanitize_error_text, sanitize_multiline_text
 from app.services.telemetry_service import action_meta
 
 _BUNDLE_URL_RE = re.compile(r"/files/([a-f0-9]{64}\.zip)\b", re.IGNORECASE)
+# ASCII-only digits: str.isdigit() accepts Unicode digits like "²" that int() rejects.
+_ISSUE_ID_RE = re.compile(r"^[0-9]+$")
+
+
+def _valid_issue_id(raw: Any) -> bool:
+    s = str(raw or "").strip()
+    return bool(_ISSUE_ID_RE.match(s))
 
 _TASK_TO_ACTION: dict[str, str] = {
     "fishing_coastal": "maapetit.coastal_fishing",
@@ -250,9 +257,9 @@ class GlitchTipService:
     async def get_issue_detail(self, issue_id: str, *, tier_rank: int = 2) -> tuple[int, dict[str, Any]]:
         if not self.configured:
             return 503, {"available": False, "error": "glitchtip_not_configured"}
-        if not str(issue_id or "").strip().isdigit():
+        if not _valid_issue_id(issue_id):
             return 400, {"ok": False, "error": "invalid_issue_id"}
-        iid = int(issue_id)
+        iid = int(str(issue_id).strip())
 
         try:
             issue = await self._request_json("GET", f"/api/0/issues/{iid}/")
@@ -276,9 +283,10 @@ class GlitchTipService:
                     if not isinstance(ev, dict):
                         continue
                     tmap = {
-                        str(t.get("key")): str(t.get("value"))
+                        str(t.get("key")): sanitize_error_text(str(t.get("value") or ""), 120)
                         for t in (ev.get("tags") or [])
-                        if isinstance(t, dict) and t.get("key") != "user.id"
+                        if isinstance(t, dict)
+                        and str(t.get("key") or "") not in ("user.id", "server_name")
                     }
                     recent_events.append({
                         "event_id": str(ev.get("eventID") or ev.get("id") or "")[:16],
@@ -343,7 +351,14 @@ class GlitchTipService:
                 "attachment.image_count",
                 "attachment.bundle_bytes",
             ):
-                diag_meta[k] = v
+                if isinstance(v, str):
+                    diag_meta[k] = sanitize_error_text(v, 120)
+                elif isinstance(v, bool) or isinstance(v, int):
+                    diag_meta[k] = v
+                elif isinstance(v, float) and v == v and abs(v) != float("inf"):
+                    diag_meta[k] = v
+                else:
+                    diag_meta[k] = sanitize_error_text(str(v), 120)
 
         bundle_name = _extract_bundle_name(str(ctx_extra.get("attachment.url") or "")) if tier_rank >= 3 else ""
         act, act_label = infer_related_action(str(issue.get("title") or ""))
@@ -428,11 +443,11 @@ class GlitchTipService:
                 "timestamp": str(row.get("timestamp") or ""),
                 "level": str(row.get("level") or "info"),
                 "trace_id": str(row.get("traceID") or ""),
-                "task_name": str(d.get("task.name") or ""),
-                "failure_node": str(d.get("failure.node") or ""),
-                "source": str(d.get("diagnostic.source") or ""),
-                "reason": str(d.get("diagnostic.reason") or ""),
-                "release": str(d.get("sentry.release") or ""),
+                "task_name": sanitize_error_text(str(d.get("task.name") or ""), 120),
+                "failure_node": sanitize_error_text(str(d.get("failure.node") or ""), 120),
+                "source": sanitize_error_text(str(d.get("diagnostic.source") or ""), 120),
+                "reason": sanitize_error_text(str(d.get("diagnostic.reason") or ""), 120),
+                "release": sanitize_error_text(str(d.get("sentry.release") or ""), 120),
                 "chunk_index": d.get("log.chunk_index"),
                 "chunk_count": d.get("log.chunk_count"),
                 "body": sanitize_multiline_text(str(row.get("body") or ""), max_len=14000),
@@ -452,8 +467,9 @@ class GlitchTipService:
     async def update_issue_status(self, issue_id: str, status: str) -> tuple[int, dict[str, Any]]:
         if not self.configured:
             return 503, {"ok": False, "error": "glitchtip_not_configured"}
-        if not str(issue_id or "").strip().isdigit():
+        if not _valid_issue_id(issue_id):
             return 400, {"ok": False, "error": "invalid_issue_id"}
+        issue_id = str(issue_id).strip()
         st = str(status or "").strip().lower()
         if st not in ("resolved", "unresolved", "ignored"):
             return 400, {"ok": False, "error": "invalid_status"}
@@ -468,14 +484,18 @@ class GlitchTipService:
             res = {}
         return 200, {"ok": True, "id": str(res.get("id") or issue_id), "status": str(res.get("status") or st)}
 
-    async def add_issue_note(self, issue_id: str, text: str) -> tuple[int, dict[str, Any]]:
+    async def add_issue_note(self, issue_id: str, text: str, *, actor: str = "") -> tuple[int, dict[str, Any]]:
         if not self.configured:
             return 503, {"ok": False, "error": "glitchtip_not_configured"}
-        if not str(issue_id or "").strip().isdigit():
+        if not _valid_issue_id(issue_id):
             return 400, {"ok": False, "error": "invalid_issue_id"}
+        issue_id = str(issue_id).strip()
         clean = str(text or "").strip()[:1000]
         if not clean:
             return 400, {"ok": False, "error": "empty_note"}
+        actor_login = str(actor or "").strip().lstrip("@").lower()
+        if actor_login:
+            clean = f"[@{actor_login}] {clean}"[:1100]
         code, issue = await self._load_project_issue(issue_id)
         if issue is None:
             return code, {"ok": False, "error": "issue_not_found" if code == 404 else "issue_lookup_failed"}

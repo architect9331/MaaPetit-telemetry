@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -26,8 +27,10 @@ def _glitchtip(request: Request, settings: Settings = Depends(get_settings)) -> 
     return GlitchTipService(settings, http_client=getattr(request.app.state, "http_client", None))
 
 
-def _feedback(request: Request, settings: Settings = Depends(get_settings)) -> FeedbackService:
-    return FeedbackService(settings, http_client=getattr(request.app.state, "http_client", None))
+async def _feedback(request: Request, settings: Settings = Depends(get_settings)) -> FeedbackService:
+    return await asyncio.to_thread(
+        FeedbackService, settings, getattr(request.app.state, "http_client", None)
+    )
 
 
 def _bundles(settings: Settings = Depends(get_settings)) -> BundlesService:
@@ -80,7 +83,7 @@ async def api_errors_action(
     if body.action == "status":
         code, payload = await gt.update_issue_status(body.issue_id, body.status)
     elif body.action == "note":
-        code, payload = await gt.add_issue_note(body.issue_id, body.text)
+        code, payload = await gt.add_issue_note(body.issue_id, body.text, actor=user["login"])
     else:
         return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_action"})
     if code == 200:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -138,15 +139,33 @@ class FeedbackService:
         self.cfg = settings.feedback
         self._http_client = http_client
         self._mock_data: dict[str, Any] | None = None
-        if self.cfg.mock_file:
-            mf = Path(self.cfg.mock_file)
-            if mf.is_file():
-                try:
-                    self._mock_data = json.loads(mf.read_text(encoding="utf-8"))
-                except Exception:
-                    self._mock_data = None
+        self._mock_file_path = Path(self.cfg.mock_file) if self.cfg.mock_file else None
+        self._mock_loaded = False
+        self._upstream_cache: tuple[str, str] | None = None
+
+    async def _ensure_mock_loaded(self) -> None:
+        """Load the mock JSON off the event loop once per service instance."""
+        if self._mock_loaded:
+            return
+        self._mock_loaded = True
+        if self._mock_file_path is None or not self._mock_file_path.is_file():
+            return
+        try:
+            raw = await asyncio.to_thread(self._mock_file_path.read_text, encoding="utf-8")
+            parsed = json.loads(raw)
+            self._mock_data = parsed if isinstance(parsed, dict) else None
+        except Exception:
+            self._mock_data = None
 
     def _resolve_upstream(self) -> tuple[str, str]:
+        if self._upstream_cache is not None:
+            return self._upstream_cache
+        base_url, tok = self._resolve_upstream_uncached()
+        if base_url and tok:
+            self._upstream_cache = (base_url, tok)
+        return base_url, tok
+
+    def _resolve_upstream_uncached(self) -> tuple[str, str]:
         if self.cfg.base_url.strip() and self.cfg.admin_token.strip():
             return self.cfg.base_url.strip().rstrip("/"), self.cfg.admin_token.strip()
         if self.cfg.config_path:
@@ -165,6 +184,11 @@ class FeedbackService:
                     pass
         return "", ""
 
+    async def _resolve_upstream_async(self) -> tuple[str, str]:
+        if self._upstream_cache is not None:
+            return self._upstream_cache
+        return await asyncio.to_thread(self._resolve_upstream)
+
     @property
     def configured(self) -> bool:
         if self._mock_data is not None:
@@ -181,7 +205,7 @@ class FeedbackService:
         body: dict[str, Any] | None = None,
         timeout: float = 8.0,
     ) -> tuple[int, dict[str, Any]]:
-        base, tok = self._resolve_upstream()
+        base, tok = await self._resolve_upstream_async()
         if not base or not tok:
             return 503, {"ok": False, "available": False, "error": "feedback_not_configured"}
         params = {k: str(v) for k, v in (query or {}).items() if v is not None and str(v) != ""}
@@ -205,12 +229,16 @@ class FeedbackService:
             return 502, {"ok": False, "available": False, "error": f"upstream_error: {type(exc).__name__}"}
 
     async def health(self) -> dict[str, Any]:
-        if not self.configured:
-            return {"configured": False, "ok": False, "reason": "not_configured"}
+        await self._ensure_mock_loaded()
+        if self._mock_data is None:
+            base, tok = await self._resolve_upstream_async()
+            if not base or not tok:
+                return {"configured": False, "ok": False, "reason": "not_configured"}
         code, _ = await self.get_stats()
         return {"configured": True, "ok": code == 200, "status_code": code}
 
     async def get_stats(self) -> tuple[int, dict[str, Any]]:
+        await self._ensure_mock_loaded()
         if self._mock_data is not None:
             items: list[dict[str, Any]] = self._mock_data.get("items") or []
             by_status: dict[str, int] = {}
@@ -256,6 +284,7 @@ class FeedbackService:
     ) -> tuple[int, dict[str, Any]]:
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
+        await self._ensure_mock_loaded()
         if self._mock_data is not None:
             items: list[dict[str, Any]] = list(self._mock_data.get("items") or [])
             if status and status != "all":
@@ -293,6 +322,7 @@ class FeedbackService:
         tid = ticket_id.strip()
         if not TICKET_ID_RE.match(tid):
             return 400, {"ok": False, "error": "invalid_ticket_id"}
+        await self._ensure_mock_loaded()
         if self._mock_data is not None:
             for it in self._mock_data.get("items") or []:
                 if it.get("ticket_id") == tid:
@@ -334,6 +364,7 @@ class FeedbackService:
         if "public_reply" in patch and patch["public_reply"] is not None:
             clean["public_reply"] = str(patch["public_reply"]).strip()[:5000]
 
+        await self._ensure_mock_loaded()
         if self._mock_data is not None:
             for it in self._mock_data.get("items") or []:
                 if it.get("ticket_id") == tid:
@@ -353,6 +384,7 @@ class FeedbackService:
         tid = ticket_id.strip()
         if not TICKET_ID_RE.match(tid):
             return 400, {"ok": False, "error": "invalid_ticket_id"}
+        await self._ensure_mock_loaded()
         if self._mock_data is not None:
             items = self._mock_data.get("items") or []
             before = len(items)
@@ -366,6 +398,7 @@ class FeedbackService:
         """Confirm `att_id` is really listed on `ticket_id` (blocks cross-ticket IDOR)."""
         tid = ticket_id.strip()
         aid = att_id.strip()
+        await self._ensure_mock_loaded()
         if self._mock_data is not None:
             for it in self._mock_data.get("items") or []:
                 if it.get("ticket_id") != tid:
@@ -400,7 +433,7 @@ class FeedbackService:
                 return 404, None, {"ok": False, "error": "attachment_not_found"}
             return own_code, None, {"ok": False, "error": "attachment_lookup_failed"}
 
-        base, tok = self._resolve_upstream()
+        base, tok = await self._resolve_upstream_async()
         if not base or not tok:
             return 503, None, {"ok": False, "error": "feedback_not_configured"}
 

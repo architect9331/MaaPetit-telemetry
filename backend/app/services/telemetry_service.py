@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
+import logging
+import math
+import os
 from pathlib import Path
 import re
+import secrets
+import time
 from typing import Any
 
 from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -18,6 +25,8 @@ from app.db.base import utcnow
 from app.db.models import OfficialRelease, TelemetryEvent, TelemetryIngestCheckpoint
 from app.services.github_service import normalize_version
 from app.services.panel_service import build_dynamic_panels, load_effective_catalog
+
+logger = logging.getLogger(__name__)
 
 NOISE_ACTIONS = frozenset({
     "LogMessageAction",
@@ -73,8 +82,21 @@ FISHING_MODE_LABELS = {
 
 NAV_MODE_LABELS = {
     "bazaar": "前往星空街市（艾莎莎尼传送）",
-    "aisashani": "仅寻路找艾莎莎尼",
-    "custom": "寻路找指定友邻",
+    "isashani_only": "仅寻路找艾莎莎尼",
+    "npc": "寻路找指定友邻",
+    "home": "回到家园",
+    "unknown": "其他寻路",
+}
+
+# Legacy/alternate nav mode ids map onto the canonical catalog keys so admin
+# overrides for either name apply to incoming events.
+NAV_MODE_ALIASES = {
+    "aisashani": "isashani_only",
+    "custom": "npc",
+}
+
+TREE_ROUTE_STYLE_ALIASES = {
+    "line": "white_line",
 }
 
 ASSIST_MODULE_LABELS = {
@@ -154,9 +176,10 @@ def action_meta(action: str, catalog: dict[str, Any] | None = None) -> tuple[str
 
 
 def _median(values: list[float]) -> float | None:
-    if not values:
+    clean = [v for v in values if math.isfinite(v)]
+    if not clean:
         return None
-    s = sorted(values)
+    s = sorted(clean)
     n = len(s)
     mid = n // 2
     if n % 2 == 1:
@@ -164,28 +187,184 @@ def _median(values: list[float]) -> float | None:
     return round((s[mid - 1] + s[mid]) / 2.0, 2)
 
 
+def _safe_float(value: Any, default: float | None = None) -> float | None:
+    """Coerce a finite float, rejecting bool/NaN/Inf and unparseable strings."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return f
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return int(f)
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively replace non-finite floats so JSON/JSONB serialization never fails."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
+def _catalog_labels(catalog: dict[str, Any], section: str, defaults: dict[str, str]) -> dict[str, str]:
+    """Merge catalog overrides over built-in labels so admin overrides take effect."""
+    out = dict(defaults)
+    sect = catalog.get(section) if isinstance(catalog, dict) else None
+    if isinstance(sect, dict):
+        for k, v in sect.items():
+            if isinstance(v, dict):
+                label = v.get("label") or v.get("name")
+                if label:
+                    out[str(k)] = str(label)
+            elif v is not None:
+                out[str(k)] = str(v)
+    return out
+
+
+def _resolve_catalog_label(
+    labels: dict[str, str], key: str, aliases: dict[str, str] | None = None
+) -> str:
+    canon = (aliases or {}).get(key, key)
+    if canon in labels:
+        return labels[canon]
+    return labels.get(key, key)
+
+
+def _is_valid_day(day: str) -> bool:
+    if not day or len(day) != 10:
+        return False
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _server_day_for_file(p: Path, fallback_day: str) -> str:
+    """Authoritative day bucket: server-side JSONL filename date, then file mtime."""
+    if _is_valid_day(fallback_day):
+        return fallback_day
+    try:
+        return datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+    except OSError:
+        return utcnow().strftime("%Y-%m-%d")
+
+
+# Fallback domain salt when no writable persistent salt store is available.
+# The persistent per-install salt lives in <data_dir>/anon_client_salt and is
+# independent of session_secret: rotating the session secret must not rehash
+# every client and break cross-batch unique-client dedup.
+_ANON_CLIENT_SALT = "maapetit-telemetry-anon-client-v3"
+_ANON_SALT_CACHE: dict[str, str] = {}
+
+
+def _read_salt_file(path: Path) -> str:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return raw if len(raw) >= 16 and len(raw) <= 256 else ""
+    except OSError:
+        return ""
+
+
+def _persist_anon_client_salt(settings: Settings) -> str:
+    """Return the per-install anonymous-client HMAC salt, persisting it on first use."""
+    try:
+        path = Path(settings.data_dir) / "anon_client_salt"
+    except Exception:
+        return _ANON_CLIENT_SALT
+    key = str(path)
+    cached = _ANON_SALT_CACHE.get(key)
+    if cached:
+        return cached
+
+    salt = _read_salt_file(path)
+    if salt:
+        _ANON_SALT_CACHE[key] = salt
+        return salt
+
+    candidate = secrets.token_hex(32)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            # Another worker created it concurrently; wait briefly for its write.
+            for _ in range(10):
+                salt = _read_salt_file(path)
+                if salt:
+                    _ANON_SALT_CACHE[key] = salt
+                    return salt
+                time.sleep(0.01)
+            logger.warning("anon_client_salt_unreadable path=%s; using fallback salt", path)
+            return _ANON_CLIENT_SALT
+        try:
+            os.write(fd, candidate.encode("ascii"))
+        finally:
+            os.close(fd)
+        _ANON_SALT_CACHE[key] = candidate
+        return candidate
+    except OSError as exc:
+        logger.warning("anon_client_salt_unavailable path=%s err=%s; using fallback salt", path, exc)
+        _ANON_SALT_CACHE[key] = _ANON_CLIENT_SALT
+        return _ANON_CLIENT_SALT
+
+
 def _fmt_day_from_stem(stem: str) -> str:
     if len(stem) == 8 and stem.isdigit():
-        return f"{stem[0:4]}-{stem[4:6]}-{stem[6:8]}"
+        day = f"{stem[0:4]}-{stem[4:6]}-{stem[6:8]}"
+        if _is_valid_day(day):
+            return day
     return ""
 
 
 def _parse_ts(raw_ts: str, fallback_day: str) -> tuple[datetime, str]:
+    """Parse the client timestamp but pin it to the server-authoritative file day.
+
+    A client clock set to a future date must not sort to the top of failure
+    feeds or affect day ordering: only time-of-day is taken from the client, and
+    the calendar date comes from the server-side JSONL filename/mtime.
+    """
+    server_day = fallback_day if _is_valid_day(fallback_day) else ""
+    server_midnight: datetime | None = None
+    if server_day:
+        server_midnight = datetime.fromisoformat(f"{server_day}T00:00:00+00:00")
+
     s = str(raw_ts or "").strip()
     if s:
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc), dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            dt = dt.astimezone(timezone.utc)
+            if server_midnight is not None:
+                dt = server_midnight.replace(
+                    hour=dt.hour, minute=dt.minute, second=dt.second, microsecond=dt.microsecond
+                )
+                return dt, server_day
+            return dt, dt.strftime("%Y-%m-%d")
         except ValueError:
             pass
-    if fallback_day and len(fallback_day) == 10:
-        try:
-            dt = datetime.fromisoformat(f"{fallback_day}T00:00:00+00:00")
-            return dt, fallback_day
-        except ValueError:
-            pass
+    if server_midnight is not None:
+        return server_midnight, server_day
     now = utcnow()
     return now, now.strftime("%Y-%m-%d")
 
@@ -233,16 +412,22 @@ async def _load_locked_checkpoint(db: AsyncSession, filename: str) -> tuple[Tele
         return cp, True
 
     # No row yet: create the placeholder first so the lock can be taken on it.
-    db.add(
-        TelemetryIngestCheckpoint(
-            filename=filename, byte_offset=0, line_count=0, updated_at=utcnow()
-        )
-    )
+    # Use a savepoint so a concurrent-create IntegrityError does not roll back
+    # the caller's transaction (e.g. a BackgroundJob flushed by admin sync),
+    # and never commit/rollback the caller's outer transaction here. The caller
+    # commits the checkpoint together with the events it guards.
     try:
-        await db.commit()
-    except Exception:
-        # Another ingester created it concurrently — its row wins.
-        await db.rollback()
+        async with db.begin_nested():
+            db.add(
+                TelemetryIngestCheckpoint(
+                    filename=filename, byte_offset=0, line_count=0, updated_at=utcnow()
+                )
+            )
+            await db.flush()
+    except IntegrityError:
+        # Another ingester created it concurrently — its row wins. The savepoint
+        # rollback leaves the surrounding transaction intact.
+        pass
     stmt = select(TelemetryIngestCheckpoint).where(TelemetryIngestCheckpoint.filename == filename)
     if _is_pg(db):
         stmt = stmt.with_for_update()
@@ -282,13 +467,62 @@ async def _bulk_insert_events(db: AsyncSession, rows: list[dict[str, Any]]) -> N
         )
 
 
+def _read_telemetry_file_batch(
+    p: Path, offset: int, limit: int = _INGEST_CHUNK
+) -> tuple[int, int, int, list[tuple[str, dict[str, Any]]], bool]:
+    """Read a bounded batch of complete JSONL records from `offset` (blocking; run in a thread).
+
+    Returns `(new_offset, new_lines, skipped_lines, [(event_hash, record), ...], done)`.
+    Keeping each batch bounded avoids materializing an entire large file in memory.
+    """
+    new_offset = offset
+    new_lines = 0
+    skipped = 0
+    entries: list[tuple[str, dict[str, Any]]] = []
+    done = True
+    with p.open("rb") as fh:
+        fh.seek(offset)
+        while len(entries) < limit:
+            raw_bytes = fh.readline()
+            if not raw_bytes:
+                break
+            line = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not line:
+                # Blank line: safe to consume, nothing to parse.
+                new_offset = fh.tell()
+                continue
+            if not _line_is_complete(raw_bytes, line):
+                # Partial trailing line — stop here and keep the offset so the
+                # next pass re-reads the whole record.
+                break
+            new_offset = fh.tell()
+            new_lines += 1
+            try:
+                rec = json.loads(line)
+            except Exception:
+                skipped += 1
+                continue
+            if not isinstance(rec, dict):
+                skipped += 1
+                continue
+            ehash = sha256_hex(f"{p.name}:{line}")
+            entries.append((ehash, rec))
+        else:
+            # Hit the batch limit before EOF; caller keeps reading from new_offset.
+            done = False
+    return new_offset, new_lines, skipped, entries, done
+
+
 async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str, Any]:
     """Incrementally ingest `telemetry_dir/*.jsonl` into `telemetry_events` using byte checkpoints."""
     tdir = Path(settings.telemetry_dir)
     if not tdir.is_dir():
         return {"ok": True, "available": False, "files_scanned": 0, "inserted": 0, "skipped": 0}
 
-    files = sorted(tdir.glob("*.jsonl"))
+    try:
+        files = await asyncio.to_thread(lambda: sorted(tdir.glob("*.jsonl")))
+    except OSError:
+        files = []
     inserted = 0
     skipped = 0
     files_scanned = 0
@@ -297,7 +531,7 @@ async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str
     for p in files:
         files_scanned += 1
         try:
-            file_size = p.stat().st_size
+            file_size = (await asyncio.to_thread(p.stat)).st_size
         except OSError:
             continue
         cp, _existed = await _load_locked_checkpoint(db, p.name)
@@ -312,86 +546,80 @@ async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str
             continue
 
         fallback_day = _fmt_day_from_stem(p.stem)
-        new_lines = 0
-        new_offset = offset
-        # (event_hash, event row kwargs) for every complete, non-duplicate line.
-        pending: list[tuple[str, dict[str, Any]]] = []
-        with p.open("rb") as fh:
-            fh.seek(offset)
+        server_day = _server_day_for_file(p, fallback_day)
+        anon_salt = _persist_anon_client_salt(settings)
+        total_new_lines = 0
+        cur_offset = offset
+        try:
             while True:
-                raw_bytes = fh.readline()
-                if not raw_bytes:
+                new_offset, batch_lines, file_skipped, entries, done = await asyncio.to_thread(
+                    _read_telemetry_file_batch, p, cur_offset, _INGEST_CHUNK
+                )
+                skipped += file_skipped
+                total_new_lines += batch_lines
+                cur_offset = new_offset
+                # (event_hash, event row kwargs) for this bounded batch.
+                pending: list[tuple[str, dict[str, Any]]] = []
+
+                for ehash, rec in entries:
+                    kind = str(rec.get("kind") or "unknown")
+                    data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+                    aname = str(data.get("action") or data.get("node") or "")
+                    if kind == "task_summary" and aname in NOISE_ACTIONS:
+                        skipped += 1
+                        continue
+
+                    if ehash in existing_hashes_cache:
+                        skipped += 1
+                        continue
+
+                    dt, _client_day = _parse_ts(str(rec.get("ts") or ""), server_day)
+                    # Window bucketing is server-authoritative: a client clock set to a
+                    # future date must not evict real days from the dashboard window.
+                    day_bucket = server_day
+                    raw_client = str(rec.get("client") or "").strip()
+                    client_anon = hmac_anon_client(anon_salt, raw_client, "client") if raw_client else ""
+                    version = normalize_version(str(rec.get("version") or "0.0.0")) or "0.0.0"
+                    outcome = str(data.get("outcome") or "") if kind == "task_summary" else ""
+                    dur_val = data.get("duration_s")
+                    dur_s = _safe_float(dur_val)
+                    data = _sanitize_json_value(data)
+                    metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+                    stop_reason = str(metrics.get("stop_reason") or data.get("stop_reason") or "")[:80]
+
+                    existing_hashes_cache.add(ehash)
+                    pending.append((
+                        ehash,
+                        {
+                            "event_hash": ehash,
+                            "ts": dt,
+                            "day_bucket": day_bucket,
+                            "kind": kind[:40],
+                            "version": version[:80],
+                            "client_anon_hash": client_anon,
+                            "action": aname[:120],
+                            "outcome": outcome[:32],
+                            "duration_s": dur_s,
+                            "stop_reason": stop_reason,
+                            "data": data,
+                        },
+                    ))
+
+                # Deduplicate against the DB in batches instead of one SELECT per line.
+                if pending:
+                    known = await _existing_event_hashes(db, [eh for eh, _ in pending])
+                    rows = [row for eh, row in pending if eh not in known]
+                    skipped += len(pending) - len(rows)
+                    await _bulk_insert_events(db, rows)
+                    inserted += len(rows)
+
+                if done or new_offset == cur_offset:
                     break
-                line = raw_bytes.decode("utf-8", errors="replace").strip()
-                if not line:
-                    # Blank line: safe to consume, nothing to parse.
-                    new_offset = fh.tell()
-                    continue
-                if not _line_is_complete(raw_bytes, line):
-                    # Partial trailing line — stop here and keep the offset so the
-                    # next pass re-reads the whole record.
-                    break
-                new_offset = fh.tell()
-                new_lines += 1
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    skipped += 1
-                    continue
-                if not isinstance(rec, dict):
-                    skipped += 1
-                    continue
+        except OSError:
+            continue
 
-                kind = str(rec.get("kind") or "unknown")
-                data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
-                aname = str(data.get("action") or data.get("node") or "")
-                if kind == "task_summary" and aname in NOISE_ACTIONS:
-                    skipped += 1
-                    continue
-
-                ehash = sha256_hex(f"{p.name}:{line}")
-                if ehash in existing_hashes_cache:
-                    skipped += 1
-                    continue
-
-                dt, day_bucket = _parse_ts(str(rec.get("ts") or ""), fallback_day)
-                raw_client = str(rec.get("client") or "").strip()
-                client_anon = hmac_anon_client(settings.session_secret, raw_client, "v3") if raw_client else ""
-                version = normalize_version(str(rec.get("version") or "0.0.0")) or "0.0.0"
-                outcome = str(data.get("outcome") or "") if kind == "task_summary" else ""
-                dur_val = data.get("duration_s")
-                dur_s = float(dur_val) if isinstance(dur_val, (int, float)) else None
-                metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-                stop_reason = str(metrics.get("stop_reason") or data.get("stop_reason") or "")[:80]
-
-                existing_hashes_cache.add(ehash)
-                pending.append((
-                    ehash,
-                    {
-                        "event_hash": ehash,
-                        "ts": dt,
-                        "day_bucket": day_bucket,
-                        "kind": kind[:40],
-                        "version": version[:80],
-                        "client_anon_hash": client_anon,
-                        "action": aname[:120],
-                        "outcome": outcome[:32],
-                        "duration_s": dur_s,
-                        "stop_reason": stop_reason,
-                        "data": data,
-                    },
-                ))
-
-        # Deduplicate against the DB in batches instead of one SELECT per line.
-        if pending:
-            known = await _existing_event_hashes(db, [eh for eh, _ in pending])
-            rows = [row for eh, row in pending if eh not in known]
-            skipped += len(pending) - len(rows)
-            await _bulk_insert_events(db, rows)
-            inserted += len(rows)
-
-        cp.byte_offset = new_offset
-        cp.line_count = int(cp.line_count or 0) + new_lines
+        cp.byte_offset = cur_offset
+        cp.line_count = int(cp.line_count or 0) + total_new_lines
         cp.updated_at = utcnow()
         await db.commit()
 
@@ -422,11 +650,12 @@ def _new_fishing_bucket() -> dict[str, Any]:
 
 
 def _accumulate_fishing_bucket(bucket: dict[str, Any], duration_s: float, m: dict[str, Any]) -> None:
-    casts = int(m.get("casts") or 0)
-    catches = int(m.get("catches") or 0)
-    gold_catches = int(m.get("gold_catches") or 0)
-    eats = int(m.get("eats") or 0)
-    walk_s = float(m.get("walk_s") or 0.0)
+    duration_s = _safe_float(duration_s, 0.0) or 0.0
+    casts = _safe_int(m.get("casts"), 0)
+    catches = _safe_int(m.get("catches"), 0)
+    gold_catches = _safe_int(m.get("gold_catches"), 0)
+    eats = _safe_int(m.get("eats"), 0)
+    walk_s = _safe_float(m.get("walk_s"), 0.0) or 0.0
     bucket["sessions"] += 1
     if duration_s >= 15.0 or casts > 0:
         bucket["active_sessions"] += 1
@@ -452,7 +681,7 @@ def _accumulate_fishing_bucket(bucket: dict[str, Any], duration_s: float, m: dic
         "hit_casts",
         "fallback_casts",
     ):
-        val = int(m.get(key) or 0)
+        val = _safe_int(m.get(key), 0)
         if val > 0:
             bucket["losses"][key] += val
     if m.get("pose_lost"):
@@ -463,13 +692,13 @@ def _accumulate_fishing_bucket(bucket: dict[str, Any], duration_s: float, m: dic
     cr = m.get("cancel_reasons")
     if isinstance(cr, dict):
         for rk, rv in cr.items():
-            iv = int(rv or 0)
+            iv = _safe_int(rv, 0)
             if iv > 0:
                 bucket["cancel_reasons"][str(rk)] += iv
 
 
 def _finalize_fishing_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
-    dur = float(bucket["total_duration_s"])
+    dur = _safe_float(bucket["total_duration_s"], 0.0) or 0.0
     casts = int(bucket["total_casts"])
     catches = int(bucket["total_catches"])
     gold = int(bucket["total_gold_catches"])
@@ -536,18 +765,19 @@ def _accumulate_tree_bucket(bucket: dict[str, Any], outcome: str, duration_s: fl
     bucket["sessions"] += 1
     if outcome in ("completed", "failed", "exception", "stopped"):
         bucket[outcome] += 1
+    duration_s = _safe_float(duration_s, 0.0) or 0.0
     if 0 <= duration_s < 86400 * 3:
         bucket["total_duration_s"] += float(duration_s)
-    trees = max(0, int(m.get("trees_chopped") or 0))
-    steps = max(0, int(m.get("grid_steps") or 0))
-    eats = max(0, int(m.get("eats") or 0))
+    trees = max(0, _safe_int(m.get("trees_chopped"), 0))
+    steps = max(0, _safe_int(m.get("grid_steps"), 0))
+    eats = max(0, _safe_int(m.get("eats"), 0))
     bucket["total_trees"] += trees
     bucket["total_steps"] += steps
     bucket["total_eats"] += eats
     bucket["trees_list"].append(float(trees))
-    obs = m.get("observe_ms_p50")
-    if isinstance(obs, (int, float)) and 0.0 <= float(obs) <= 5000.0:
-        bucket["observe_ms_p50_list"].append(float(obs))
+    obs = _safe_float(m.get("observe_ms_p50"))
+    if obs is not None and 0.0 <= obs <= 5000.0:
+        bucket["observe_ms_p50_list"].append(obs)
     sr = str(m.get("stop_reason") or "").strip()
     if sr:
         bucket["stop_reasons"][sr] += 1
@@ -556,7 +786,7 @@ def _accumulate_tree_bucket(bucket: dict[str, Any], outcome: str, duration_s: fl
 def _finalize_tree_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     sess = int(bucket["sessions"])
     eff = int(bucket["completed"]) + int(bucket["failed"]) + int(bucket["exception"])
-    dur = float(bucket["total_duration_s"])
+    dur = _safe_float(bucket["total_duration_s"], 0.0) or 0.0
     trees = int(bucket["total_trees"])
     return {
         "sessions": sess,
@@ -607,9 +837,11 @@ async def _load_window_events(
     days: int,
 ) -> tuple[list[str], list[TelemetryEvent], set[str]]:
     days = max(1, min(30, int(days)))
+    today = utcnow().strftime("%Y-%m-%d")
     day_rows = (
         await db.execute(
             select(TelemetryEvent.day_bucket)
+            .where(TelemetryEvent.day_bucket <= today)
             .distinct()
             .order_by(desc(TelemetryEvent.day_bucket))
             .limit(days)
@@ -671,6 +903,12 @@ async def get_dashboard(
         lambda: defaultdict(_new_fishing_bucket)
     )
 
+    fishing_mode_labels = _catalog_labels(catalog, "fishing_modes", FISHING_MODE_LABELS)
+    nav_mode_labels = _catalog_labels(catalog, "nav_modes", NAV_MODE_LABELS)
+    assist_module_labels = _catalog_labels(catalog, "assist_modules", ASSIST_MODULE_LABELS)
+    assist_trigger_labels = _catalog_labels(catalog, "assist_triggers", ASSIST_TRIGGER_LABELS)
+    gfx_preset_labels = _catalog_labels(catalog, "gfx_presets", GFX_PRESET_LABELS)
+
     for ev in events:
         v = ev.version or "0.0.0"
         c = ev.client_anon_hash
@@ -690,8 +928,8 @@ async def get_dashboard(
                     ver_eff_ok[v] += 1
             m = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
             fmode = str(m.get("mode") or FISHING_ACTION_TO_MODE.get(aname) or "")
-            if fmode in FISHING_MODE_LABELS:
-                _accumulate_fishing_bucket(fish_mode_ver[fmode][v], float(ev.duration_s or 0.0), m)
+            if fmode and fmode in fishing_mode_labels:
+                _accumulate_fishing_bucket(fish_mode_ver[fmode][v], _safe_float(ev.duration_s, 0.0) or 0.0, m)
 
     total_unfiltered = len(events)
     versions_list = []
@@ -824,9 +1062,9 @@ async def get_dashboard(
                 fc["other"] += 1
             if d.get("early_stop"):
                 fc["early_stop"] += 1
-            dur_s = ev.duration_s
+            dur_s = _safe_float(ev.duration_s)
             if dur_s is not None and 0 <= dur_s < 86400 * 3:
-                feat_durations[aname].append(float(dur_s))
+                feat_durations[aname].append(dur_s)
 
             m = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
             is_eff = outcome in ("completed", "failed", "exception")
@@ -842,9 +1080,9 @@ async def get_dashboard(
                         cell["effective"] += 1
                         if is_ok:
                             cell["completed"] += 1
-                elif isinstance(mv, (int, float)):
-                    fv = float(mv)
-                    if -1e9 < fv < 1e9:
+                elif isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                    fv = _safe_float(mv)
+                    if fv is not None and -1e9 < fv < 1e9:
                         action_num_metrics[aname][mk].append(fv)
                 elif isinstance(mv, str):
                     sv = mv.strip()
@@ -857,32 +1095,32 @@ async def get_dashboard(
                                 cell["completed"] += 1
 
             fmode = str(m.get("mode") or FISHING_ACTION_TO_MODE.get(aname) or "")
-            if fmode in FISHING_MODE_LABELS:
-                _accumulate_fishing_bucket(fish_by_mode[fmode], float(dur_s or 0.0), m)
-                _accumulate_fishing_bucket(fish_by_variant[_fishing_variant_key(fmode, m)], float(dur_s or 0.0), m)
+            if fmode and fmode in fishing_mode_labels:
+                _accumulate_fishing_bucket(fish_by_mode[fmode], dur_s or 0.0, m)
+                _accumulate_fishing_bucket(fish_by_variant[_fishing_variant_key(fmode, m)], dur_s or 0.0, m)
                 if fmode == "inland_lake":
                     sb = str(m.get("seg_backend") or "unknown").strip() or "unknown"
-                    _accumulate_fishing_bucket(inland_by_backend[sb], float(dur_s or 0.0), m)
+                    _accumulate_fishing_bucket(inland_by_backend[sb], dur_s or 0.0, m)
                     if "enable_sprint" in m:
                         sp = "直道疾跑开" if bool(m.get("enable_sprint")) else "全程步行"
-                        _accumulate_fishing_bucket(inland_by_sprint[sp], float(dur_s or 0.0), m)
+                        _accumulate_fishing_bucket(inland_by_sprint[sp], dur_s or 0.0, m)
 
             if aname == "maapetit.tree_chopping":
                 rstyle = str(m.get("route_style") or "line").strip().lower() or "line"
-                _accumulate_tree_bucket(tree_by_style[rstyle], outcome, float(dur_s or 0.0), m)
-                if rstyle == "line":
+                _accumulate_tree_bucket(tree_by_style[rstyle], outcome, dur_s or 0.0, m)
+                if rstyle in ("line", "white_line"):
                     det = str(m.get("line_detector") or "cv").strip().lower() or "cv"
-                    _accumulate_tree_bucket(tree_line_by_detector[det], outcome, float(dur_s or 0.0), m)
+                    _accumulate_tree_bucket(tree_line_by_detector[det], outcome, dur_s or 0.0, m)
                     sback = str(m.get("seg_backend") or ("cv" if det == "cv" else "unknown")).strip() or "cv"
-                    _accumulate_tree_bucket(tree_line_by_backend[sback], outcome, float(dur_s or 0.0), m)
+                    _accumulate_tree_bucket(tree_line_by_backend[sback], outcome, dur_s or 0.0, m)
 
             if aname == "maapetit.recipe_explore":
                 recipe_runs += 1
                 if outcome == "completed":
                     recipe_completed += 1
-                recipe_new_unlocked += max(0, int(m.get("new_unlocked") or 0))
-                recipe_reused += max(0, int(m.get("reused_catalog") or 0))
-                recipe_missed += max(0, int(m.get("missed_cards") or 0))
+                recipe_new_unlocked += max(0, _safe_int(m.get("new_unlocked"), 0))
+                recipe_reused += max(0, _safe_int(m.get("reused_catalog"), 0))
+                recipe_missed += max(0, _safe_int(m.get("missed_cards"), 0))
                 rm = str(m.get("mode") or "unknown").strip()
                 if rm:
                     recipe_modes[rm] += 1
@@ -906,33 +1144,37 @@ async def get_dashboard(
                 nb[out] += 1
             else:
                 nb["other"] += 1
-            dur = d.get("duration_s")
-            if isinstance(dur, (int, float)) and 0 <= dur < 3600:
-                nb["durations"].append(float(dur))
+            dur = _safe_float(d.get("duration_s"))
+            if dur is not None and 0 <= dur < 3600:
+                nb["durations"].append(dur)
 
         elif k == "rhythm_session":
             out = str(d.get("outcome") or "unknown")
             rhythm_outcomes[out] += 1
-            if isinstance(d.get("rounds"), (int, float)):
-                rhythm_rounds.append(float(d["rounds"]))
-            if isinstance(d.get("notes_played"), (int, float)):
-                rhythm_notes.append(float(d["notes_played"]))
-            if isinstance(d.get("avg_bar_sec"), (int, float)) and d["avg_bar_sec"] > 0:
-                rhythm_bars.append(float(d["avg_bar_sec"]))
-            if isinstance(d.get("duration_s"), (int, float)) and d["duration_s"] >= 0:
-                rhythm_durs.append(float(d["duration_s"]))
+            rv = _safe_float(d.get("rounds"))
+            if rv is not None:
+                rhythm_rounds.append(rv)
+            nv = _safe_float(d.get("notes_played"))
+            if nv is not None:
+                rhythm_notes.append(nv)
+            bv = _safe_float(d.get("avg_bar_sec"))
+            if bv is not None and bv > 0:
+                rhythm_bars.append(bv)
+            dv = _safe_float(d.get("duration_s"))
+            if dv is not None and dv >= 0:
+                rhythm_durs.append(dv)
 
         elif k == "assist_summary":
             assist_sessions += 1
-            dur = d.get("duration_s")
-            if isinstance(dur, (int, float)) and 0 <= dur < 86400 * 3:
-                assist_duration_s += float(dur)
+            dur = _safe_float(d.get("duration_s"))
+            if dur is not None and 0 <= dur < 86400 * 3:
+                assist_duration_s += dur
             enabled = d.get("enabled")
             if isinstance(enabled, list):
                 for mod in enabled:
                     assist_enabled[str(mod)] += 1
-            for tkey in ASSIST_TRIGGER_LABELS:
-                val = int(d.get(tkey) or 0)
+            for tkey in assist_trigger_labels:
+                val = _safe_int(d.get(tkey), 0)
                 if val > 0:
                     assist_triggers[tkey] += val
 
@@ -944,15 +1186,15 @@ async def get_dashboard(
                 env_res[f"{fwh[0]}×{fwh[1]}"] += 1
             gfx = d.get("gfx") if isinstance(d.get("gfx"), dict) else {}
             preset_key = str(gfx.get("preset", "unknown"))
-            env_preset[GFX_PRESET_LABELS.get(preset_key, preset_key)] += 1
+            env_preset[gfx_preset_labels.get(preset_key, preset_key)] += 1
             hdr_val = d.get("hdr")
             hdr_label = "开启 HDR" if hdr_val is True else ("关闭 HDR" if hdr_val is False else "未知")
             env_hdr[hdr_label] += 1
-            dpi = d.get("dpi_scale")
-            if isinstance(dpi, (int, float)):
-                env_dpi[f"{int(round(float(dpi) * 100))}%"] += 1
+            dpi = _safe_float(d.get("dpi_scale"))
+            if dpi is not None and dpi != 0:
+                env_dpi[f"{int(round(dpi * 100))}%"] += 1
             mons = d.get("monitors")
-            if isinstance(mons, int) and mons > 0:
+            if isinstance(mons, int) and not isinstance(mons, bool) and mons > 0:
                 env_monitors[f"{mons} 屏"] += 1
             os_v = str(d.get("os") or "").strip().lower()
             if os_v:
@@ -961,17 +1203,19 @@ async def get_dashboard(
             if os_maj:
                 env_os_major[os_maj] += 1
             cores = d.get("cpu_cores")
-            if isinstance(cores, int) and 1 <= cores <= 256:
+            if isinstance(cores, int) and not isinstance(cores, bool) and 1 <= cores <= 256:
                 env_cpu_cores[f"{cores} 核"] += 1
             ort_p = str(d.get("ort_provider") or "").strip().lower()
             if ort_p:
                 env_ort[ort_p] += 1
-            if isinstance(d.get("capture_ms_p50"), (int, float)):
-                env_cap_p50.append(float(d["capture_ms_p50"]))
-            if isinstance(d.get("capture_ms_p95"), (int, float)):
-                env_cap_p95.append(float(d["capture_ms_p95"]))
-            if isinstance(d.get("ocr_ms_p50"), (int, float)):
-                env_ocr_p50.append(float(d["ocr_ms_p50"]))
+            for src_key, dest_list in (
+                ("capture_ms_p50", env_cap_p50),
+                ("capture_ms_p95", env_cap_p95),
+                ("ocr_ms_p50", env_ocr_p50),
+            ):
+                fv = _safe_float(d.get(src_key))
+                if fv is not None:
+                    dest_list.append(fv)
 
     daily_trend = []
     for day in all_days:
@@ -1160,12 +1404,14 @@ async def get_dashboard(
     health_alerts.sort(key=lambda a: (0 if a["severity"] == "critical" else 1, -a.get("effective_runs", 0)))
 
     fishing_modes_out = []
-    for mode_id in ("coastal", "inland_lake", "bazaar_bridge", "spot"):
+    canonical_fish_modes = ("coastal", "inland_lake", "bazaar_bridge", "spot")
+    extra_fish_modes = sorted(k for k in fish_by_mode if k not in canonical_fish_modes)
+    for mode_id in (*canonical_fish_modes, *extra_fish_modes):
         if mode_id not in fish_by_mode:
             continue
         item = _finalize_fishing_bucket(fish_by_mode[mode_id])
         item["mode"] = mode_id
-        item["label"] = FISHING_MODE_LABELS.get(mode_id, mode_id)
+        item["label"] = fishing_mode_labels.get(mode_id, mode_id)
         v_rows = []
         for v in matrix_versions_asc:
             if v in fish_mode_ver[mode_id]:
@@ -1193,7 +1439,7 @@ async def get_dashboard(
         total = nb["reached"] + nb["failed"] + nb["timeout"] + nb["map_track_failed"] + nb["other"]
         nav_out.append({
             "mode": mode,
-            "label": NAV_MODE_LABELS.get(mode, mode),
+            "label": _resolve_catalog_label(nav_mode_labels, mode, NAV_MODE_ALIASES),
             "total": total,
             "reached": nb["reached"],
             "failed": nb["failed"],
@@ -1223,14 +1469,14 @@ async def get_dashboard(
         "enabled_modules": [
             {
                 "id": mid,
-                "label": ASSIST_MODULE_LABELS.get(mid, mid),
+                "label": assist_module_labels.get(mid, mid),
                 "sessions": cnt,
                 "rate": round(cnt / assist_sessions, 4) if assist_sessions else 0.0,
             }
             for mid, cnt in sorted(assist_enabled.items(), key=lambda kv: -kv[1])
         ],
         "triggers": [
-            {"id": tid, "label": ASSIST_TRIGGER_LABELS.get(tid, tid), "count": cnt}
+            {"id": tid, "label": assist_trigger_labels.get(tid, tid), "count": cnt}
             for tid, cnt in sorted(assist_triggers.items(), key=lambda kv: -kv[1])
         ],
     }
@@ -1252,11 +1498,31 @@ async def get_dashboard(
         "ocr_ms_p50_median": _median(env_ocr_p50),
     }
 
-    tree_style_labels = {"line": "白线路线", "tiles": "彩色地砖（旧）", "blind": "双列蛇形盲砍"}
-    tree_det_labels = {"cv": "经典视觉 (cv)", "ai": "4 类 AI 分割 (ai)"}
+    tree_style_labels = _catalog_labels(
+        catalog,
+        "tree_route_styles",
+        {
+            "white_line": "白线寻路",
+            "grid": "网格树阵",
+            "tiles": "彩色地砖（旧）",
+            "blind": "双列蛇形盲砍",
+            "unknown": "未标注",
+        },
+    )
+    tree_det_labels = _catalog_labels(
+        catalog,
+        "tree_line_detectors",
+        {"cv": "经典视觉 (cv)", "ai": "4 类 AI 分割 (ai)"},
+    )
     tree_out = {
         "by_route_style": [
-            {"id": sid, "label": tree_style_labels.get(sid, sid), **_finalize_tree_bucket(b)}
+            {
+                "id": sid,
+                "label": _resolve_catalog_label(
+                    tree_style_labels, sid, TREE_ROUTE_STYLE_ALIASES
+                ),
+                **_finalize_tree_bucket(b),
+            }
             for sid, b in sorted(tree_by_style.items(), key=lambda kv: -kv[1]["sessions"])
         ],
         "white_line_ab": [
@@ -1377,7 +1643,7 @@ async def get_dashboard(
         "env": env_out,
     }
     result["panels"] = build_dynamic_panels(result, catalog)
-    return result
+    return _sanitize_json_value(result)
 
 
 async def get_release_diff(
@@ -1467,14 +1733,20 @@ async def get_release_diff(
 
     b_fish = {m["mode"]: m for m in base_d["fishing"]["by_mode"]}
     t_fish = {m["mode"]: m for m in targ_d["fishing"]["by_mode"]}
+    fishing_mode_labels = _catalog_labels(catalog, "fishing_modes", FISHING_MODE_LABELS)
     fish_diffs = []
-    for mid in ("coastal", "inland_lake", "bazaar_bridge", "spot"):
+    canonical_fish_modes = ("coastal", "inland_lake", "bazaar_bridge", "spot")
+    all_fish_modes = [
+        *canonical_fish_modes,
+        *sorted(k for k in (set(b_fish) | set(t_fish)) if k not in canonical_fish_modes),
+    ]
+    for mid in all_fish_modes:
         bm, tm = b_fish.get(mid), t_fish.get(mid)
         if not bm and not tm:
             continue
         fish_diffs.append({
             "mode": mid,
-            "label": FISHING_MODE_LABELS.get(mid, mid),
+            "label": fishing_mode_labels.get(mid, mid),
             "base_sessions": bm["active_sessions"] if bm else 0,
             "target_sessions": tm["active_sessions"] if tm else 0,
             "base_cph": bm["catches_per_hour"] if bm else None,
@@ -1528,10 +1800,12 @@ async def get_recent_failures(
     catalog = await load_effective_catalog(db)
     stop_labels = catalog.get("stop_reasons") if isinstance(catalog.get("stop_reasons"), dict) else {}
 
+    today = utcnow().strftime("%Y-%m-%d")
     window_days = sorted(
         (
             await db.execute(
                 select(TelemetryEvent.day_bucket)
+                .where(TelemetryEvent.day_bucket <= today)
                 .distinct()
                 .order_by(desc(TelemetryEvent.day_bucket))
                 .limit(days)
@@ -1597,8 +1871,12 @@ async def get_recent_failures(
         )
         compact_metrics: dict[str, Any] = {}
         for mk, mv in list(m.items())[:12]:
-            if isinstance(mv, (int, float, bool)) or (isinstance(mv, str) and len(mv) <= 48):
+            if isinstance(mv, bool) or (isinstance(mv, str) and len(mv) <= 48):
                 compact_metrics[mk] = mv
+            elif isinstance(mv, (int, float)):
+                fv = _safe_float(mv)
+                if fv is not None:
+                    compact_metrics[mk] = fv
         label, cat = action_meta(aname, catalog)
         items.append({
             "ts": ev.ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1607,7 +1885,7 @@ async def get_recent_failures(
             "action_label": label,
             "category": cat,
             "outcome": ev.outcome,
-            "duration_s": round(float(ev.duration_s or 0.0), 1),
+            "duration_s": round(_safe_float(ev.duration_s, 0.0) or 0.0, 1),
             "stop_reason": sr,
             "stop_reason_label": str(stop_labels.get(sr, sr)) if sr else "",
             "error": err_msg,
@@ -1618,10 +1896,10 @@ async def get_recent_failures(
         {"id": act, "label": action_meta(act, catalog)[0], "count": cnt}
         for act, cnt in sorted(action_counts.items(), key=lambda kv: -kv[1])[:25]
     ]
-    return {
+    return _sanitize_json_value({
         "ok": True,
         "days": days,
         "total_shown": len(items),
         "actions": facets_actions,
         "items": items,
-    }
+    })
