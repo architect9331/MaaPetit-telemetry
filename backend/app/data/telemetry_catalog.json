@@ -1,0 +1,122 @@
+{
+  "actions": {
+    "fishing_coastal": { "label": "海岸巡逻自动钓鱼", "category": "钓鱼" },
+    "fishing_spot": { "label": "定点自动钓鱼", "category": "钓鱼" },
+    "fishing_bazaar_bridge": { "label": "星空街市绕桥钓鱼", "category": "钓鱼" },
+    "fishing_inland_lake": { "label": "鱼塘自动钓鱼", "category": "钓鱼" },
+    "tree_chopping": { "label": "自动砍树", "category": "采集" },
+    "cooking": { "label": "自动做菜", "category": "生活" },
+    "recipe_explore": { "label": "菜谱探索与配方提示", "category": "生活" },
+    "daily_login_claims": { "label": "日常领奖一键清", "category": "日常" },
+    "bazaar_social": { "label": "星空街市·每日交游", "category": "日常" },
+    "auto_navigate": { "label": "自动寻路", "category": "导航" },
+    "home_visit_recovery": { "label": "拜访回家自动复位", "category": "导航" },
+    "shop_buy": { "label": "商店批量购买", "category": "生活" },
+    "rhythm_assist": { "label": "音游辅助", "category": "辅助" },
+    "resident_assist": { "label": "常驻辅助", "category": "辅助" }
+  },
+  "fishing_modes": {
+    "coastal": "海岸巡逻钓鱼",
+    "inland_lake": "鱼塘自动钓鱼",
+    "bazaar_bridge": "星空街市绕桥钓鱼",
+    "spot": "定点自动钓鱼"
+  },
+  "tree_route_styles": {
+    "grid": "网格树阵",
+    "white_line": "白线寻路",
+    "unknown": "未标注"
+  },
+  "tree_line_detectors": {
+    "cv": "经典视觉 (cv)",
+    "ai": "4 类 AI 分割 (ai)"
+  },
+  "nav_modes": {
+    "bazaar": "前往星空街市（艾莎莎尼传送）",
+    "isashani_only": "仅寻路找艾莎莎尼",
+    "npc": "寻路找指定友邻",
+    "home": "回到家园",
+    "unknown": "其他寻路"
+  },
+  "assist_modules": {
+    "auto_eat": "自动吃食物",
+    "auto_jump": "自动跳跃",
+    "auto_sprint": "自动冲刺",
+    "cooking": "做菜辅助",
+    "encyclopedia": "万象收藏领奖",
+    "footprints": "足迹手册领奖",
+    "auto_dialogue": "自动推对话",
+    "dialogue": "自动推对话",
+    "auto_pickup": "自动拾取",
+    "pickup": "自动拾取",
+    "auto_fish": "手动钓鱼收线辅助",
+    "auto_catch": "钓鱼自动提钩",
+    "fishing": "手动钓鱼收线辅助",
+    "auto_bug": "捕虫辅助",
+    "bug": "捕虫辅助",
+    "rhythm": "音游辅助"
+  },
+  "assist_triggers": {
+    "advances": "对话推进",
+    "choice_blocks": "黑名单拦截选项",
+    "pickups": "自动拾取",
+    "reels": "收线辅助",
+    "eats": "自动进食",
+    "jumps": "自动跳跃",
+    "catches": "钓鱼完成",
+    "bugs": "捕虫触发",
+    "cooking_clicks": "烹饪点击",
+    "rhythm_runs": "音游场次",
+    "footprints_claims": "足迹领奖",
+    "encyclopedia_claims": "万象收藏领奖"
+  },
+  "stop_reasons": {
+    "route_end": "走完终点",
+    "line_lost": "丢失白线",
+    "no_start_line": "起点无白线",
+    "vitality_exhausted": "生机耗尽",
+    "no_stamina": "体力耗尽",
+    "max_trees_reached": "达砍树上限",
+    "stopped": "手动停止",
+    "manual": "手动停止",
+    "completed": "正常完成",
+    "axe_equip_failed": "切斧失败",
+    "network_disconnected": "断网",
+    "target_lost": "目标丢失",
+    "out_of_range": "超出射程",
+    "no_reticle": "未见准星",
+    "on_target_miss": "瞄准未命中",
+    "timeout": "等待超时",
+    "probe_incomplete": "探测未完成",
+    "without_live_target": "无存活鱼影"
+  },
+  "metric_labels": {
+    "catches": "钓获数",
+    "casts": "抛竿数",
+    "gold_catches": "金鱼数",
+    "trees_chopped": "砍树数",
+    "grid_steps": "步数",
+    "eats": "进食次数",
+    "observe_ms_p50": "感知延迟 p50 (ms)",
+    "rounds": "轮数",
+    "notes": "音符数",
+    "new_unlocked": "新解锁菜谱",
+    "reused_catalog": "复用图鉴",
+    "missed_cards": "漏判卡片",
+    "line_detector": "白线方案",
+    "seg_backend": "分割后端",
+    "route_style": "路线模式",
+    "stop_reason": "停止原因",
+    "target_quality": "目标品质",
+    "cast_strategy": "抛竿策略",
+    "enable_sprint": "启用疾跑",
+    "mode": "运行模式"
+  },
+  "gfx_presets": {
+    "0": "极低 (0)",
+    "1": "低 (1)",
+    "2": "中 (2)",
+    "3": "高 (3)",
+    "4": "极高 (4)",
+    "unknown": "未知"
+  }
+}

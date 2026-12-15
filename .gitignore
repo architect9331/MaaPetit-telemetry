@@ -38,3 +38,6 @@ Thumbs.db
 .mcp.json
 AGENTS.override.md
 CLAUDE*.md
+
+# App data (static catalog) is tracked; only runtime state dirs are ignored
+!backend/app/data/
