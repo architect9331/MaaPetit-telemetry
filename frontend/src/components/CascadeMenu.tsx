@@ -327,8 +327,10 @@ export function CascadeMenu({
         id={`${menuId}-trigger`}
         aria-haspopup="menu"
         aria-expanded={open}
-        className={`inline-flex items-center gap-1 px-3 py-2 rounded-[8px] text-[14px] font-medium transition-colors cursor-pointer ${
-          active || open ? 'text-[#181818] bg-[var(--surface)]' : 'text-[var(--ink-muted)] hover:text-[#181818]'
+        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-[8px] text-[13px] font-medium transition-colors cursor-pointer ${
+          active || open
+            ? 'text-[var(--text)] bg-[var(--surface)]'
+            : 'text-[var(--text-2)] hover:text-[var(--text)]'
         } ${triggerClassName}`}
         onClick={() => {
           if (onDirectClick && items.length === 1 && !items[0].children) {
@@ -399,10 +401,10 @@ export function CascadeMenu({
                 data-menuitem="true"
                 aria-haspopup={hasSub ? 'menu' : undefined}
                 aria-expanded={hasSub ? isSubOpen : undefined}
-                className={`flex items-center justify-between gap-3 w-full px-3 py-2 rounded-[10px] text-[14px] text-left cursor-pointer transition-colors ${
+                className={`flex items-center justify-between gap-3 w-full px-3 py-2 rounded-[8px] text-[13px] text-left cursor-pointer transition-colors ${
                   isSubOpen
-                    ? 'bg-[var(--surface)] text-[#181818] font-medium'
-                    : 'text-[#181818] hover:bg-[var(--surface)]'
+                    ? 'bg-[var(--surface-2)] text-[var(--text)] font-medium'
+                    : 'text-[var(--text)] hover:bg-[var(--surface-2)]'
                 }`}
                 onPointerEnter={(e) => handleParentItemPointerEnter(item, e)}
                 onPointerLeave={(e) => {
@@ -468,7 +470,7 @@ export function CascadeMenu({
                 type="button"
                 role="menuitem"
                 data-menuitem="true"
-                className="flex items-center gap-2 w-full px-3 py-2 rounded-[10px] text-[14px] text-[#181818] text-left hover:bg-[var(--surface)] cursor-pointer transition-colors"
+                className="flex items-center gap-2 w-full px-3 py-2 rounded-[8px] text-[13px] text-[var(--text)] text-left hover:bg-[var(--surface-2)] cursor-pointer transition-colors"
                 onClick={() => {
                   sub.onSelect?.();
                   closeAll();

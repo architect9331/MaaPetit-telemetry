@@ -1,10 +1,23 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-scene="app">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex, nofollow" />
     <title>MaaPetit Telemetry</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('maapetit-theme');
+          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark';
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.dataset.scene = 'app';
+        } catch (e) {
+          document.documentElement.dataset.theme = 'dark';
+          document.documentElement.dataset.scene = 'app';
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

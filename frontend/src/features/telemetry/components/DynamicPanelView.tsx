@@ -1,24 +1,19 @@
 import { fmtNum } from '../../../api/client';
 import type { DynamicPanel } from '../../../api/types';
-import { Chart } from '../../../components/Chart';
+import { Chart, type ChartTheme, getChartTheme } from '../../../components/Chart';
 import { DataTable } from '../../../components/DataTable';
+import { useTheme } from '../../../styles/theme';
 import { MetricBarList } from './MetricBarList';
 
-const MONO_ACCENT_PALETTE = ['#0071E3', '#181818', '#6A6A6A', '#AEAEB2', '#D1D1D6', '#E8E8ED'];
-
-function renderWidget(w: Record<string, any>, idx: number) {
+function renderWidget(w: Record<string, any>, idx: number, ct: ChartTheme) {
   if (w.type === 'kpi_row' && Array.isArray(w.items)) {
     return (
-      <div key={`kpi-${idx}`} className="lg:col-span-2 grid grid-cols-2 lg:grid-cols-4 gap-6">
+      <div key={`kpi-${idx}`} className="lg:col-span-2 mp-kpi-strip">
         {w.items.map((it: any, k: number) => (
-          <div key={k} className="bg-[var(--surface)] rounded-[16px] p-6">
-            <div className="text-[14px] text-[var(--ink-muted)] mb-2">{it.label}</div>
-            <div className="text-[28px] font-bold tracking-tight text-[#181818] num">
-              {it.value}
-            </div>
-            {it.hint && (
-              <div className="mt-2 text-[12px] text-[var(--ink-muted)] num">{it.hint}</div>
-            )}
+          <div key={k} className="mp-kpi-cell">
+            <div className="mp-kpi-label">{it.label}</div>
+            <div className="mp-kpi-value">{it.value}</div>
+            {it.hint && <div className="mp-kpi-sub">{it.hint}</div>}
           </div>
         ))}
       </div>
@@ -28,22 +23,20 @@ function renderWidget(w: Record<string, any>, idx: number) {
   if (w.type === 'comparison_cards' && Array.isArray(w.cards)) {
     const colClass = w.columns === 3 ? 'md:grid-cols-3' : 'md:grid-cols-2';
     return (
-      <div key={`cmp-${idx}`} className="lg:col-span-2 space-y-6">
+      <div key={`cmp-${idx}`} className="lg:col-span-2 space-y-5">
         {w.title && <h2 className="mp-title">{w.title}</h2>}
         <div className={`grid grid-cols-1 ${colClass} gap-6`}>
           {w.cards.map((c: any, k: number) => (
-            <div key={k} className="bg-[var(--surface)] rounded-[16px] p-6 space-y-5">
+            <div key={k} className="mp-card space-y-5">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[16px] font-semibold text-[#181818] truncate">
+                  <span className="text-[15px] font-medium text-[var(--text)] truncate">
                     {c.title}
                   </span>
                   {c.badge && (
                     <span
-                      className={`px-2 py-0.5 rounded-[8px] text-[12px] font-medium shrink-0 num ${
-                        c.badge_tone === 'accent'
-                          ? 'bg-[var(--accent-soft)] text-[#0071E3]'
-                          : 'bg-[var(--bg)] text-[var(--ink-muted)]'
+                      className={`mp-tag mono shrink-0 num ${
+                        c.badge_tone === 'accent' ? 'mp-tag-accent' : ''
                       }`}
                     >
                       {c.badge}
@@ -51,19 +44,17 @@ function renderWidget(w: Record<string, any>, idx: number) {
                   )}
                 </div>
                 {c.meta && (
-                  <span className="text-[12px] text-[var(--ink-muted)] num shrink-0">
-                    {c.meta}
-                  </span>
+                  <span className="mp-meta num shrink-0">{c.meta}</span>
                 )}
               </div>
 
               <div className="grid grid-cols-3 gap-4">
                 {(c.metrics || []).map((m: any, j: number) => (
-                  <div key={j}>
-                    <div className="text-[12px] text-[var(--ink-muted)] mb-1">{m.label}</div>
+                  <div key={j} className="space-y-1">
+                    <div className="text-[12px] text-[var(--text-2)]">{m.label}</div>
                     <div
-                      className={`text-[20px] font-bold tracking-tight num ${
-                        m.highlight ? 'text-[#0071E3]' : 'text-[#181818]'
+                      className={`text-[20px] font-medium tracking-tight num ${
+                        m.highlight ? 'text-[var(--accent-text)]' : 'text-[var(--text)]'
                       }`}
                     >
                       {m.value}
@@ -73,7 +64,7 @@ function renderWidget(w: Record<string, any>, idx: number) {
               </div>
 
               {Array.isArray(c.footnotes) && c.footnotes.length > 0 && (
-                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-[var(--ink-muted)] num">
+                <div className="flex flex-wrap gap-x-3 gap-y-1 mp-meta num">
                   {c.footnotes.map((fn: string, fidx: number) => (
                     <span key={fidx}>
                       {fidx > 0 ? '· ' : ''}
@@ -96,16 +87,16 @@ function renderWidget(w: Record<string, any>, idx: number) {
 
     const option = isDonut
       ? {
-          color: MONO_ACCENT_PALETTE,
+          color: ct.palette,
           tooltip: { trigger: 'item' as const, formatter: '{b}: {c} ({d}%)' },
-          legend: { bottom: 0, textStyle: { color: '#6A6A6A', fontSize: 12 } },
+          legend: { bottom: 0, textStyle: { color: ct.textMuted, fontSize: 12 } },
           series: [
             {
               type: 'pie' as const,
-              radius: ['48%', '74%'],
-              center: ['50%', '44%'],
+              radius: ['52%', '76%'],
+              center: ['50%', '43%'],
               label: { show: false },
-              itemStyle: { borderColor: '#FFFFFF', borderWidth: 2 },
+              itemStyle: { borderColor: ct.pieBorder, borderWidth: 2 },
               data: w.x.map((name: string, i: number) => ({
                 name,
                 value: series[0]?.data?.[i] ?? 0,
@@ -114,22 +105,23 @@ function renderWidget(w: Record<string, any>, idx: number) {
           ],
         }
       : {
-          color: MONO_ACCENT_PALETTE,
+          color: ct.palette,
           tooltip: { trigger: 'axis' as const },
-          legend: { top: 0, right: 0, textStyle: { color: '#6A6A6A', fontSize: 12 } },
-          grid: { left: 16, right: 16, top: 36, bottom: 24, containLabel: true },
+          legend: { top: 0, right: 0, textStyle: { color: ct.textMuted, fontSize: 12 } },
+          grid: { left: 12, right: 12, top: 36, bottom: 20, containLabel: true },
           xAxis: {
             type: 'category' as const,
             data: w.x,
-            axisLine: { lineStyle: { color: '#E8E8ED' } },
+            axisLine: { lineStyle: { color: ct.axisLine } },
             axisTick: { show: false },
+            axisLabel: { color: ct.textMuted, fontSize: 11 },
           },
           yAxis: {
             type: 'value' as const,
             name: w.y_label || '',
-            nameTextStyle: { color: '#6A6A6A', fontSize: 12 },
-            splitLine: { lineStyle: { color: '#F5F5F7' } },
-            axisLabel: { color: '#6A6A6A' },
+            nameTextStyle: { color: ct.textMuted, fontSize: 11 },
+            splitLine: { lineStyle: { color: ct.splitLine } },
+            axisLabel: { color: ct.textMuted, fontSize: 11 },
           },
           series: series.map((s: any) =>
             w.chart_type === 'grouped_bar'
@@ -145,7 +137,7 @@ function renderWidget(w: Record<string, any>, idx: number) {
                   type: 'line' as const,
                   smooth: true,
                   connectNulls: true,
-                  symbolSize: 6,
+                  symbolSize: 5,
                   lineStyle: { width: 2 },
                   data: s.data,
                 },
@@ -194,7 +186,7 @@ function renderWidget(w: Record<string, any>, idx: number) {
               const raw = r[c.key];
               const text = typeof raw === 'number' ? fmtNum(raw) : String(raw ?? '—');
               return (
-                <span className={`${cIdx === 0 ? 'font-medium text-[#181818]' : 'num'}`}>
+                <span className={`${cIdx === 0 ? 'font-medium text-[var(--text)]' : 'num'}`}>
                   {text}
                 </span>
               );
@@ -209,18 +201,21 @@ function renderWidget(w: Record<string, any>, idx: number) {
 }
 
 export function DynamicPanelView({ panel }: { panel: DynamicPanel }) {
+  const { theme } = useTheme();
+  const ct = getChartTheme(theme);
   const widgets = panel.widgets || [];
+
   if (widgets.length === 0) {
     return (
-      <div className="py-12 text-center text-[14px] text-[var(--ink-muted)]">
+      <div className="py-12 text-center text-[14px] text-[var(--text-2)]">
         当前筛选条件下暂无专题数据
       </div>
     );
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-12">
-      {widgets.map((w, idx) => renderWidget(w, idx))}
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-10">
+      {widgets.map((w, idx) => renderWidget(w, idx, ct))}
     </div>
   );
 }

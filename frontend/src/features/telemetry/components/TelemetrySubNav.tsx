@@ -22,8 +22,8 @@ export function TelemetrySubNav({
   ];
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-wrap items-center gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center gap-5">
         <h1 className="mp-page-title">{title}</h1>
         <div className="mp-seg" role="tablist" aria-label="遥测视图切换">
           {tabs.map((tab) => {

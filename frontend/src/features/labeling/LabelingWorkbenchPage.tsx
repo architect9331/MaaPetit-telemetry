@@ -91,19 +91,19 @@ function RailButton({
       title={tip}
       aria-label={tip}
       onClick={onClick}
-      className={`relative w-[60px] py-1.5 px-1 rounded-[10px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+      className={`relative w-[60px] py-1.5 px-1 rounded-[8px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
         active
-          ? 'bg-[var(--accent-soft)] text-[#0071E3] ring-1 ring-[#0071E3]/30'
+          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
           : accent
-            ? 'text-[#15803D] hover:bg-[#F0FDF4]'
-            : 'text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[#181818]'
+            ? 'text-[var(--ok)] hover:bg-[var(--ok-soft)]'
+            : 'text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--text)]'
       }`}
     >
-      <AppIcon name={icon} color={active ? '#0071E3' : accent ? '#15803D' : 'currentColor'} />
+      <AppIcon name={icon} color={active ? 'var(--accent-text)' : accent ? 'var(--ok)' : 'currentColor'} />
       <span className="leading-tight truncate max-w-full">{label}</span>
       {badgeDot && (
         <span
-          className="absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-[#0071E3]"
+          className="absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-[var(--accent)]"
           aria-hidden="true"
         />
       )}
@@ -758,14 +758,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
     ctx.save();
     ctx.scale(dpr, dpr);
-    ctx.fillStyle = '#F5F5F7';
-    ctx.fillRect(0, 0, rect.width, rect.height);
+    ctx.clearRect(0, 0, rect.width, rect.height);
 
     const tf = computeTransform(rect.width, rect.height, img.naturalWidth, img.naturalHeight, zoom, pan);
 
     // Subtle crisp border around image
     ctx.drawImage(img, tf.ox, tf.oy, tf.drawW, tf.drawH);
-    ctx.strokeStyle = 'rgba(24, 24, 24, 0.12)';
+    ctx.strokeStyle = 'rgba(128, 134, 148, 0.24)';
     ctx.lineWidth = 1;
     ctx.strokeRect(tf.ox, tf.oy, tf.drawW, tf.drawH);
 
@@ -1005,7 +1004,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     // LabelImg full-canvas crosshair guides in Draw mode
     if (!lockedByOther && tool === 'draw' && cursorLocal && !labelPicker && dragRef.current?.kind !== 'pan') {
       ctx.save();
-      ctx.strokeStyle = 'rgba(0, 113, 227, 0.45)';
+      ctx.strokeStyle = 'rgba(59, 130, 246, 0.55)';
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
@@ -2024,9 +2023,9 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         : '编辑模式：拖拽框体移动或拖拽 8 个角边点缩放 · 右键/双击改标签 · W 继续画框';
 
   return (
-    <div className="h-[calc(100vh-64px)] flex flex-col bg-[#FFFFFF] select-none">
+    <div className="mp-workbench h-[calc(100vh-var(--topbar-h))] flex flex-col bg-[var(--bg-deep)] select-none">
       {/* 1. Slim Top Header */}
-      <header className="h-12 shrink-0 flex items-center justify-between gap-3 px-4 border-b border-[var(--line)] bg-[#FFFFFF]">
+      <header className="h-12 shrink-0 flex items-center justify-between gap-3 px-4 border-b border-[var(--border)] bg-[var(--bg-deep)]">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -2064,30 +2063,30 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
             <span className="hidden sm:inline">整理与导出</span>
           </button>
 
-          <span className="text-[15px] font-semibold text-[#181818] truncate">
+          <span className="text-[14px] font-medium text-[var(--text)] truncate">
             {dataset?.name || datasetId}
           </span>
 
           {activeItem && (
             <>
-              <span className="text-[13px] text-[var(--ink-muted)] mono truncate">
+              <span className="mp-meta truncate">
                 {currentIdx + 1}/{items.length} · {activeItem.name}
               </span>
               <span
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[8px] text-[12px] font-medium shrink-0"
                 style={{ background: statusMeta.bg, color: statusMeta.text }}
               >
                 <span className="w-1.5 h-1.5 rounded-full" style={{ background: statusMeta.dot }} />
                 {statusMeta.label}
               </span>
-              <span className="text-[12px] shrink-0" style={{ color: isDirty ? '#B45309' : 'var(--ink-muted)' }}>
+              <span className="text-[12px] shrink-0" style={{ color: isDirty ? 'var(--warn)' : 'var(--text-3)' }}>
                 {submitMut.isPending ? '保存中...' : isDirty ? '● 未保存' : '已保存'}
               </span>
             </>
           )}
 
           {toastMsg && (
-            <span className="px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#181818] text-[#FFFFFF] shrink-0">
+            <span className="mp-tag mp-tag-accent shrink-0">
               {toastMsg}
             </span>
           )}
@@ -2095,7 +2094,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
         <div className="flex items-center gap-2 shrink-0">
           {lockedByOther && activeItem && (
-            <div className="flex items-center gap-2 px-2.5 py-1 rounded-[8px] bg-[#FFFBEB] text-[#B45309] text-[12px] font-medium">
+            <div className="flex items-center gap-2 px-2.5 py-1 rounded-[8px] bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] font-medium">
               <span>
                 {isSameUserOtherTab
                   ? '你已在另一标签页编辑此图（只读）'
@@ -2134,7 +2133,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                   {me.permissions.force_unlock && (
                     <button
                       type="button"
-                      className="underline cursor-pointer text-[#d92d20]"
+                      className="underline cursor-pointer text-[var(--danger-text)]"
                       onClick={async () => {
                         await releaseMut.mutateAsync(activeItem.id);
                         const res = await api.claimItem(activeItem.id, clientSessionId).catch(() => null);
@@ -2233,7 +2232,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       <div className="flex-1 min-h-0 flex">
         {/* Left Vertical LabelImg Tool Rail */}
         <aside
-          className="w-[76px] shrink-0 border-r border-[var(--line)] bg-[#FFFFFF] py-2.5 flex flex-col items-center gap-1 overflow-y-auto no-scrollbar"
+          className="w-[76px] shrink-0 border-r border-[var(--border)] bg-[var(--bg-deep)] py-2.5 flex flex-col items-center gap-1 overflow-y-auto no-scrollbar"
           aria-label="标注工具栏"
         >
           <RailButton icon="chevronLeft" label="上一张" shortcut="A" disabled={currentIdx <= 0} onClick={goPrev} />
@@ -2348,7 +2347,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         </aside>
 
         {/* Center Canvas + Bottom Micro Status Bar */}
-        <div className="flex-1 min-w-0 flex flex-col bg-[#F5F5F7]">
+        <div className="flex-1 min-w-0 flex flex-col bg-[var(--canvas-bg)]">
           <div ref={canvasWrapRef} className="flex-1 min-h-0 relative">
             {activeItem ? (
               <canvas
@@ -2375,8 +2374,8 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
             {/* Floating Seg Polygon Quick Actions */}
             {isSeg && drawingPoly.length >= 3 && (
-              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#FFFFFF] border border-[var(--line)] shadow-sm">
-                <span className="text-[12px] text-[var(--ink-muted)]">已点 {drawingPoly.length} 个顶点</span>
+              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-[8px] bg-[var(--surface)] border border-[var(--border)]">
+                <span className="text-[12px] text-[var(--text-2)]">已点 {drawingPoly.length} 个顶点</span>
                 <button type="button" className="mp-btn mp-btn-primary h-7 px-3 text-[12px]" onClick={() => finishPolygon()}>
                   完成闭合 (Enter)
                 </button>
@@ -2388,7 +2387,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           </div>
 
           {/* Bottom Micro Status Bar */}
-          <div className="h-8 shrink-0 px-4 border-t border-[var(--line)] bg-[#FFFFFF] flex items-center justify-between gap-4 text-[12px] text-[var(--ink-muted)]">
+          <div className="h-8 shrink-0 px-4 border-t border-[var(--border)] bg-[var(--bg-deep)] flex items-center justify-between gap-4 text-[12px] text-[var(--text-2)]">
             <span className="truncate">{modeHint}</span>
             <div className="flex items-center gap-4 shrink-0 mono num">
               {imgRes.w > 0 && (
@@ -2402,13 +2401,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                 </span>
               )}
               {selectedBox && imgRes.w > 0 && (
-                <span className="text-[#0071E3] font-medium">
+                <span className="text-[var(--accent-text)] font-medium">
                   选框 {Math.round(selectedBox.w * imgRes.w)}×{Math.round(selectedBox.h * imgRes.h)}
                 </span>
               )}
               <button
                 type="button"
-                className="hover:text-[#181818] cursor-pointer"
+                className="hover:text-[var(--text)] cursor-pointer"
                 title="点击重置为适应屏幕 (F)"
                 onClick={() => {
                   setZoom(1);
@@ -2422,15 +2421,15 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         </div>
 
         {/* Right Dock: Top Annotation List + Bottom File List */}
-        <aside className="w-72 shrink-0 border-l border-[var(--line)] bg-[#FFFFFF] flex flex-col min-h-0">
+        <aside className="w-72 shrink-0 border-l border-[var(--border)] bg-[var(--bg-deep)] flex flex-col min-h-0">
           {/* Top Section: LabelImg Settings + Shape List */}
-          <div className="flex-1 min-h-0 flex flex-col border-b border-[var(--line)]">
-            <div className="p-3 border-b border-[var(--line)] space-y-2.5">
+          <div className="flex-1 min-h-0 flex flex-col border-b border-[var(--border)]">
+            <div className="p-3 border-b border-[var(--border)] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-[13px] text-[#181818] cursor-pointer shrink-0">
+                <label className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text)] cursor-pointer shrink-0">
                   <input
                     type="checkbox"
-                    className="accent-[#0071E3]"
+                    className="accent-[var(--accent-solid)]"
                     checked={useDefaultLabel}
                     onChange={(e) => setUseDefaultLabel(e.target.checked)}
                   />
@@ -2463,27 +2462,27 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
               </div>
 
               <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-[13px] text-[#181818] cursor-pointer">
+                <label className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text)] cursor-pointer">
                   <input
                     type="checkbox"
-                    className="accent-[#0071E3]"
+                    className="accent-[var(--accent-solid)]"
                     checked={autoSave}
                     onChange={(e) => setAutoSave(e.target.checked)}
                   />
                   <span>自动保存</span>
                 </label>
-                <span className="text-[12px] text-[var(--ink-muted)]">
+                <span className="text-[12px] text-[var(--text-3)]">
                   {autoSave ? '离开当前图自动保存' : '手动 Ctrl+S'}
                 </span>
               </div>
             </div>
 
-            <div className="px-3 py-2 border-b border-[var(--line)] flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-[#181818]">标注列表 ({shapesCount})</span>
+            <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between">
+              <span className="text-[13px] font-medium text-[var(--text)]">标注列表 ({shapesCount})</span>
               {shapesCount > 0 && (
                 <button
                   type="button"
-                  className="text-[12px] text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer"
+                  className="text-[12px] text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer"
                   onClick={toggleHideAll}
                 >
                   {allHidden ? '全部显示' : '全部隐藏'}
@@ -2515,14 +2514,14 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         setSelectedIdx(i);
                         openPickerForShape(i, e.clientX, e.clientY, false, true);
                       }}
-                      className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[10px] text-[13px] cursor-pointer transition-colors ${
-                        isSel ? 'bg-[var(--accent-soft)] text-[#0071E3]' : 'hover:bg-[var(--surface)]'
+                      className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-[13px] cursor-pointer ${
+                        isSel ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'hover:bg-[var(--surface)]'
                       } ${isHidden ? 'opacity-45' : ''}`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <button
                           type="button"
-                          className="text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer shrink-0"
+                          className="text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer shrink-0"
                           title={isHidden ? '显示' : '隐藏'}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2546,7 +2545,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         <button
                           type="button"
                           disabled={lockedByOther}
-                          className="p-1 text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                          className="p-1 text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                           title={lockedByOther ? '只读模式，请先接管编辑权' : '修改标签'}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2561,7 +2560,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         <button
                           type="button"
                           disabled={lockedByOther}
-                          className="p-1 text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                          className="p-1 text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                           title={lockedByOther ? '只读模式，请先接管编辑权' : '复制'}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2607,14 +2606,14 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         setSelectedIdx(i);
                         openPickerForShape(i, e.clientX, e.clientY, false, true);
                       }}
-                      className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[10px] text-[13px] cursor-pointer transition-colors ${
-                        isSel ? 'bg-[var(--accent-soft)] text-[#0071E3]' : 'hover:bg-[var(--surface)]'
+                      className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-[13px] cursor-pointer ${
+                        isSel ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'hover:bg-[var(--surface)]'
                       } ${isHidden ? 'opacity-45' : ''}`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <button
                           type="button"
-                          className="text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer shrink-0"
+                          className="text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer shrink-0"
                           title={isHidden ? '显示' : '隐藏'}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2639,7 +2638,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         <button
                           type="button"
                           disabled={lockedByOther}
-                          className="p-1 text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                          className="p-1 text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                           title={lockedByOther ? '只读模式，请先接管编辑权' : '修改标签'}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2654,7 +2653,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         <button
                           type="button"
                           disabled={lockedByOther}
-                          className="p-1 text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                          className="p-1 text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                           title={lockedByOther ? '只读模式，请先接管编辑权' : '复制'}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2687,8 +2686,8 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
           {/* Bottom Section: Image File List + Friendly Chinese Status Filter */}
           <div className="h-[42%] min-h-[210px] flex flex-col">
-            <div className="p-3 border-b border-[var(--line)] flex items-center justify-between gap-2">
-              <span className="text-[13px] font-semibold text-[#181818] shrink-0">
+            <div className="p-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
+              <span className="text-[13px] font-medium text-[var(--text)] shrink-0">
                 图片列表 ({items.length > 0 && currentIdx >= 0 ? `${currentIdx + 1}/${items.length}` : items.length})
               </span>
               <Select
@@ -2724,10 +2723,10 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                     }}
                     type="button"
                     onClick={() => void switchToItem(it.id)}
-                    className={`w-full text-left px-2.5 py-2 rounded-[10px] text-[13px] flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                    className={`w-full text-left px-2.5 py-2 rounded-[8px] text-[13px] flex items-center justify-between gap-2 cursor-pointer ${
                       active
-                        ? 'bg-[var(--surface)] font-semibold text-[#181818]'
-                        : 'text-[var(--ink-muted)] hover:bg-[var(--surface)]'
+                        ? 'bg-[var(--surface)] font-medium text-[var(--text)]'
+                        : 'text-[var(--text-2)] hover:bg-[var(--surface)]'
                     }`}
                   >
                     <span className="truncate">
@@ -2736,12 +2735,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                     </span>
                     <span className="inline-flex items-center gap-1 shrink-0">
                       {(lockedOtherUser || lockedOtherTab) && (
-                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[#FFFBEB] text-[#B45309]">
-                          {lockedOtherTab ? '🔒 他页' : `🔒 @${owner}`}
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[6px] text-[10px] font-medium bg-[var(--warn-soft)] text-[var(--warn)]">
+                          <AppIcon name="lock" className="w-3 h-3" color="var(--warning)" />
+                          <span>{lockedOtherTab ? '他页' : `@${owner}`}</span>
                         </span>
                       )}
                       <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11px] font-medium"
                         style={{ background: sm.bg, color: sm.text }}
                       >
                         <span className="w-1.5 h-1.5 rounded-full" style={{ background: sm.dot }} />
@@ -2804,7 +2804,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                   <span>{labelPicker.isNew ? '选择标签 (按 1-9)' : '修改标签'}</span>
                   <button
                     type="button"
-                    className="text-[var(--ink-muted)] hover:text-[#181818] cursor-pointer"
+                    className="text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer"
                     onClick={cancelNewPicker}
                     aria-label="关闭"
                   >
@@ -2837,9 +2837,9 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                     type="button"
                     disabled={updateClassesMut.isPending}
                     onClick={() => void confirmPickerInput()}
-                    className="flex items-center gap-1.5 w-full px-2.5 py-2 mb-1 rounded-[10px] text-[13px] font-medium text-[#0071E3] bg-[var(--accent-soft)] hover:bg-[#dfeeff] text-left cursor-pointer transition-colors"
+                    className="flex items-center gap-1.5 w-full px-2.5 py-2 mb-1 rounded-[8px] text-[13px] font-medium text-[var(--accent-text)] bg-[var(--accent-soft)] text-left cursor-pointer"
                   >
-                    <AppIcon name="add" color="#0071E3" />
+                    <AppIcon name="add" color="var(--accent-text)" />
                     <span className="truncate">新建标签「{pickerInput.trim()}」并应用</span>
                   </button>
                 )}
@@ -2857,8 +2857,8 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                         key={c.id}
                         type="button"
                         onClick={() => assignShapeClass(labelPicker.idx, c.id, true)}
-                        className={`flex items-center justify-between gap-2 w-full px-2.5 py-2 rounded-[10px] text-[13px] text-left cursor-pointer transition-colors ${
-                          isSel ? 'bg-[var(--surface)] font-semibold text-[#181818]' : 'text-[#181818] hover:bg-[var(--surface)]'
+                        className={`flex items-center justify-between gap-2 w-full px-2.5 py-2 rounded-[8px] text-[13px] text-left cursor-pointer ${
+                          isSel ? 'bg-[var(--surface-2)] font-medium text-[var(--text)]' : 'text-[var(--text)] hover:bg-[var(--surface-2)]'
                         }`}
                       >
                         <span className="inline-flex items-center gap-2 truncate">
@@ -2878,7 +2878,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                     <button
                       type="button"
                       onClick={() => duplicateShape(labelPicker.idx)}
-                      className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-[10px] text-[13px] text-[#181818] hover:bg-[var(--surface)] cursor-pointer"
+                      className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-[8px] text-[13px] text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer"
                     >
                       <AppIcon name="copy" />
                       <span>复制标注</span>
@@ -2886,7 +2886,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                     <button
                       type="button"
                       onClick={() => deleteShape(labelPicker.idx)}
-                      className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-[10px] text-[13px] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                      className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-[8px] text-[13px] text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer"
                     >
                       <AppIcon name="trash" />
                       <span>删除标注</span>
@@ -2953,7 +2953,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           ].map(([k, desc]) => (
             <div key={k} className="flex items-center justify-between gap-3 py-1.5 border-b border-[var(--line)]">
               <span className="text-[var(--ink-muted)]">{desc}</span>
-              <kbd className="mono text-[12px] px-2 py-0.5 rounded-[6px] bg-[var(--surface)] text-[#181818] shrink-0">
+              <kbd className="mono text-[12px] px-2 py-0.5 rounded-[6px] bg-[var(--surface)] text-[var(--text)] shrink-0">
                 {k}
               </kbd>
             </div>
@@ -2966,7 +2966,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         {dataset && (
           <div className="space-y-6">
             {classError && (
-              <div className="px-3 py-2 rounded-[10px] bg-[var(--danger-soft)] text-[var(--danger)] text-[13px]">
+              <div className="px-3 py-2 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
                 {classError}
               </div>
             )}
@@ -3071,8 +3071,8 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       >
         {conflictModal && (
           <div className="space-y-6">
-            <div className="p-4 rounded-[12px] bg-[#FFFBEB] text-[#B45309] text-[14px] space-y-1">
-              <div className="font-semibold">
+            <div className="p-4 rounded-[8px] bg-[var(--warn-soft)] text-[var(--warn)] text-[13.5px] space-y-1">
+              <div className="font-medium">
                 服务器已有更新版本 v{conflictModal.serverVersion}（由 @{conflictModal.serverItem.annotation_author || '协作者'} 保存）
               </div>
               <div>
@@ -3081,17 +3081,17 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
             </div>
 
             <div className="grid grid-cols-2 gap-4 text-[13px]">
-              <div className="p-3 rounded-[10px] bg-[var(--surface)]">
-                <div className="text-[var(--ink-muted)] mb-1">服务端最新版 (v{conflictModal.serverVersion})</div>
-                <div className="font-semibold text-[#181818]">
+              <div className="p-3 rounded-[8px] bg-[var(--surface)]">
+                <div className="text-[var(--text-2)] mb-1">服务端最新版 (v{conflictModal.serverVersion})</div>
+                <div className="font-medium text-[var(--text)]">
                   {isSeg
                     ? `${conflictModal.serverItem.polygons.length} 个多边形`
                     : `${conflictModal.serverItem.boxes.length} 个目标框`}
                 </div>
               </div>
-              <div className="p-3 rounded-[10px] bg-[var(--accent-soft)]">
-                <div className="text-[#0071E3] mb-1">你的本地改动</div>
-                <div className="font-semibold text-[#181818]">
+              <div className="p-3 rounded-[8px] bg-[var(--accent-soft)]">
+                <div className="text-[var(--accent-text)] mb-1">你的本地改动</div>
+                <div className="font-medium text-[var(--text)]">
                   {isSeg ? `${draft.polygons.length} 个多边形` : `${draft.boxes.length} 个目标框`}
                 </div>
               </div>

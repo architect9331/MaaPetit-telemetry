@@ -5,10 +5,10 @@ import { FeatureDetailContent } from './components/FeatureDetailContent';
 import { TelemetrySubNav } from './components/TelemetrySubNav';
 
 const STATUS_META: Record<string, { label: string; dot: string }> = {
-  healthy: { label: '健康', dot: 'bg-[var(--ok)]' },
-  watch: { label: '观察', dot: 'bg-[var(--warn)]' },
+  healthy: { label: '健康', dot: 'bg-[var(--success)]' },
+  watch: { label: '观察', dot: 'bg-[var(--warning)]' },
   degraded: { label: '退化', dot: 'bg-[var(--danger)]' },
-  low_sample: { label: '低样本', dot: 'bg-[#C7C7CC]' },
+  low_sample: { label: '低样本', dot: 'bg-[var(--text-3)]' },
 };
 
 export function FeatureDetailPage({
@@ -50,16 +50,14 @@ export function FeatureDetailPage({
         {feature && (
           <>
             <span>/</span>
-            <span className="mono text-[#181818]">{feature.action}</span>
+            <span className="mono text-[var(--text)]">{feature.action}</span>
             {feature.category && (
-              <span className="rounded-[8px] bg-[var(--surface)] px-2 py-0.5 text-[12px]">
-                {feature.category}
-              </span>
+              <span className="mp-tag">{feature.category}</span>
             )}
             {(() => {
               const st = STATUS_META[feature.status] || STATUS_META.low_sample;
               return (
-                <span className="inline-flex items-center gap-1.5 rounded-[8px] bg-[var(--surface)] px-2 py-0.5 text-[12px]">
+                <span className="mp-tag">
                   <span className={`w-2 h-2 rounded-full ${st.dot}`} />
                   {st.label}
                 </span>

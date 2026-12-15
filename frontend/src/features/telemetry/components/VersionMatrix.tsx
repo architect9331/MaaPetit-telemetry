@@ -3,21 +3,21 @@ import type { DashboardData, VersionMatrixCell } from '../../../api/types';
 
 function cellTone(cell: VersionMatrixCell): string {
   if (cell.effective_runs < 5 || cell.rate === null) {
-    return 'text-[var(--ink-muted)]';
+    return 'text-[var(--text-3)]';
   }
   if (cell.rate >= 0.85) {
-    return 'bg-[var(--surface)] text-[#181818]';
+    return 'bg-[var(--surface)] text-[var(--text)]';
   }
   if (cell.rate >= 0.65) {
     return 'bg-[var(--warn-soft)] text-[var(--warn)]';
   }
-  return 'bg-[var(--danger-soft)] text-[var(--danger)]';
+  return 'bg-[var(--danger-soft)] text-[var(--danger-text)]';
 }
 
 function deltaTone(delta: number): string {
-  if (delta <= -0.1) return 'text-[var(--danger)]';
+  if (delta <= -0.1) return 'text-[var(--danger-text)]';
   if (delta >= 0.05) return 'text-[var(--ok)]';
-  return 'text-[var(--ink-muted)]';
+  return 'text-[var(--text-3)]';
 }
 
 export function VersionMatrix({
@@ -62,20 +62,20 @@ export function VersionMatrix({
               onClick={onSelectAction ? () => onSelectAction(row.action) : undefined}
             >
               <td data-label="功能">
-                <span className="font-medium text-[#181818]">{row.label}</span>
+                <span className="font-medium text-[var(--text)]">{row.label}</span>
               </td>
               <td data-label="分类">
-                <span className="text-[var(--ink-muted)]">{row.category}</span>
+                <span className="text-[var(--text-2)]">{row.category}</span>
               </td>
               {row.cells.map((cell) => (
                 <td key={cell.version} data-label={`v${cell.version}`} className="py-2 px-2">
                   <div
                     className={`rounded-[8px] px-3 py-2 text-center num ${cellTone(cell)}`}
                   >
-                    <div className="text-[14px] font-semibold">
+                    <div className="text-[13.5px] font-medium">
                       {cell.effective_runs > 0 ? fmtPct(cell.rate) : '—'}
                     </div>
-                    <div className="text-[12px] leading-tight text-[var(--ink-muted)]">
+                    <div className="mono text-[11px] leading-tight text-[var(--text-3)]">
                       n={cell.effective_runs}
                       {cell.delta !== null && (
                         <span className={`ml-1 font-medium ${deltaTone(cell.delta)}`}>

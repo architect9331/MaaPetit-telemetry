@@ -165,7 +165,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   };
 
   return (
-    <div className={embedded ? 'space-y-8' : 'space-y-12'}>
+    <div className={embedded ? 'space-y-8' : 'mp-dashboard'}>
       <div className="flex flex-wrap items-center justify-between gap-4">
         {!embedded ? (
           <h1 className="mp-page-title">采样清洗</h1>
@@ -237,10 +237,10 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
 
       {exportMsg && (
         <div
-          className={`px-4 py-3 rounded-[12px] text-[13px] ${
+          className={`px-4 py-3 rounded-[8px] text-[13px] ${
             exportMsg.ok
-              ? 'bg-[#F0FDF4] text-[#15803D]'
-              : 'bg-[var(--danger-soft)] text-[var(--danger)]'
+              ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+              : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
           }`}
         >
           {exportMsg.text}
@@ -322,12 +322,12 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                   <div
                     key={item.id}
                     data-active={selected ? 'true' : undefined}
-                    className={`intent-host group relative rounded-[16px] overflow-hidden bg-[var(--surface)] transition-all ${
-                      selected ? 'ring-2 ring-[#0071E3]' : ''
+                    className={`intent-host group relative rounded-[12px] overflow-hidden bg-[var(--surface)] transition-shadow ${
+                      selected ? 'ring-2 ring-[var(--accent)]' : ''
                     }`}
                   >
                     <div
-                      className="relative aspect-video bg-[#181818] cursor-pointer"
+                      className="relative aspect-video bg-[var(--canvas-bg)] cursor-pointer"
                       onClick={() => setFocusIdx(idx)}
                     >
                       <img
@@ -339,24 +339,24 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                       <div className="intent-actions absolute top-3 right-3 flex items-center gap-2">
                         <button
                           type="button"
-                          className="mp-btn h-8 px-2.5 bg-white/95"
+                          className="mp-btn h-8 px-2.5 bg-[var(--surface)] border-transparent"
                           onClick={(e) => {
                             e.stopPropagation();
                             toggleSelect(item.id);
                           }}
                           aria-label="选择"
                         >
-                          <AppIcon name={selected ? 'check' : 'add'} color={selected ? '#0071E3' : '#181818'} />
+                          <AppIcon name={selected ? 'check' : 'add'} color={selected ? 'var(--accent-text)' : 'var(--text)'} />
                         </button>
                       </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-3 px-4 py-3">
                       <div className="min-w-0">
-                        <div className="text-[14px] font-medium truncate text-[#181818]">
+                        <div className="text-[13.5px] font-medium truncate text-[var(--text)]">
                           {item.scene_label}
                         </div>
-                        <div className="text-[13px] text-[var(--ink-muted)] truncate">
+                        <div className="mp-meta truncate">
                           {item.lighting_label} · {item.triage_status}
                         </div>
                       </div>
@@ -367,7 +367,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                           title="保留 (K)"
                           onClick={() => triageMut.mutate({ token: item.id, status: 'keep' })}
                         >
-                          <AppIcon name="check" color="#0071E3" />
+                          <AppIcon name="check" color="var(--accent-text)" />
                         </button>
                         <button
                           type="button"
@@ -383,7 +383,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                           title="隔离 (X)"
                           onClick={() => triageMut.mutate({ token: item.id, status: 'quarantine' })}
                         >
-                          <AppIcon name="alert" color="#d92d20" />
+                          <AppIcon name="alert" color="var(--danger)" />
                         </button>
                       </div>
                     </div>
@@ -448,7 +448,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
             <img
               src={`/api/samples/${encodeURIComponent(focusItem.id)}/image`}
               alt={focusItem.id}
-              className="w-full max-h-[60vh] object-contain rounded-[16px] bg-[#181818]"
+              className="w-full max-h-[60vh] object-contain rounded-[12px] bg-[var(--canvas-bg)]"
             />
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="text-[14px] text-[var(--ink-muted)] mono">

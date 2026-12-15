@@ -194,7 +194,7 @@ export function AdminPage() {
   }, [auditActor, auditCat, auditStatus]);
 
   return (
-    <div className="space-y-12">
+    <div className="mp-dashboard">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="mp-page-title">系统管理</h1>
         <div className="mp-seg">
@@ -212,53 +212,52 @@ export function AdminPage() {
       </div>
 
       {isAccess && (accessQ.data || mcpQ.data) && (
-        <div className="space-y-12">
+        <div className="mp-dashboard">
           {/* 1. Unified Permissions & MCP Overview KPIs + Global Kill-Switch */}
           {mcpStats && mcpPolicy && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-6">
-                <div className="bg-[var(--surface)] rounded-[16px] p-5">
-                  <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">授权成员 / Owner</div>
-                  <div className="text-[26px] font-semibold num">
+            <div className="space-y-6">
+              <div className="mp-kpi-strip mp-enter">
+                <div className="mp-kpi-cell">
+                  <div className="mp-kpi-label">授权成员 / Owner</div>
+                  <div className="mp-kpi-value">
                     {(accessQ.data?.members?.length ?? 0) + (accessQ.data?.owners?.length ?? 0)}
                   </div>
                 </div>
-                <div className="bg-[var(--surface)] rounded-[16px] p-5">
-                  <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">有效 MCP Token</div>
-                  <div className="text-[26px] font-semibold num">
+                <div className="mp-kpi-cell">
+                  <div className="mp-kpi-label">有效 MCP Token</div>
+                  <div className="mp-kpi-value">
                     {mcpStats.active_tokens}
                     {mcpStats.disabled_tokens > 0 && (
-                      <span className="text-[13px] font-normal text-[#B45309] ml-2">
+                      <span className="text-[13px] font-normal text-[var(--warn)] ml-2">
                         ({mcpStats.disabled_tokens} 已暂停)
                       </span>
                     )}
                   </div>
                 </div>
-                <div className="bg-[var(--surface)] rounded-[16px] p-5">
-                  <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">24h MCP 调用</div>
-                  <div className="text-[26px] font-semibold num">
+                <div className="mp-kpi-cell">
+                  <div className="mp-kpi-label">24h MCP 调用</div>
+                  <div className="mp-kpi-value">
                     {mcpStats.calls_24h}
                     {mcpStats.failed_calls_24h > 0 && (
-                      <span className="text-[13px] font-normal text-[#DC2626] ml-2">
+                      <span className="text-[13px] font-normal text-[var(--danger-text)] ml-2">
                         ({mcpStats.failed_calls_24h} 失败)
                       </span>
                     )}
                   </div>
                 </div>
-                <div className="bg-[var(--surface)] rounded-[16px] p-5">
-                  <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">待审批提权</div>
+                <div className="mp-kpi-cell">
+                  <div className="mp-kpi-label">待审批提权</div>
                   <div
-                    className="text-[26px] font-semibold num"
-                    style={{ color: mcpStats.pending_requests > 0 ? '#B45309' : '#181818' }}
+                    className={`mp-kpi-value ${mcpStats.pending_requests > 0 ? 'text-[var(--warn)]' : ''}`}
                   >
                     {mcpStats.pending_requests}
                   </div>
                 </div>
               </div>
 
-              <div className="rounded-[16px] border border-[var(--line)] bg-[#FFFFFF] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="mp-card-tight flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-3 flex-wrap">
-                  <span className="text-[14px] font-semibold text-[#181818]">全局 MCP 策略</span>
+                  <span className="text-[13.5px] font-medium text-[var(--text)]">全局 MCP 策略</span>
                   <button
                     type="button"
                     disabled={mcpMut.isPending}
@@ -268,10 +267,10 @@ export function AdminPage() {
                         global_write_enabled: !mcpPolicy.global_write_enabled,
                       })
                     }
-                    className={`px-3.5 py-1.5 rounded-full text-[13px] font-medium cursor-pointer transition-colors ${
+                    className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition-colors ${
                       mcpPolicy.global_write_enabled
-                        ? 'bg-[#F0FDF4] text-[#15803D] hover:bg-[#DCFCE7]'
-                        : 'bg-[#FEF2F2] text-[#DC2626] hover:bg-[#FEE2E2]'
+                        ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+                        : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
                     }`}
                   >
                     {mcpPolicy.global_write_enabled
@@ -337,7 +336,7 @@ export function AdminPage() {
                     label: '等级变更',
                     render: (r: any) => (
                       <span className="mono text-[13px]">
-                        {r.current_tier} → <strong className="text-[#0071E3]">{r.requested_tier}</strong>
+                        {r.current_tier} → <strong className="text-[var(--accent-text)]">{r.requested_tier}</strong>
                       </span>
                     ),
                   },
@@ -414,7 +413,7 @@ export function AdminPage() {
 
           {/* 3. Unified Member & RBAC Allowlist */}
           {accessQ.data && (
-            <section className="space-y-6">
+            <section className="mp-section space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <h2 className="mp-title">成员与分级权限</h2>
                 <button
@@ -428,17 +427,17 @@ export function AdminPage() {
               </div>
 
               {accessQ.data.repo_policy && (
-                <div className="rounded-[16px] border border-[var(--line)] bg-[#FFFFFF] px-5 py-4 space-y-3">
+                <div className="mp-card space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div className="flex items-center gap-3 flex-wrap">
-                      <span className="text-[14px] font-semibold text-[#181818]">仓库开发者自动开放策略</span>
+                      <span className="text-[13.5px] font-medium text-[var(--text)]">仓库开发者自动开放策略</span>
                       <a
                         href={`https://github.com/${accessQ.data.repo}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="mono text-[12px] text-[#0071E3] hover:underline"
+                        className="mono text-[12px] text-[var(--accent-text)] hover:underline"
                       >
-                        {accessQ.data.repo}
+                        {accessQ.data.repo} ↗
                       </a>
                       <button
                         type="button"
@@ -449,10 +448,10 @@ export function AdminPage() {
                             auto_grant_repo_developers: !accessQ.data.repo_policy.auto_grant_repo_developers,
                           })
                         }
-                        className={`px-3.5 py-1.5 rounded-full text-[13px] font-medium cursor-pointer transition-colors ${
+                        className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition-colors ${
                           accessQ.data.repo_policy.auto_grant_repo_developers
-                            ? 'bg-[#F0FDF4] text-[#15803D] hover:bg-[#DCFCE7]'
-                            : 'bg-[#FEF2F2] text-[#DC2626] hover:bg-[#FEE2E2]'
+                            ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+                            : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
                         }`}
                       >
                         {accessQ.data.repo_policy.auto_grant_repo_developers
@@ -494,7 +493,7 @@ export function AdminPage() {
                       分级规则：Admin/Maintain → L3（视觉维护者）· Write/Triage 或 ≥{accessQ.data.repo_policy.repo_core_min_contributions} commits → L2（核心协作者）· Contributor/PR → L1（贡献者）；Owner 手动调整或拉黑始终优先
                     </span>
                     {!accessQ.data.has_github_api_token && (
-                      <span className="text-[#B45309]">
+                      <span className="text-[var(--warn)]">
                         （未配置 github_api_token，当前仅同步公开 Contributors/PR 作者；配置后可额外识别 Collaborators 权限角色）
                       </span>
                     )}
@@ -504,10 +503,10 @@ export function AdminPage() {
 
               {accessFeedback && (
                 <div
-                  className={`rounded-[12px] px-4 py-2.5 text-[13px] ${
+                  className={`rounded-[8px] px-4 py-2.5 text-[13px] ${
                     accessFeedback.tone === 'ok'
-                      ? 'bg-[#F0FDF4] text-[#15803D] border border-[#BBF7D0]'
-                      : 'bg-[#FEF2F2] text-[#DC2626] border border-[#FECACA]'
+                      ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+                      : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
                   }`}
                 >
                   {accessFeedback.text}
@@ -669,11 +668,11 @@ export function AdminPage() {
                         label: '推荐等级',
                         render: (c: any) =>
                           c.suggested_tier_code ? (
-                            <span className="inline-flex px-2 py-0.5 rounded-full text-[12px] font-medium bg-[#EFF6FF] text-[#0071E3]">
+                            <span className="mp-tag mp-tag-accent mono text-[12px]">
                               {c.suggested_tier_code}
                             </span>
                           ) : (
-                            <span className="text-[var(--ink-muted)]">—</span>
+                            <span className="text-[var(--text-3)]">—</span>
                           ),
                       },
                       {
@@ -714,11 +713,11 @@ export function AdminPage() {
           )}
 
           {/* 4. Unified Full-Site MCP Token Governance */}
-          <section className="space-y-4">
+          <section className="mp-section space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="mp-title">全站 MCP Token 权限管控 ({filteredTokens.length})</h2>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1">
+                <p className="text-[13px] text-[var(--text-2)] mt-1 mb-0">
                   成员等级调整会实时收缩该成员 Token 可用范围；也可直接在此精细调整任意 Token 的 Scope、数据集白名单或暂停/吊销。
                 </p>
               </div>
@@ -747,7 +746,7 @@ export function AdminPage() {
                 <label className="inline-flex items-center gap-1.5 text-[13px] cursor-pointer">
                   <input
                     type="checkbox"
-                    className="accent-[#0071E3]"
+                    className="accent-[var(--accent-solid)]"
                     checked={tokenWriteOnly}
                     onChange={(e) => setTokenWriteOnly(e.target.checked)}
                   />
@@ -767,10 +766,10 @@ export function AdminPage() {
                   label: '成员 / 标签',
                   render: (t: McpTokenInfo) => (
                     <div className="space-y-0.5">
-                      <div className="font-medium text-[#181818]">
-                        @{t.login} <span className="font-normal text-[var(--ink-muted)]">· {t.label}</span>
+                      <div className="font-medium text-[var(--text)]">
+                        @{t.login} <span className="font-normal text-[var(--text-2)]">· {t.label}</span>
                       </div>
-                      <div className="mono text-[12px] text-[var(--ink-muted)]">
+                      <div className="mp-meta">
                         {t.id} · {t.prefix}
                       </div>
                     </div>
@@ -783,7 +782,7 @@ export function AdminPage() {
                     const sm = getTokenStatusMeta(t);
                     return (
                       <span
-                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[8px] text-[12px] font-medium"
                         style={{ background: sm.bg, color: sm.text }}
                       >
                         <span className="w-1.5 h-1.5 rounded-full" style={{ background: sm.dot }} />
@@ -801,10 +800,8 @@ export function AdminPage() {
                         {(t.scopes || []).map((s) => (
                           <span
                             key={s}
-                            className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                              hasWriteScope([s])
-                                ? 'bg-[#FFFBEB] text-[#B45309]'
-                                : 'bg-[var(--surface)] text-[#181818]'
+                            className={`mp-tag text-[11px] ${
+                              hasWriteScope([s]) ? 'mp-tag-warn' : ''
                             }`}
                           >
                             {formatScopeLabel(s)}
@@ -903,28 +900,28 @@ export function AdminPage() {
           </div>
 
           {healthQ.data && (
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-8">
-              <div className="bg-[var(--surface)] rounded-[16px] p-6">
-                <div className="text-[14px] text-[var(--ink-muted)] mb-2">数据库</div>
-                <div className="text-[20px] font-semibold">
+            <div className="mp-kpi-strip">
+              <div className="mp-kpi-cell">
+                <div className="mp-kpi-label">数据库</div>
+                <div className="text-[20px] font-medium">
                   {healthQ.data.database?.ok ? '正常' : '异常'} ({healthQ.data.database?.dialect})
                 </div>
               </div>
-              <div className="bg-[var(--surface)] rounded-[16px] p-6">
-                <div className="text-[14px] text-[var(--ink-muted)] mb-2">GlitchTip</div>
-                <div className="text-[20px] font-semibold">
+              <div className="mp-kpi-cell">
+                <div className="mp-kpi-label">GlitchTip</div>
+                <div className="text-[20px] font-medium">
                   {healthQ.data.glitchtip?.configured ? (healthQ.data.glitchtip?.ok ? '正常' : '异常') : '未配置'}
                 </div>
               </div>
-              <div className="bg-[var(--surface)] rounded-[16px] p-6">
-                <div className="text-[14px] text-[var(--ink-muted)] mb-2">反馈服务</div>
-                <div className="text-[20px] font-semibold">
+              <div className="mp-kpi-cell">
+                <div className="mp-kpi-label">反馈服务</div>
+                <div className="text-[20px] font-medium">
                   {healthQ.data.feedback?.configured ? (healthQ.data.feedback?.ok ? '正常' : '异常') : '未配置'}
                 </div>
               </div>
-              <div className="bg-[var(--surface)] rounded-[16px] p-6">
-                <div className="text-[14px] text-[var(--ink-muted)] mb-2">数据集文件</div>
-                <div className="text-[20px] font-semibold num">
+              <div className="mp-kpi-cell">
+                <div className="mp-kpi-label">数据集文件</div>
+                <div className="text-[20px] font-medium num">
                   {healthQ.data.storage?.datasets_dir?.file_count ?? 0}
                 </div>
               </div>

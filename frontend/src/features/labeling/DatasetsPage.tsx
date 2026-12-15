@@ -246,12 +246,12 @@ export function DatasetsPage() {
   };
 
   return (
-    <div className="space-y-10">
+    <div className="mp-dashboard">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
+        <div className="space-y-1.5">
           <h1 className="mp-page-title">数据中心</h1>
-          <p className="text-[14px] text-[var(--ink-muted)]">
+          <p className="text-[13px] text-[var(--text-2)] m-0">
             统一管理原始视觉采样清洗、YOLO / 分割数据集整理、线上协同打标与多格式训练包导出。
           </p>
         </div>
@@ -287,23 +287,23 @@ export function DatasetsPage() {
 
       {/* Tab 1: Overview */}
       {activeTab === 'overview' && (
-        <div className="space-y-8">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-6">
-            <div className="bg-[var(--surface)] rounded-[16px] p-5">
-              <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">数据集总数</div>
-              <div className="text-[28px] font-semibold num">{fmtNum(stats.datasetCount)}</div>
+        <div className="mp-dashboard">
+          <div className="mp-kpi-strip mp-enter">
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">数据集总数</div>
+              <div className="mp-kpi-value">{fmtNum(stats.datasetCount)}</div>
             </div>
-            <div className="bg-[var(--surface)] rounded-[16px] p-5">
-              <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">纳管训练样本</div>
-              <div className="text-[28px] font-semibold num">{fmtNum(stats.totalSamples)}</div>
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">纳管训练样本</div>
+              <div className="mp-kpi-value">{fmtNum(stats.totalSamples)}</div>
             </div>
-            <div className="bg-[var(--surface)] rounded-[16px] p-5">
-              <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">已通过审核标注</div>
-              <div className="text-[28px] font-semibold num text-[#0071E3]">{fmtNum(stats.totalApproved)}</div>
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">已通过审核标注</div>
+              <div className="mp-kpi-value text-[var(--accent-text)]">{fmtNum(stats.totalApproved)}</div>
             </div>
-            <div className="bg-[var(--surface)] rounded-[16px] p-5">
-              <div className="text-[13px] text-[var(--ink-muted)] mb-1.5">历史版本快照</div>
-              <div className="text-[28px] font-semibold num">{fmtNum(stats.releaseCount)}</div>
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">历史版本快照</div>
+              <div className="mp-kpi-value">{fmtNum(stats.releaseCount)}</div>
             </div>
           </div>
 
@@ -319,8 +319,8 @@ export function DatasetsPage() {
                 label: '数据集',
                 render: (d) => (
                   <div className="space-y-0.5">
-                    <div className="font-semibold text-[#181818]">{d.name}</div>
-                    <div className="mono text-[12px] text-[var(--ink-muted)]">
+                    <div className="font-medium text-[var(--text)]">{d.name}</div>
+                    <div className="mp-meta">
                       {d.id} · {d.classes?.length ?? 0} 个类别
                     </div>
                   </div>
@@ -330,7 +330,7 @@ export function DatasetsPage() {
                 key: 'type',
                 label: '任务类型',
                 render: (d) => (
-                  <span className="px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[var(--surface)] text-[#181818]">
+                  <span className="mp-tag">
                     {d.task_type === 'yolo' ? 'YOLO 目标检测' : '语义分割'}
                   </span>
                 ),
@@ -346,14 +346,14 @@ export function DatasetsPage() {
                       {parts.map((sp) => (
                         <span
                           key={sp}
-                          className="mono text-[11px] px-2 py-0.5 rounded bg-[var(--surface)] text-[var(--ink-muted)]"
+                          className="mp-tag mono text-[11px]"
                         >
                           {sp}:{sc[sp]}
                         </span>
                       ))}
                     </div>
                   ) : (
-                    <span className="text-[12px] text-[var(--ink-muted)]">暂无样本</span>
+                    <span className="text-[12px] text-[var(--text-3)]">暂无样本</span>
                   );
                 },
               },
@@ -365,11 +365,11 @@ export function DatasetsPage() {
                   const app = d.status_counts?.approved ?? 0;
                   const rev = d.status_counts?.in_review ?? 0;
                   return (
-                    <div className="text-right num">
-                      <span className="font-semibold text-[#0071E3]">{fmtNum(app)}</span>
-                      <span className="text-[var(--ink-muted)]"> / {fmtNum(d.total_items)}</span>
+                    <div className="text-right num mono">
+                      <span className="font-medium text-[var(--accent-text)]">{fmtNum(app)}</span>
+                      <span className="text-[var(--text-2)]"> / {fmtNum(d.total_items)}</span>
                       {rev > 0 && (
-                        <div className="text-[11px] text-[#B45309]">待审 {rev}</div>
+                        <div className="text-[11px] text-[var(--warn)]">待审 {rev}</div>
                       )}
                     </div>
                   );
@@ -436,24 +436,24 @@ export function DatasetsPage() {
 
       {/* Tab 3: Unified Export & Snapshot Center */}
       {activeTab === 'exports' && (
-        <div className="space-y-10">
-          <section className="rounded-[20px] border border-[var(--line)] bg-[#FFFFFF] p-6 space-y-6">
+        <div className="mp-dashboard">
+          <section className="mp-section space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="mp-title">统一导出与版本快照打包</h2>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1">
+                <p className="text-[13px] text-[var(--text-2)] mt-1 mb-0">
                   支持一键按多格式实时打包下载（不写快照记录），或将当前筛选固化为带 SHA-256 校验码的版本快照。
                 </p>
               </div>
               {releaseToast && (
-                <span className="px-3 py-1 rounded-full text-[13px] font-medium bg-[#F0FDF4] text-[#15803D]">
+                <span className="mp-tag mp-tag-ok px-3 py-1 text-[13px]">
                   {releaseToast}
                 </span>
               )}
             </div>
 
             {releaseError && (
-              <div className="px-4 py-3 rounded-[12px] bg-[var(--danger-soft)] text-[var(--danger)] text-[13px]">
+              <div className="px-4 py-3 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
                 {releaseError}
               </div>
             )}
@@ -496,10 +496,10 @@ export function DatasetsPage() {
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[13px] font-medium text-[var(--ink-muted)]">包含标注状态</span>
-                      <div className="flex items-center gap-2 text-[12px]">
+                      <div className="flex items-center gap-3 text-[12px]">
                         <button
                           type="button"
-                          className="text-[#0071E3] hover:underline cursor-pointer"
+                          className="text-[var(--accent-text)] hover:underline cursor-pointer"
                           onClick={() => {
                             setReleaseError('');
                             setExportStatuses(['approved']);
@@ -509,7 +509,7 @@ export function DatasetsPage() {
                         </button>
                         <button
                           type="button"
-                          className="text-[#0071E3] hover:underline cursor-pointer"
+                          className="text-[var(--accent-text)] hover:underline cursor-pointer"
                           onClick={() => {
                             setReleaseError('');
                             const sc = activeDs.status_counts || {};
@@ -529,10 +529,10 @@ export function DatasetsPage() {
                             key={st.id}
                             type="button"
                             onClick={() => toggleStatus(st.id)}
-                            className={`px-3 py-1.5 rounded-full text-[13px] border cursor-pointer transition-colors ${
+                            className={`px-3 py-1.5 rounded-[8px] text-[13px] cursor-pointer transition-colors ${
                               checked
-                                ? 'bg-[var(--accent-soft)] border-[#0071E3] text-[#0071E3] font-medium'
-                                : 'bg-[#FFFFFF] border-[var(--line)] text-[#181818] hover:bg-[var(--surface)]'
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                : 'bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
                             }`}
                           >
                             {st.label} ({activeDs.status_counts?.[st.id] ?? 0})
@@ -544,8 +544,8 @@ export function DatasetsPage() {
 
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium text-[var(--ink-muted)]">限定 Split</span>
-                      <span className="text-[12px] text-[var(--ink-muted)]">
+                      <span className="text-[13px] font-medium text-[var(--text-2)]">限定 Split</span>
+                      <span className="mp-meta">
                         {exportSplits.length === 0 ? '未勾选 = 全部 Split' : `已选 ${exportSplits.length} 项`}
                       </span>
                     </div>
@@ -557,10 +557,10 @@ export function DatasetsPage() {
                             key={sp}
                             type="button"
                             onClick={() => toggleSplit(sp)}
-                            className={`mono px-3 py-1.5 rounded-full text-[13px] border cursor-pointer transition-colors ${
+                            className={`mono px-3 py-1.5 rounded-[8px] text-[13px] cursor-pointer transition-colors ${
                               checked
-                                ? 'bg-[var(--accent-soft)] border-[#0071E3] text-[#0071E3] font-medium'
-                                : 'bg-[#FFFFFF] border-[var(--line)] text-[#181818] hover:bg-[var(--surface)]'
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                : 'bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
                             }`}
                           >
                             {sp} ({activeDs.split_counts?.[sp] ?? 0})
@@ -572,7 +572,7 @@ export function DatasetsPage() {
                 </div>
 
                 {!canExportDataset && (
-                  <div className="px-4 py-3 rounded-[12px] bg-[#FFFBEB] text-[#B45309] text-[13px] flex flex-wrap items-center justify-between gap-3">
+                  <div className="px-4 py-3 rounded-[8px] bg-[var(--warn-soft)] text-[var(--warn)] text-[13px] flex flex-wrap items-center justify-between gap-3">
                     <span>
                       当前筛选条件下匹配 0 张样本，无法导出或发布。请勾选含样本的状态，或前往「整理样本」先批量通过审核。
                     </span>
@@ -685,7 +685,7 @@ export function DatasetsPage() {
           </section>
 
           {/* All Release Snapshots Table */}
-          <section className="space-y-4">
+          <section className="mp-section space-y-4">
             <h2 className="mp-title">全站已发布版本快照 ({releases.length})</h2>
             <DataTable
               caption="版本快照历史"
@@ -698,8 +698,8 @@ export function DatasetsPage() {
                   label: '数据集',
                   render: (r) => (
                     <div className="space-y-0.5">
-                      <div className="font-medium text-[#181818]">{r.dataset_name || r.dataset_id}</div>
-                      <div className="mono text-[12px] text-[var(--ink-muted)]">{r.dataset_id}</div>
+                      <div className="font-medium text-[var(--text)]">{r.dataset_name || r.dataset_id}</div>
+                      <div className="mp-meta">{r.dataset_id}</div>
                     </div>
                   ),
                 },
@@ -707,7 +707,7 @@ export function DatasetsPage() {
                   key: 'tag',
                   label: '版本',
                   render: (r) => (
-                    <span className="mono font-semibold text-[#0071E3]">{r.version_tag}</span>
+                    <span className="mono font-medium text-[var(--accent-text)]">{r.version_tag}</span>
                   ),
                 },
                 {
@@ -716,7 +716,7 @@ export function DatasetsPage() {
                   render: (r) => (
                     <div className="space-y-0.5 text-[12px]">
                       <div className="num font-medium">{fmtNum(r.item_count)} 张</div>
-                      <div className="mono text-[var(--ink-muted)]">
+                      <div className="mp-meta">
                         {Object.entries(r.split_counts || {})
                           .map(([k, v]) => `${k}:${v}`)
                           .join(' · ') || '—'}
@@ -729,10 +729,10 @@ export function DatasetsPage() {
                   label: '文件大小 / SHA-256',
                   render: (r) => (
                     <div className="text-[12px] space-y-0.5">
-                      <div className="num text-[#181818]">{fmtBytes(r.zip_size_bytes)}</div>
+                      <div className="num text-[var(--text)]">{fmtBytes(r.zip_size_bytes)}</div>
                       <button
                         type="button"
-                        className="mono text-[11px] text-[var(--ink-muted)] hover:text-[#0071E3] cursor-pointer"
+                        className="mono text-[11px] text-[var(--text-3)] hover:text-[var(--accent-text)] cursor-pointer"
                         title="点击复制完整 SHA-256"
                         onClick={() => {
                           navigator.clipboard?.writeText(r.zip_sha256);
@@ -851,7 +851,7 @@ export function DatasetsPage() {
           <div className="space-y-2">
             <label className="text-[14px] text-[var(--ink-muted)] block">类别（每行 id:name:label）</label>
             <textarea
-              className="w-full p-3 rounded-[8px] border border-[var(--line)] mono text-[14px] outline-none focus:border-[var(--accent)]"
+              className="w-full p-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] mono text-[13px] outline-none focus:border-[var(--accent)]"
               rows={3}
               value={newClassesText}
               onChange={(e) => setNewClassesText(e.target.value)}

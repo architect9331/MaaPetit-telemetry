@@ -23,7 +23,7 @@ export function BundlesPage() {
   const detail = inspectQ.data?.bundle as Record<string, any> | undefined;
 
   return (
-    <div className="space-y-12">
+    <div className="mp-dashboard">
       <h1 className="mp-page-title">诊断包</h1>
 
       <DataTable

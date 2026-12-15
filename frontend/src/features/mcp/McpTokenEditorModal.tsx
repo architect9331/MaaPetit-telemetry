@@ -72,13 +72,13 @@ export function McpTokenEditorModal({
         }}
       >
         {errorMsg && (
-          <div className="px-3.5 py-2.5 rounded-[10px] bg-[var(--danger-soft)] text-[var(--danger)] text-[13px]">
+          <div className="px-3.5 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
             {errorMsg}
           </div>
         )}
 
         <div className="space-y-2">
-          <label className="block text-[13px] font-medium text-[var(--ink-muted)]">Token 名称</label>
+          <label className="block text-[13px] font-medium text-[var(--text-2)]">Token 名称</label>
           <input
             type="text"
             className="mp-input w-full"
@@ -89,7 +89,7 @@ export function McpTokenEditorModal({
         </div>
 
         <div className="space-y-2.5">
-          <div className="text-[13px] font-medium text-[var(--ink-muted)]">允许的权限范围 (Scopes)</div>
+          <div className="text-[13px] font-medium text-[var(--text-2)]">允许的权限范围 (Scopes)</div>
           <div className="space-y-2">
             {scopes.map((sc) => {
               const allowed = maxRank >= sc.min_rank;
@@ -97,33 +97,37 @@ export function McpTokenEditorModal({
               return (
                 <label
                   key={sc.id}
-                  className={`flex items-start gap-3 p-3 rounded-[12px] border border-[var(--line)] transition-colors ${
-                    allowed ? 'cursor-pointer hover:bg-[var(--surface)]' : 'opacity-45 cursor-not-allowed bg-[var(--surface)]'
+                  className={`flex items-start gap-3 p-3 rounded-[8px] transition-colors ${
+                    !allowed
+                      ? 'opacity-45 cursor-not-allowed bg-[var(--surface)]'
+                      : checked
+                        ? 'cursor-pointer bg-[var(--accent-soft)]'
+                        : 'cursor-pointer bg-[var(--surface)] hover:bg-[var(--surface-2)]'
                   }`}
                 >
                   <input
                     type="checkbox"
-                    className="mt-0.5 accent-[#0071E3]"
+                    className="mt-0.5 accent-[var(--accent-solid)]"
                     disabled={!allowed}
                     checked={checked}
                     onChange={() => allowed && toggleScope(sc.id)}
                   />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[14px] font-medium text-[#181818]">{sc.label}</span>
-                      <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--surface)] text-[var(--ink-muted)]">
+                      <span className="text-[13.5px] font-medium text-[var(--text)]">{sc.label}</span>
+                      <span className="mp-tag mono text-[11px]">
                         {sc.id}
                       </span>
                       {sc.is_write && (
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#FFFBEB] text-[#B45309] font-medium">
+                        <span className="mp-tag mp-tag-warn text-[11px]">
                           写入
                         </span>
                       )}
                       {!allowed && (
-                        <span className="text-[11px] text-[var(--danger)]">需 L{sc.min_rank}+ 权限</span>
+                        <span className="text-[11px] text-[var(--danger-text)]">需 L{sc.min_rank}+ 权限</span>
                       )}
                     </div>
-                    <div className="text-[12px] text-[var(--ink-muted)] mt-0.5">{sc.description}</div>
+                    <div className="text-[12px] text-[var(--text-2)] mt-0.5">{sc.description}</div>
                   </div>
                 </label>
               );
@@ -134,8 +138,8 @@ export function McpTokenEditorModal({
         {showDatasets && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[var(--ink-muted)]">限定数据集范围</span>
-              <span className="text-[12px] text-[var(--ink-muted)]">
+              <span className="text-[13px] font-medium text-[var(--text-2)]">限定数据集范围</span>
+              <span className="mp-meta">
                 {selectedDatasets.length === 0 ? '未勾选 = 全部数据集' : `已限定 ${selectedDatasets.length} 个`}
               </span>
             </div>
@@ -147,10 +151,10 @@ export function McpTokenEditorModal({
                     key={d.id}
                     type="button"
                     onClick={() => toggleDataset(d.id)}
-                    className={`px-3 py-1.5 rounded-full text-[13px] border cursor-pointer transition-colors ${
+                    className={`px-3 py-1.5 rounded-[8px] text-[13px] cursor-pointer transition-colors ${
                       active
-                        ? 'bg-[var(--accent-soft)] border-[#0071E3] text-[#0071E3] font-medium'
-                        : 'bg-[#FFFFFF] border-[var(--line)] text-[#181818] hover:bg-[var(--surface)]'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                        : 'bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-2)]'
                     }`}
                   >
                     {d.name} ({d.id})

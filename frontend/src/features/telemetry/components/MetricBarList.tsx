@@ -36,16 +36,16 @@ export function MetricBarList({
             const pct = Math.max(2, Math.min(100, (it.value / computedMax) * 100));
             const useAccent = it.accent !== undefined ? it.accent : idx === 0;
             return (
-              <div key={`${it.label}-${idx}`} className="space-y-1.5">
-                <div className="flex items-center justify-between gap-4 text-[14px]">
-                  <span className="text-[#181818] font-medium truncate">{it.label}</span>
-                  <span className="text-[var(--ink-muted)] num shrink-0">
+              <div key={`${it.label}-${idx}`} className="space-y-2">
+                <div className="flex items-baseline justify-between gap-4 text-[13.5px]">
+                  <span className="text-[var(--text)] font-medium truncate">{it.label}</span>
+                  <span className="text-[var(--text-2)] num mono text-[12px] shrink-0">
                     {it.display ?? `${fmtNum(it.value)}${valueSuffix}`}
                   </span>
                 </div>
-                <div className="h-2 w-full rounded-[4px] bg-[var(--surface)] overflow-hidden">
+                <div className="h-1.5 w-full rounded-[4px] bg-[var(--track-bg)] overflow-hidden">
                   <div
-                    className={`h-full rounded-[4px] ${useAccent ? 'bg-[#0071E3]' : 'bg-[#8E8E93]'}`}
+                    className={`h-full rounded-[4px] ${useAccent ? 'bg-[var(--blue-400)]' : 'bg-[var(--text-3)]'}`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>

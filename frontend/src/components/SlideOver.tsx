@@ -60,15 +60,15 @@ export function SlideOver({
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as any)}
     >
-      <div className="sticky top-0 z-10 flex items-center justify-between px-8 py-6 bg-white border-b border-[var(--line)]">
+      <div className="sticky top-0 z-10 flex items-center justify-between px-6 py-5 bg-[var(--bg-deep)] border-b border-[var(--border)]">
         <h1 id={titleId} className="mp-title truncate pr-4">
           {title}
         </h1>
-        <button type="button" className="mp-btn mp-btn-ghost px-2" onClick={onClose} aria-label="关闭">
+        <button type="button" className="mp-btn mp-btn-ghost w-8 h-8 px-0" onClick={onClose} aria-label="关闭">
           <AppIcon name="x" />
         </button>
       </div>
-      <div className="p-8 space-y-6">{children}</div>
+      <div className="p-6 space-y-6">{children}</div>
     </dialog>
   );
 }

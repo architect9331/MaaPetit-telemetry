@@ -1,11 +1,10 @@
 import { useMemo } from 'react';
 import { fmtNum } from '../../api/client';
 import type { DashboardData } from '../../api/types';
-import { Chart } from '../../components/Chart';
+import { Chart, type ChartTheme, getChartTheme } from '../../components/Chart';
+import { useTheme } from '../../styles/theme';
 import { MetricBarList } from './components/MetricBarList';
 import { TelemetrySubNav } from './components/TelemetrySubNav';
-
-const DONUT_PALETTE = ['#0071E3', '#181818', '#6A6A6A', '#AEAEB2', '#D1D1D6'];
 
 function topEntries(
   rec: Record<string, number> | undefined,
@@ -21,18 +20,18 @@ function topEntries(
   });
 }
 
-function makeDonutOption(entries: Array<{ label: string; value: number }>) {
+function makeDonutOption(entries: Array<{ label: string; value: number }>, ct: ChartTheme) {
   return {
-    color: DONUT_PALETTE,
+    color: ct.palette,
     tooltip: { trigger: 'item' as const, formatter: '{b}: {c} ({d}%)' },
-    legend: { bottom: 0, textStyle: { color: '#6A6A6A', fontSize: 12 } },
+    legend: { bottom: 0, textStyle: { color: ct.textMuted, fontSize: 12 } },
     series: [
       {
         type: 'pie' as const,
-        radius: ['48%', '74%'],
+        radius: ['52%', '76%'],
         center: ['50%', '43%'],
         label: { show: false },
-        itemStyle: { borderColor: '#FFFFFF', borderWidth: 2 },
+        itemStyle: { borderColor: ct.pieBorder, borderWidth: 2 },
         data: entries.map((e) => ({ name: e.label, value: e.value })),
       },
     ],
@@ -46,22 +45,24 @@ export function EnvPage({
   data: DashboardData;
   releaseDiffAllowed: boolean;
 }) {
+  const { theme } = useTheme();
+  const ct = useMemo(() => getChartTheme(theme), [theme]);
   const env = data.env;
 
   const aspectItems = useMemo(() => topEntries(env.aspect, 6), [env.aspect]);
   const ortItems = useMemo(() => topEntries(env.ort_provider, 6), [env.ort_provider]);
   const osMajorItems = useMemo(() => topEntries(env.os_major, 8), [env.os_major]);
 
-  const aspectOption = useMemo(() => makeDonutOption(aspectItems), [aspectItems]);
-  const ortOption = useMemo(() => makeDonutOption(ortItems), [ortItems]);
+  const aspectOption = useMemo(() => makeDonutOption(aspectItems, ct), [aspectItems, ct]);
+  const ortOption = useMemo(() => makeDonutOption(ortItems, ct), [ortItems, ct]);
   const osOption = useMemo(
     () => ({
       tooltip: { trigger: 'axis' as const },
-      grid: { left: 12, right: 20, top: 12, bottom: 16, containLabel: true },
+      grid: { left: 8, right: 20, top: 12, bottom: 16, containLabel: true },
       xAxis: {
         type: 'value' as const,
-        splitLine: { lineStyle: { color: '#F5F5F7' } },
-        axisLabel: { color: '#6A6A6A' },
+        splitLine: { lineStyle: { color: ct.splitLine } },
+        axisLabel: { color: ct.textMuted, fontSize: 11 },
       },
       yAxis: {
         type: 'category' as const,
@@ -69,18 +70,18 @@ export function EnvPage({
         data: osMajorItems.map((e) => e.label),
         axisLine: { show: false },
         axisTick: { show: false },
-        axisLabel: { color: '#181818' },
+        axisLabel: { color: ct.text, fontSize: 12 },
       },
       series: [
         {
           type: 'bar' as const,
-          barMaxWidth: 20,
-          itemStyle: { color: '#0071E3', borderRadius: [0, 4, 4, 0] },
+          barMaxWidth: 18,
+          itemStyle: { color: ct.accent, borderRadius: [0, 4, 4, 0] },
           data: osMajorItems.map((e) => e.value),
         },
       ],
     }),
-    [osMajorItems],
+    [ct, osMajorItems],
   );
 
   const breakdownSections = useMemo(
@@ -97,49 +98,47 @@ export function EnvPage({
   );
 
   return (
-    <div className="space-y-12">
+    <div className="mp-dashboard">
       <TelemetrySubNav title="环境画像" releaseDiffAllowed={releaseDiffAllowed} />
 
       {env.samples === 0 ? (
-        <div className="py-12 text-center text-[14px] text-[var(--ink-muted)]">
+        <div className="py-12 text-center text-[14px] text-[var(--text-2)]">
           当前筛选条件下暂无环境样本
         </div>
       ) : (
-        <div className="space-y-12">
-          <section className="grid grid-cols-2 lg:grid-cols-4 gap-6">
-            <div className="bg-[var(--surface)] rounded-[16px] p-6">
-              <div className="text-[14px] text-[var(--ink-muted)] mb-2">环境样本</div>
-              <div className="text-[32px] font-bold num text-[#181818]">
-                {fmtNum(env.samples)}
+        <div className="mp-dashboard">
+          <section className="mp-kpi-strip mp-enter">
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">环境样本</div>
+              <div className="mp-kpi-value">{fmtNum(env.samples)}</div>
+            </div>
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">截图 p50</div>
+              <div className="mp-kpi-value text-[var(--accent-text)]">
+                {env.capture_ms_p50_median !== null ? `${env.capture_ms_p50_median} ms` : '—'}
               </div>
             </div>
-            <div className="bg-[var(--surface)] rounded-[16px] p-6">
-              <div className="text-[14px] text-[var(--ink-muted)] mb-2">截图 p50</div>
-              <div className="text-[32px] font-bold text-[#0071E3] num">
-                {env.capture_ms_p50_median !== null ? `${env.capture_ms_p50_median}ms` : '—'}
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">截图 p95</div>
+              <div className="mp-kpi-value">
+                {env.capture_ms_p95_median !== null ? `${env.capture_ms_p95_median} ms` : '—'}
               </div>
             </div>
-            <div className="bg-[var(--surface)] rounded-[16px] p-6">
-              <div className="text-[14px] text-[var(--ink-muted)] mb-2">截图 p95</div>
-              <div className="text-[32px] font-bold num text-[#181818]">
-                {env.capture_ms_p95_median !== null ? `${env.capture_ms_p95_median}ms` : '—'}
-              </div>
-            </div>
-            <div className="bg-[var(--surface)] rounded-[16px] p-6">
-              <div className="text-[14px] text-[var(--ink-muted)] mb-2">OCR p50</div>
-              <div className="text-[32px] font-bold num text-[#181818]">
-                {env.ocr_ms_p50_median !== null ? `${env.ocr_ms_p50_median}ms` : '—'}
+            <div className="mp-kpi-cell">
+              <div className="mp-kpi-label">OCR p50</div>
+              <div className="mp-kpi-value">
+                {env.ocr_ms_p50_median !== null ? `${env.ocr_ms_p50_median} ms` : '—'}
               </div>
             </div>
           </section>
 
-          <section className="grid grid-cols-1 lg:grid-cols-3 gap-10">
+          <section className="mp-enter mp-enter-d1 grid grid-cols-1 lg:grid-cols-3 gap-10 lg:gap-12">
             <div className="space-y-4">
               <h2 className="mp-title">画面宽高比</h2>
               {aspectItems.length > 0 ? (
                 <Chart option={aspectOption} height={240} />
               ) : (
-                <div className="py-12 text-center text-[14px] text-[var(--ink-muted)]">暂无数据</div>
+                <div className="py-12 text-center text-[14px] text-[var(--text-2)]">暂无数据</div>
               )}
             </div>
 
@@ -148,7 +147,7 @@ export function EnvPage({
               {ortItems.length > 0 ? (
                 <Chart option={ortOption} height={240} />
               ) : (
-                <div className="py-12 text-center text-[14px] text-[var(--ink-muted)]">暂无数据</div>
+                <div className="py-12 text-center text-[14px] text-[var(--text-2)]">暂无数据</div>
               )}
             </div>
 
@@ -157,13 +156,13 @@ export function EnvPage({
               {osMajorItems.length > 0 ? (
                 <Chart option={osOption} height={240} />
               ) : (
-                <div className="py-12 text-center text-[14px] text-[var(--ink-muted)]">暂无数据</div>
+                <div className="py-12 text-center text-[14px] text-[var(--text-2)]">暂无数据</div>
               )}
             </div>
           </section>
 
           {breakdownSections.length > 0 && (
-            <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-10">
+            <section className="mp-section mp-enter mp-enter-d2 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-10 lg:gap-12">
               {breakdownSections.map((sec) => (
                 <MetricBarList key={sec.title} title={sec.title} items={sec.items} />
               ))}

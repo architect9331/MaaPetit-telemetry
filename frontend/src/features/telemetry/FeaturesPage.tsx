@@ -9,10 +9,10 @@ import { TelemetrySubNav } from './components/TelemetrySubNav';
 import { VersionMatrix } from './components/VersionMatrix';
 
 const STATUS_META: Record<string, { label: string; dot: string }> = {
-  healthy: { label: '健康', dot: 'bg-[var(--ok)]' },
-  watch: { label: '观察', dot: 'bg-[var(--warn)]' },
+  healthy: { label: '健康', dot: 'bg-[var(--success)]' },
+  watch: { label: '观察', dot: 'bg-[var(--warning)]' },
   degraded: { label: '退化', dot: 'bg-[var(--danger)]' },
-  low_sample: { label: '低样本', dot: 'bg-[#C7C7CC]' },
+  low_sample: { label: '低样本', dot: 'bg-[var(--text-3)]' },
 };
 
 const STATUS_FILTERS = [
@@ -72,7 +72,7 @@ export function FeaturesPage({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="mp-dashboard">
       <TelemetrySubNav title="功能与专题" releaseDiffAllowed={releaseDiffAllowed} />
 
       {data.panels.length > 0 && (
@@ -102,16 +102,16 @@ export function FeaturesPage({
       {activePanel ? (
         <DynamicPanelView panel={activePanel} />
       ) : (
-        <div className="space-y-5">
-          <section className="space-y-4">
+        <div className="space-y-10">
+          <section className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="relative">
-                <span className="pointer-events-none absolute left-2.5 top-1.5 text-[var(--ink-muted)]">
+                <span className="pointer-events-none absolute left-2.5 top-1.5 text-[var(--text-3)]">
                   <AppIcon name="search" />
                 </span>
                 <input
                   type="text"
-                  className="mp-input pl-9 w-56"
+                  className="mp-input pl-9 w-60"
                   placeholder="搜索功能名或 action"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -167,8 +167,8 @@ export function FeaturesPage({
                   label: '功能',
                   render: (f) => (
                     <div>
-                      <div className="font-medium text-[#181818]">{f.label}</div>
-                      <div className="text-[12px] mono text-[var(--ink-muted)]">{f.action}</div>
+                      <div className="font-medium text-[var(--text)]">{f.label}</div>
+                      <div className="mp-meta">{f.action}</div>
                     </div>
                   ),
                 },
@@ -201,7 +201,7 @@ export function FeaturesPage({
                   label: '成功率',
                   align: 'right',
                   render: (f) => (
-                    <span className="num font-semibold text-[#0071E3]">
+                    <span className="num mono font-medium text-[var(--accent-text)]">
                       {fmtPct(f.effective_success_rate)}
                     </span>
                   ),
@@ -241,7 +241,7 @@ export function FeaturesPage({
           </section>
 
           {data.version_matrix.versions.length > 0 && (
-            <section className="space-y-4">
+            <section className="mp-section space-y-4">
               <h2 className="mp-title">版本回归矩阵</h2>
               <VersionMatrix matrix={data.version_matrix} onSelectAction={openFeature} />
             </section>

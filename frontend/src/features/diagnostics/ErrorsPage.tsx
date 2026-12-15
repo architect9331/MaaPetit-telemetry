@@ -64,7 +64,7 @@ export function ErrorsPage({
   const failures = failuresQ.data?.items || [];
 
   return (
-    <div className="space-y-12">
+    <div className="mp-dashboard">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="mp-page-title">异常与日志</h1>
         <div className="mp-seg">
@@ -135,7 +135,7 @@ export function ErrorsPage({
                 key: 'count',
                 label: '次数',
                 align: 'right',
-                render: (r) => <span className="num font-semibold text-[#0071E3]">{fmtNum(r.count)}</span>,
+                render: (r) => <span className="num mono font-medium text-[var(--accent-text)]">{fmtNum(r.count)}</span>,
               },
             ]}
           />
@@ -166,14 +166,14 @@ export function ErrorsPage({
               <div className="py-12 text-[14px] text-[var(--ink-muted)]">暂无日志</div>
             ) : (
               logs.map((l) => (
-                <div key={l.id} className="py-4 border-b border-[var(--line)] space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-4 text-[14px]">
-                    <span className="font-medium mono">
+                <div key={l.id} className="py-4 border-b border-[var(--border)] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-4 text-[13px]">
+                    <span className="font-medium mono text-[var(--text)]">
                       {l.level.toUpperCase()} · {l.task_name || 'telemetry'}
                     </span>
-                    <span className="text-[var(--ink-muted)] mono">{l.timestamp}</span>
+                    <span className="mp-meta">{l.timestamp}</span>
                   </div>
-                  <pre className="m-0 text-[13px] mono whitespace-pre-wrap text-[#181818] bg-[var(--surface)] p-4 rounded-[12px] overflow-x-auto">
+                  <pre className="m-0 text-[12.5px] mono whitespace-pre-wrap text-[var(--text)] bg-[var(--surface)] p-4 rounded-[12px] overflow-x-auto leading-relaxed">
                     {l.body}
                   </pre>
                 </div>

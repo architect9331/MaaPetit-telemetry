@@ -209,17 +209,17 @@ export function McpPage({ me }: { me: MeResponse }) {
   const tokens = tokensQ.data?.tokens || [];
 
   return (
-    <div className="space-y-10">
+    <div className="mp-dashboard">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
+        <div className="space-y-1.5">
           <div className="flex items-center gap-3 flex-wrap">
             <h1 className="mp-page-title">MCP 接入与权限</h1>
-            <span className="inline-flex items-center px-3 py-1 rounded-full text-[13px] font-medium bg-[var(--accent-soft)] text-[#0071E3]">
+            <span className="mp-tag mp-tag-accent mono">
               {me.tier_code} · {me.tier_label}
             </span>
           </div>
-          <p className="text-[14px] text-[var(--ink-muted)]">
+          <p className="text-[13px] text-[var(--text-2)] m-0">
             个人 Token 的权限上限受你的账号等级（{rankLabel(me.tier_rank)}）约束，并支持按 Scope、有效期与数据集白名单最小化授权。
           </p>
         </div>
@@ -246,8 +246,8 @@ export function McpPage({ me }: { me: MeResponse }) {
 
       {/* Global write fuse banner */}
       {policy && !policy.global_write_enabled && (
-        <div className="px-5 py-4 rounded-[16px] bg-[#FFFBEB] text-[#B45309] flex items-center justify-between gap-4">
-          <div className="text-[14px]">
+        <div className="px-5 py-4 rounded-[12px] bg-[var(--warn-soft)] text-[var(--warn)] flex items-center justify-between gap-4">
+          <div className="text-[13.5px]">
             <span className="font-semibold">全局 AI 写入已暂停：</span>
             <span>管理员已开启只读保护，所有 AI 清洗与预标注写入工具当前不可调用，只读工具不受影响。</span>
           </div>
@@ -256,9 +256,9 @@ export function McpPage({ me }: { me: MeResponse }) {
 
       {/* One-time secret banner */}
       {createdSecret && (
-        <div className="bg-[var(--surface)] rounded-[16px] p-6 space-y-3 border border-[#0071E3]/30">
+        <div className="mp-card space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-[14px] font-semibold text-[#0071E3]">
+            <div className="text-[13.5px] font-medium text-[var(--accent-text)]">
               {secretNote || '新 Token 密钥'}（仅显示一次，请妥善保存）
             </div>
             <div className="flex items-center gap-2">
@@ -279,41 +279,41 @@ export function McpPage({ me }: { me: MeResponse }) {
               </button>
             </div>
           </div>
-          <div className="mono text-[14px] break-all select-all text-[#181818] bg-[#FFFFFF] p-3.5 rounded-[10px] border border-[var(--line)]">
+          <div className="mono text-[13px] break-all select-all text-[var(--text)] bg-[var(--surface-2)] p-3.5 rounded-[8px]">
             {createdSecret}
           </div>
         </div>
       )}
 
       {tab === 'tokens' && (
-        <div className="space-y-10">
+        <div className="mp-dashboard">
           {/* Create token panel */}
-          <section className="rounded-[20px] border border-[var(--line)] bg-[#FFFFFF] p-6 space-y-6">
+          <section className="mp-section space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="mp-title">签发新 Token</h2>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1">
+                <p className="mp-meta mt-1 mb-0">
                   活跃上限：{tokens.filter((t) => t.status !== 'expired').length} /{' '}
                   {policy?.max_active_tokens_per_user ?? 5} 个
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[12px] text-[var(--ink-muted)] mr-1">快捷预设：</span>
-                <button type="button" className="mp-btn h-8 px-3 text-[13px]" onClick={() => applyPreset('ro_core')}>
+                <span className="text-[12px] text-[var(--text-3)] mr-1">快捷预设：</span>
+                <button type="button" className="mp-btn h-8 px-3 text-[12.5px]" onClick={() => applyPreset('ro_core')}>
                   遥测与诊断只读
                 </button>
                 {me.tier_rank >= 3 && (
                   <>
                     <button
                       type="button"
-                      className="mp-btn h-8 px-3 text-[13px]"
+                      className="mp-btn h-8 px-3 text-[12.5px]"
                       onClick={() => applyPreset('ro_dataset')}
                     >
                       含数据集只读
                     </button>
                     <button
                       type="button"
-                      className="mp-btn h-8 px-3 text-[13px]"
+                      className="mp-btn h-8 px-3 text-[12.5px]"
                       onClick={() => applyPreset('ai_rw')}
                     >
                       AI 清洗 + 预标注
@@ -324,7 +324,7 @@ export function McpPage({ me }: { me: MeResponse }) {
             </div>
 
             {formError && (
-              <div className="px-4 py-3 rounded-[12px] bg-[var(--danger-soft)] text-[var(--danger)] text-[13px]">
+              <div className="px-4 py-3 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
                 {formError}
               </div>
             )}
@@ -369,37 +369,37 @@ export function McpPage({ me }: { me: MeResponse }) {
                     return (
                       <label
                         key={sc.id}
-                        className={`flex items-start gap-3 p-3.5 rounded-[14px] border transition-colors ${
+                        className={`flex items-start gap-3 p-3.5 rounded-[12px] transition-colors ${
                           !allowed
-                            ? 'border-[var(--line)] bg-[var(--surface)] opacity-45 cursor-not-allowed'
+                            ? 'bg-[var(--surface)] opacity-45 cursor-not-allowed'
                             : checked
-                              ? 'border-[#0071E3] bg-[var(--accent-soft)]/50 cursor-pointer'
-                              : 'border-[var(--line)] bg-[#FFFFFF] hover:bg-[var(--surface)] cursor-pointer'
+                              ? 'bg-[var(--accent-soft)] cursor-pointer'
+                              : 'bg-[var(--surface)] hover:bg-[var(--surface-2)] cursor-pointer'
                         }`}
                       >
                         <input
                           type="checkbox"
-                          className="mt-1 accent-[#0071E3]"
+                          className="mt-1 accent-[var(--accent-solid)]"
                           disabled={!allowed}
                           checked={checked}
                           onChange={() => allowed && toggleScope(sc.id)}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-[14px] font-medium text-[#181818]">{sc.label}</span>
-                            <span className="mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--surface)] text-[var(--ink-muted)]">
+                            <span className="text-[13.5px] font-medium text-[var(--text)]">{sc.label}</span>
+                            <span className="mp-tag mono text-[11px]">
                               {sc.id}
                             </span>
                             {sc.is_write && (
-                              <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#FFFBEB] text-[#B45309] font-medium">
+                              <span className="mp-tag mp-tag-warn text-[11px]">
                                 写入
                               </span>
                             )}
                             {!allowed && (
-                              <span className="text-[11px] text-[var(--danger)]">需 L{sc.min_rank}+</span>
+                              <span className="text-[11px] text-[var(--danger-text)]">需 L{sc.min_rank}+</span>
                             )}
                           </div>
-                          <div className="text-[12px] text-[var(--ink-muted)] mt-1 leading-relaxed">
+                          <div className="text-[12px] text-[var(--text-2)] mt-1 leading-relaxed">
                             {sc.description}
                           </div>
                         </div>
@@ -427,10 +427,10 @@ export function McpPage({ me }: { me: MeResponse }) {
                           key={d.id}
                           type="button"
                           onClick={() => toggleDataset(d.id)}
-                          className={`px-3 py-1.5 rounded-full text-[13px] border cursor-pointer transition-colors ${
+                          className={`px-3 py-1.5 rounded-[8px] text-[13px] cursor-pointer transition-colors ${
                             active
-                              ? 'bg-[var(--accent-soft)] border-[#0071E3] text-[#0071E3] font-medium'
-                              : 'bg-[#FFFFFF] border-[var(--line)] text-[#181818] hover:bg-[var(--surface)]'
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                              : 'bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-2)]'
                           }`}
                         >
                           {d.name} ({d.id})
@@ -458,7 +458,7 @@ export function McpPage({ me }: { me: MeResponse }) {
           </section>
 
           {/* My tokens list */}
-          <section className="space-y-4">
+          <section className="mp-section space-y-4">
             <h2 className="mp-title">我的 MCP Token ({tokens.length})</h2>
             <DataTable
               caption="个人 MCP Token 列表"
@@ -471,8 +471,8 @@ export function McpPage({ me }: { me: MeResponse }) {
                   label: '名称 / 前缀',
                   render: (t) => (
                     <div className="space-y-0.5">
-                      <div className="font-medium text-[#181818]">{t.label}</div>
-                      <div className="mono text-[12px] text-[var(--ink-muted)]">{t.prefix}</div>
+                      <div className="font-medium text-[var(--text)]">{t.label}</div>
+                      <div className="mp-meta">{t.prefix}</div>
                     </div>
                   ),
                 },
@@ -483,7 +483,7 @@ export function McpPage({ me }: { me: MeResponse }) {
                     const sm = getTokenStatusMeta(t);
                     return (
                       <span
-                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[8px] text-[12px] font-medium"
                         style={{ background: sm.bg, color: sm.text }}
                       >
                         <span className="w-1.5 h-1.5 rounded-full" style={{ background: sm.dot }} />
@@ -501,10 +501,8 @@ export function McpPage({ me }: { me: MeResponse }) {
                         {t.scopes.map((sc) => (
                           <span
                             key={sc}
-                            className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                              hasWriteScope([sc])
-                                ? 'bg-[#FFFBEB] text-[#B45309]'
-                                : 'bg-[var(--surface)] text-[#181818]'
+                            className={`mp-tag text-[11px] ${
+                              hasWriteScope([sc]) ? 'mp-tag-warn' : ''
                             }`}
                           >
                             {formatScopeLabel(sc)}
@@ -593,14 +591,14 @@ export function McpPage({ me }: { me: MeResponse }) {
       )}
 
       {tab === 'clients' && (
-        <div className="space-y-10">
+        <div className="mp-dashboard">
           {/* Client snippets */}
-          <section className="rounded-[20px] border border-[var(--line)] bg-[#FFFFFF] p-6 space-y-5">
+          <section className="mp-section space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="mp-title">客户端接入配置</h2>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1">
-                  端点地址：<span className="mono">{origin}/mcp</span>（Streamable HTTP · JSON-RPC 2.0）
+                <p className="mp-meta mt-1 mb-0">
+                  端点地址：{origin}/mcp（Streamable HTTP · JSON-RPC 2.0）
                 </p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -632,13 +630,13 @@ export function McpPage({ me }: { me: MeResponse }) {
               </div>
             </div>
 
-            <pre className="m-0 p-4 rounded-[14px] bg-[var(--surface)] text-[13px] mono overflow-x-auto leading-relaxed">
+            <pre className="m-0 p-4 rounded-[12px] bg-[var(--surface)] text-[12.5px] text-[var(--text)] mono overflow-x-auto leading-relaxed">
               {clientSnippet}
             </pre>
           </section>
 
           {/* Tool permission matrix */}
-          <section className="space-y-4">
+          <section className="mp-section space-y-4">
             <h2 className="mp-title">MCP 工具权限矩阵 ({tools.length})</h2>
             <DataTable
               caption="MCP 工具能力与护栏矩阵"
@@ -648,21 +646,21 @@ export function McpPage({ me }: { me: MeResponse }) {
                 {
                   key: 'name',
                   label: '工具名',
-                  render: (t) => <span className="mono font-medium text-[#181818]">{t.name}</span>,
+                  render: (t) => <span className="mono font-medium text-[var(--text)]">{t.name}</span>,
                 },
                 {
                   key: 'scope',
                   label: '所需等级 / Scope',
                   render: (t) => (
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="px-2 py-0.5 rounded bg-[var(--surface)] text-[12px] font-medium">
+                      <span className="mp-tag mono text-[11px]">
                         L{t.min_rank}+
                       </span>
-                      <span className="text-[12px] text-[var(--ink-muted)]">
+                      <span className="text-[12px] text-[var(--text-2)]">
                         {formatScopeLabel(t.required_scope)}
                       </span>
                       {t.is_write && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#FFFBEB] text-[#B45309] text-[11px] font-medium">
+                        <span className="mp-tag mp-tag-warn text-[11px]">
                           写入
                         </span>
                       )}
@@ -676,14 +674,14 @@ export function McpPage({ me }: { me: MeResponse }) {
                     const globalBlocked = t.is_write && policy && !policy.global_write_enabled;
                     if (!t.unlocked_by_tier) {
                       if (t.max_rank != null && me.tier_rank > t.max_rank) {
-                        return <span className="text-[12px] text-[var(--ink-muted)]">无需申请（当前已达 L3+）</span>;
+                        return <span className="text-[12px] text-[var(--text-3)]">无需申请（当前已达 L3+）</span>;
                       }
-                      return <span className="text-[12px] text-[var(--ink-muted)]">未解锁（需 L{t.min_rank}+）</span>;
+                      return <span className="text-[12px] text-[var(--text-3)]">未解锁（需 L{t.min_rank}+）</span>;
                     }
                     if (globalBlocked) {
-                      return <span className="text-[12px] text-[#B45309] font-medium">已由管理员全局暂停</span>;
+                      return <span className="text-[12px] text-[var(--warn)] font-medium">已由管理员全局暂停</span>;
                     }
-                    return <span className="text-[12px] text-[#15803D] font-medium">已解锁</span>;
+                    return <span className="text-[12px] text-[var(--ok)] font-medium">已解锁</span>;
                   },
                 },
                 {
@@ -756,11 +754,11 @@ export function McpPage({ me }: { me: MeResponse }) {
                   align: 'right',
                   render: (c) =>
                     c.detail?.ok === false ? (
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#FEF2F2] text-[#DC2626]">
+                      <span className="mp-tag mp-tag-danger text-[11px]">
                         失败
                       </span>
                     ) : (
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#F0FDF4] text-[#15803D]">
+                      <span className="mp-tag mp-tag-ok text-[11px]">
                         成功
                       </span>
                     ),
@@ -770,10 +768,10 @@ export function McpPage({ me }: { me: MeResponse }) {
           </section>
 
           {me.tier_rank < 3 && (
-            <section className="rounded-[20px] border border-[var(--line)] bg-[#FFFFFF] p-6 space-y-5">
+            <section className="mp-section space-y-5">
               <div>
                 <h2 className="mp-title">申请更高权限</h2>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1">
+                <p className="text-[13px] text-[var(--text-2)] mt-1 mb-0">
                   需要访问异常堆栈（L2）或数据集清洗/AI 预标注（L3）？提交申请等待所有者审批。
                 </p>
               </div>

@@ -65,20 +65,20 @@ export function Modal({
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as any)}
     >
-      <div className="flex items-center justify-between px-8 pt-8 pb-6">
+      <div className="flex items-center justify-between px-6 py-5 border-b border-[var(--border)]">
         <h1 id={titleId} className="mp-title">
           {title}
         </h1>
         <button
           type="button"
-          className="mp-btn mp-btn-ghost px-2"
+          className="mp-btn mp-btn-ghost w-8 h-8 px-0"
           onClick={onClose}
           aria-label="关闭"
         >
           <AppIcon name="x" />
         </button>
       </div>
-      <div className="px-8 pb-8">{children}</div>
+      <div className="p-6">{children}</div>
     </dialog>
   );
 }

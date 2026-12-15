@@ -8,16 +8,16 @@ export interface StatusMeta {
 }
 
 export const STATUS_META: Record<string, StatusMeta> = {
-  pending: { label: '未标注', dot: '#AEAEB2', bg: '#F5F5F7', text: '#6A6A6A' },
-  annotating: { label: '标注中', dot: '#D97706', bg: '#FFFBEB', text: '#B45309' },
-  ai_draft: { label: 'AI 预标注', dot: '#7C3AED', bg: '#F5F3FF', text: '#6D28D9' },
-  in_review: { label: '待审核', dot: '#0071E3', bg: '#EEF5FC', text: '#0071E3' },
-  approved: { label: '已通过', dot: '#15803D', bg: '#F0FDF4', text: '#15803D' },
-  rejected: { label: '需修改', dot: '#D92D20', bg: '#FEF3F2', text: '#D92D20' },
+  pending: { label: '未标注', dot: 'var(--text-3)', bg: 'var(--surface-2)', text: 'var(--text-2)' },
+  annotating: { label: '标注中', dot: 'var(--warning)', bg: 'var(--warn-soft)', text: 'var(--warn)' },
+  ai_draft: { label: 'AI 预标注', dot: 'var(--blue-400)', bg: 'var(--accent-soft)', text: 'var(--accent-text)' },
+  in_review: { label: '待审核', dot: 'var(--blue-500)', bg: 'var(--accent-soft)', text: 'var(--accent-text)' },
+  approved: { label: '已通过', dot: 'var(--success)', bg: 'var(--ok-soft)', text: 'var(--ok)' },
+  rejected: { label: '需修改', dot: 'var(--danger)', bg: 'var(--danger-soft)', text: 'var(--danger-text)' },
 };
 
 export function getStatusMeta(status: string | undefined): StatusMeta {
-  return (status && STATUS_META[status]) || { label: '未知状态', dot: '#AEAEB2', bg: '#F5F5F7', text: '#6A6A6A' };
+  return (status && STATUS_META[status]) || { label: '未知状态', dot: 'var(--text-3)', bg: 'var(--surface-2)', text: 'var(--text-2)' };
 }
 
 export const SOURCE_LABEL: Record<string, string> = {
@@ -38,7 +38,7 @@ export interface ClassColorStyle {
 }
 
 const PALETTE: ClassColorStyle[] = [
-  { stroke: '#0071E3', fill: 'rgba(0, 113, 227, 0.10)', fillActive: 'rgba(0, 113, 227, 0.22)', tagBg: '#0071E3' },
+  { stroke: '#3B82F6', fill: 'rgba(59, 130, 246, 0.12)', fillActive: 'rgba(59, 130, 246, 0.24)', tagBg: '#3B82F6' },
   { stroke: '#15803D', fill: 'rgba(21, 128, 61, 0.10)', fillActive: 'rgba(21, 128, 61, 0.22)', tagBg: '#15803D' },
   { stroke: '#D97706', fill: 'rgba(217, 119, 6, 0.10)', fillActive: 'rgba(217, 119, 6, 0.22)', tagBg: '#D97706' },
   { stroke: '#9333EA', fill: 'rgba(147, 51, 234, 0.10)', fillActive: 'rgba(147, 51, 234, 0.22)', tagBg: '#9333EA' },

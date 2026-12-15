@@ -106,12 +106,12 @@ export function DatasetOrganizePage() {
           </button>
           <h1 className="mp-page-title truncate">{dataset?.name || datasetId} · 样本整理</h1>
           {dataset && (
-            <span className="px-2.5 py-1 rounded-full text-[12px] font-medium bg-[var(--surface)] text-[var(--ink-muted)]">
+            <span className="mp-tag mono">
               {isSeg ? '语义分割' : 'YOLO 目标检测'} · {fmtNum(totalAll)} 张
             </span>
           )}
           {toastMsg && (
-            <span className="px-3 py-1 rounded-full text-[12px] font-medium bg-[#181818] text-[#FFFFFF]">
+            <span className="mp-tag mp-tag-accent">
               {toastMsg}
             </span>
           )}
@@ -148,17 +148,17 @@ export function DatasetOrganizePage() {
 
       {/* Unified Split & Status Overview */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-[16px] bg-[var(--surface)] px-5 py-4 flex flex-wrap items-center gap-3">
-          <span className="text-[13px] font-semibold text-[#181818] mr-1">Split 分布：</span>
+        <div className="mp-card-tight flex flex-wrap items-center gap-2.5">
+          <span className="text-[13px] font-medium text-[var(--text)] mr-1">Split 分布：</span>
           {SPLITS.map((sp) => (
             <button
               key={sp}
               type="button"
               onClick={() => setSplitFilter(splitFilter === sp ? '' : sp)}
-              className={`px-2.5 py-1 rounded-full text-[12px] font-medium cursor-pointer transition-colors ${
+              className={`px-2.5 py-1 rounded-[8px] text-[12px] font-medium cursor-pointer transition-colors ${
                 splitFilter === sp
-                  ? 'bg-[#0071E3] text-[#FFFFFF]'
-                  : 'bg-[#FFFFFF] text-[#181818] hover:bg-[#FFFFFF]/80'
+                  ? 'bg-[var(--accent-solid)] text-[#FFFFFF]'
+                  : 'bg-[var(--surface-2)] text-[var(--text)] hover:bg-[var(--surface-hover)]'
               }`}
             >
               <span className="mono">{sp}</span> · <span className="num">{fmtNum(splitCounts[sp] ?? 0)}</span>
@@ -166,8 +166,8 @@ export function DatasetOrganizePage() {
           ))}
         </div>
 
-        <div className="rounded-[16px] bg-[var(--surface)] px-5 py-4 flex flex-wrap items-center gap-2.5">
-          <span className="text-[13px] font-semibold text-[#181818] mr-1">标注状态：</span>
+        <div className="mp-card-tight flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-medium text-[var(--text)] mr-1">标注状态：</span>
           {(['pending', 'annotating', 'ai_draft', 'in_review', 'approved', 'rejected'] as const).map((st) => {
             const sm = getStatusMeta(st);
             const cnt = statusCounts[st] ?? 0;
@@ -177,8 +177,8 @@ export function DatasetOrganizePage() {
                 key={st}
                 type="button"
                 onClick={() => setStatusFilter(active ? '' : st)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium cursor-pointer ${
-                  active ? 'ring-2 ring-[#0071E3]' : ''
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] text-[12px] font-medium cursor-pointer ${
+                  active ? 'ring-2 ring-[var(--accent)]' : ''
                 }`}
                 style={{ background: sm.bg, color: sm.text }}
               >
@@ -191,7 +191,7 @@ export function DatasetOrganizePage() {
       </div>
 
       {/* Filters & Batch Bar */}
-      <div className="rounded-[16px] border border-[var(--line)] bg-[#FFFFFF] p-4 space-y-3">
+      <div className="py-4 border-y border-[var(--border)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <Select
@@ -241,8 +241,8 @@ export function DatasetOrganizePage() {
         </div>
 
         {selectedIds.length > 0 && (
-          <div className="pt-3 border-t border-[var(--line)] flex flex-wrap items-center justify-between gap-3">
-            <span className="text-[13px] font-medium text-[#0071E3]">已选中 {selectedIds.length} 个样本</span>
+          <div className="pt-3 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[13px] font-medium text-[var(--accent-text)]">已选中 {selectedIds.length} 个样本</span>
             <div className="flex flex-wrap items-center gap-2">
               <Select
                 className="h-8 text-[12px] w-32"
@@ -319,7 +319,7 @@ export function DatasetOrganizePage() {
             render: (it) => (
               <input
                 type="checkbox"
-                className="accent-[#0071E3] cursor-pointer"
+                className="accent-[var(--accent-solid)] cursor-pointer"
                 checked={selectedIds.includes(it.id)}
                 onChange={() => toggleItem(it.id)}
                 aria-label={`选择 ${it.name}`}
@@ -334,14 +334,18 @@ export function DatasetOrganizePage() {
                 <img
                   src={`/api/datasets/file?token=${encodeURIComponent(it.image_token)}`}
                   alt={it.name}
-                  className="w-16 h-10 object-cover rounded-[8px] bg-[#181818] shrink-0"
+                  className="w-16 h-10 object-cover rounded-[8px] bg-[var(--canvas-bg)] shrink-0"
                   loading="lazy"
                 />
                 <div className="min-w-0">
-                  <div className="font-medium text-[#181818] truncate max-w-[240px]">{it.name}</div>
-                  <div className="mono text-[11px] text-[var(--ink-muted)]">
-                    #{it.id} · {it.width}×{it.height}
-                    {it.lock_owner ? ` · 🔒 @${it.lock_owner}` : ''}
+                  <div className="font-medium text-[var(--text)] truncate max-w-[240px]">{it.name}</div>
+                  <div className="mp-meta inline-flex items-center gap-1 flex-wrap">
+                    <span>#{it.id} · {it.width}×{it.height}</span>
+                    {it.lock_owner && (
+                      <span className="inline-flex items-center gap-0.5 text-[var(--warn)]">
+                        · <AppIcon name="lock" className="w-3.5 h-3.5" color="var(--warning)" /> @{it.lock_owner}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -351,7 +355,7 @@ export function DatasetOrganizePage() {
             key: 'split',
             label: 'Split',
             render: (it) => (
-              <span className="mono text-[12px] px-2.5 py-0.5 rounded-full bg-[var(--surface)] text-[#181818]">
+              <span className="mp-tag mono text-[12px]">
                 {it.split}
               </span>
             ),
@@ -363,7 +367,7 @@ export function DatasetOrganizePage() {
               const sm = getStatusMeta(it.status);
               return (
                 <span
-                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[8px] text-[12px] font-medium"
                   style={{ background: sm.bg, color: sm.text }}
                 >
                   <span className="w-1.5 h-1.5 rounded-full" style={{ background: sm.dot }} />
@@ -378,8 +382,8 @@ export function DatasetOrganizePage() {
             render: (it) => {
               const cnt = isSeg ? it.polygon_count : it.box_count;
               return (
-                <div className="text-[12px] text-[var(--ink-muted)] space-y-0.5">
-                  <div className="text-[#181818] font-medium">
+                <div className="text-[12px] text-[var(--text-2)] space-y-0.5">
+                  <div className="text-[var(--text)] font-medium">
                     {cnt} {isSeg ? '个分割区域' : '个目标框'} · v{it.annotation_version || 0}
                   </div>
                   <div>

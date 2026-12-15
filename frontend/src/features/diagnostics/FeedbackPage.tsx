@@ -47,7 +47,7 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
   const ticket = detailQ.data?.ticket as Record<string, any> | undefined;
 
   return (
-    <div className="space-y-12">
+    <div className="mp-dashboard">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="mp-page-title">反馈看板</h1>
         <div className="flex flex-wrap items-center gap-3">

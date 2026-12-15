@@ -1,8 +1,9 @@
 import { useMemo } from 'react';
 import { fmtDur, fmtNum, fmtPct } from '../../../api/client';
 import type { DashboardData, FeatureRow } from '../../../api/types';
-import { Chart } from '../../../components/Chart';
+import { Chart, getChartTheme } from '../../../components/Chart';
 import { DataTable } from '../../../components/DataTable';
+import { useTheme } from '../../../styles/theme';
 
 export function FeatureDetailContent({
   feature,
@@ -11,6 +12,8 @@ export function FeatureDetailContent({
   feature: FeatureRow;
   detail?: NonNullable<DashboardData['action_details']>[string];
 }) {
+  const { theme } = useTheme();
+  const ct = useMemo(() => getChartTheme(theme), [theme]);
   const dailySeries = useMemo(() => feature.daily_series || [], [feature]);
   const hasDailyData = useMemo(
     () => dailySeries.some((d) => d.effective_runs > 0 || d.stopped > 0),
@@ -20,26 +23,27 @@ export function FeatureDetailContent({
   const dailyOption = useMemo(
     () => ({
       tooltip: { trigger: 'axis' as const },
-      legend: { top: 0, right: 0, textStyle: { color: '#6A6A6A', fontSize: 12 } },
-      grid: { left: 12, right: 12, top: 32, bottom: 20, containLabel: true },
+      legend: { top: 0, right: 0, textStyle: { color: ct.textMuted, fontSize: 12 } },
+      grid: { left: 8, right: 8, top: 32, bottom: 16, containLabel: true },
       xAxis: {
         type: 'category' as const,
         data: dailySeries.map((d) => d.date.slice(5)),
-        axisLine: { lineStyle: { color: '#E8E8ED' } },
+        axisLine: { lineStyle: { color: ct.axisLine } },
         axisTick: { show: false },
+        axisLabel: { color: ct.textMuted, fontSize: 11 },
       },
       yAxis: [
         {
           type: 'value' as const,
-          splitLine: { lineStyle: { color: '#F5F5F7' } },
-          axisLabel: { color: '#6A6A6A' },
+          splitLine: { lineStyle: { color: ct.splitLine } },
+          axisLabel: { color: ct.textMuted, fontSize: 11 },
         },
         {
           type: 'value' as const,
           min: 0,
           max: 100,
           splitLine: { show: false },
-          axisLabel: { formatter: '{value}%', color: '#6A6A6A' },
+          axisLabel: { formatter: '{value}%', color: ct.textMuted, fontSize: 11 },
         },
       ],
       series: [
@@ -47,7 +51,7 @@ export function FeatureDetailContent({
           name: '有效运行',
           type: 'bar' as const,
           barMaxWidth: 16,
-          itemStyle: { color: '#E8E8ED', borderRadius: [4, 4, 0, 0] },
+          itemStyle: { color: ct.barNeutral, borderRadius: [4, 4, 0, 0] },
           data: dailySeries.map((d) => d.effective_runs),
         },
         {
@@ -57,62 +61,62 @@ export function FeatureDetailContent({
           smooth: true,
           connectNulls: true,
           symbolSize: 5,
-          lineStyle: { width: 2, color: '#0071E3' },
-          itemStyle: { color: '#0071E3' },
+          lineStyle: { width: 2, color: ct.accent },
+          itemStyle: { color: ct.accent },
           data: dailySeries.map((d) =>
             d.rate !== null ? Number((d.rate * 100).toFixed(1)) : null,
           ),
         },
       ],
     }),
-    [dailySeries],
+    [ct, dailySeries],
   );
 
   const byVersion = feature.by_version || [];
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4 text-[13px] text-[var(--ink-muted)]">
-        <span className="mono truncate">{feature.action}</span>
+    <div className="space-y-8">
+      <div className="flex items-center justify-between gap-4 mp-meta">
+        <span className="truncate">{feature.action}</span>
         <span className="shrink-0">{feature.category}</span>
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="mp-card">
-          <div className="text-[13px] text-[var(--ink-muted)]">有效成功率</div>
-          <div className="text-[24px] font-bold text-[#0071E3] num">
+      <div className="mp-kpi-strip">
+        <div className="mp-kpi-cell">
+          <div className="mp-kpi-label">有效成功率</div>
+          <div className="mp-kpi-value text-[var(--accent-text)]">
             {fmtPct(feature.effective_success_rate)}
           </div>
         </div>
-        <div className="mp-card">
-          <div className="text-[13px] text-[var(--ink-muted)]">有效运行</div>
-          <div className="text-[24px] font-bold text-[#181818] num">
+        <div className="mp-kpi-cell">
+          <div className="mp-kpi-label">有效运行</div>
+          <div className="mp-kpi-value">
             {fmtNum(feature.effective_runs)}
           </div>
         </div>
-        <div className="mp-card">
-          <div className="text-[13px] text-[var(--ink-muted)]">异常率</div>
-          <div className="text-[24px] font-bold text-[#181818] num">
+        <div className="mp-kpi-cell">
+          <div className="mp-kpi-label">异常率</div>
+          <div className="mp-kpi-value">
             {fmtPct(feature.exception_rate)}
           </div>
         </div>
-        <div className="mp-card">
-          <div className="text-[13px] text-[var(--ink-muted)]">耗时 p50</div>
-          <div className="text-[24px] font-bold text-[#181818] num">
+        <div className="mp-kpi-cell">
+          <div className="mp-kpi-label">耗时 p50</div>
+          <div className="mp-kpi-value">
             {fmtDur(feature.duration_p50_s)}
           </div>
         </div>
       </div>
 
       {hasDailyData && (
-        <div className="mp-panel space-y-3">
-          <h2 className="mp-card-title">每日趋势</h2>
-          <Chart height={220} option={dailyOption} />
-        </div>
+        <section className="space-y-4">
+          <h2 className="mp-title">每日趋势</h2>
+          <Chart height={240} option={dailyOption} />
+        </section>
       )}
 
       {byVersion.length > 0 && (
-        <div className="space-y-3">
+        <section className="mp-section space-y-4">
           <h2 className="mp-title">分版本表现</h2>
           <DataTable
             caption="分版本表现"
@@ -135,7 +139,7 @@ export function FeatureDetailContent({
                 label: '成功率',
                 align: 'right',
                 render: (v) => (
-                  <span className="num font-semibold text-[#0071E3]">{fmtPct(v.rate)}</span>
+                  <span className="num font-medium text-[var(--accent-text)]">{fmtPct(v.rate)}</span>
                 ),
               },
               {
@@ -154,11 +158,11 @@ export function FeatureDetailContent({
               },
             ]}
           />
-        </div>
+        </section>
       )}
 
       {detail?.numeric && detail.numeric.length > 0 && (
-        <div className="space-y-3">
+        <section className="mp-section space-y-4">
           <h2 className="mp-title">数值指标</h2>
           <DataTable
             caption="数值指标"
@@ -194,15 +198,15 @@ export function FeatureDetailContent({
               },
             ]}
           />
-        </div>
+        </section>
       )}
 
       {detail?.categorical && detail.categorical.length > 0 && (
-        <div className="space-y-6">
+        <section className="mp-section space-y-6">
           <h2 className="mp-title">维度拆解</h2>
           {detail.categorical.map((c) => (
             <div key={c.key} className="space-y-2">
-              <div className="text-[14px] font-medium text-[var(--ink-muted)]">{c.label}</div>
+              <div className="text-[13px] font-medium text-[var(--text-2)]">{c.label}</div>
               <DataTable
                 caption={c.label}
                 rows={c.values}
@@ -220,14 +224,14 @@ export function FeatureDetailContent({
                     label: '成功率',
                     align: 'right',
                     render: (v) => (
-                      <span className="num text-[#0071E3]">{fmtPct(v.success_rate)}</span>
+                      <span className="num text-[var(--accent-text)]">{fmtPct(v.success_rate)}</span>
                     ),
                   },
                 ]}
               />
             </div>
           ))}
-        </div>
+        </section>
       )}
     </div>
   );

@@ -168,10 +168,10 @@ export function Select({
                 type="button"
                 role="option"
                 aria-selected={isSelected}
-                className={`flex w-full items-center justify-between gap-3 px-3 py-2 rounded-[10px] text-[14px] text-left cursor-pointer transition-colors ${
+                className={`flex w-full items-center justify-between gap-3 px-3 py-2 rounded-[8px] text-[13px] text-left cursor-pointer transition-colors ${
                   isSelected
-                    ? 'font-semibold text-[#181818] bg-[var(--surface)]'
-                    : 'text-[#181818] hover:bg-[var(--surface)]'
+                    ? 'font-medium text-[var(--text)] bg-[var(--surface-2)]'
+                    : 'text-[var(--text)] hover:bg-[var(--surface-2)]'
                 }`}
                 onClick={() => {
                   onChange(opt.value);
@@ -180,7 +180,7 @@ export function Select({
                 }}
               >
                 <span className="truncate">{opt.label}</span>
-                {isSelected && <AppIcon name="check" color="#0071E3" className="shrink-0" />}
+                {isSelected && <AppIcon name="check" color="var(--accent-text)" className="shrink-0" />}
               </button>
             );
           })}

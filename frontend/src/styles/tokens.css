@@ -3,28 +3,24 @@
 @import "tailwindcss";
 
 :root {
-  --font-sans: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* Arc 蓝（固定） */
+  --blue-600: #304CF0;  /* 实心按钮、色块 */
+  --blue-500: #075BFF;  /* 深色下的线条、链接 */
+  --blue-400: #3B82F6;  /* 图表、后台徽标 */
+  --blue-200: #A6C9F5;  /* 深色下的标题与指标强调 */
+  --blue-900: #253143;  /* 蓝调次级表面 */
 
-  /* 90% neutral monochrome + 10% single accent */
-  --bg: #ffffff;
-  --surface: #f5f5f7;
-  --surface-hover: #ececef;
-  --line: #e8e8ed;
-  --ink: #181818;
-  --ink-muted: #6a6a6a;
-  --accent: #0071e3;
-  --accent-hover: #0066cc;
-  --accent-soft: #eef5fc;
-  --accent-ink: #ffffff;
-  --danger: #d92d20;
-  --danger-soft: #fef3f2;
-  --ok: #15803d;
-  --ok-soft: #f0fdf4;
-  --warn: #b45309;
-  --warn-soft: #fffbeb;
+  /* 语义色（固定） */
+  --success: #22C55E;
+  --warning: #F59E0B;
+  --danger: #EF4444;
 
-  /* Strict 4px grid */
+  /* 字体体系 */
+  --font-sans: "MiSans", "HarmonyOS Sans SC", "Geist Variable", "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Geist Mono Variable", "Geist Mono", ui-monospace, monospace;
+  --font-serif: "Instrument Serif", Georgia, serif;
+
+  /* 间距刻度：4 8 12 16 24 32 48 64 96 128 160 */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -33,16 +29,127 @@
   --sp-8: 32px;
   --sp-12: 48px;
   --sp-16: 64px;
+  --page-x: clamp(20px, 3vw, 48px);
 
-  /* 8px - 40px radius scale */
+  /* 动效曲线与时长（Arc + 物理状态过渡） */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-fast: 150ms;
+  --dur: 300ms;
+  --dur-slow: 700ms;
+
+  /* 后台小圆角（8px / 12px） */
+  --radius: 8px;
+  --radius-lg: 12px;
   --rad-sm: 8px;
   --rad-md: 12px;
-  --rad-lg: 16px;
-  --rad-menu: 20px;
-  --rad-dialog: 28px;
-  --rad-pill: 40px;
+  --rad-lg: 12px;
+  --rad-menu: 12px;
+  --rad-dialog: 12px;
+  --rad-pill: 8px;
 
   --topbar-h: 64px;
+}
+
+/* 默认深色优先 */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-deep: #050608;
+  --bg: #050608;
+  --surface: #18191D;
+  --surface-2: #232323;
+  --surface-hover: #2C2C2C;
+  --border: #2C2C2C;
+  --border-strong: #3B3C3E;
+  --text: #F0F0F0;
+  --text-2: #9F9F9F;
+  --text-3: #6C717D;
+  --accent: var(--blue-500);
+  --accent-text: var(--blue-200);
+  --accent-solid: var(--blue-600);
+  --accent-hover: #243FD8;
+  --accent-soft: var(--blue-900);
+  --accent-ink: #F0F0F0;
+
+  /* 兼容别名映射 */
+  --line: var(--border);
+  --ink: var(--text);
+  --ink-muted: var(--text-2);
+  --ink-faint: var(--text-3);
+  --ok: var(--success);
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --warn: var(--warning);
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --danger-text: var(--danger);
+  --danger-soft: rgba(239, 68, 68, 0.14);
+  --danger-hover: rgba(239, 68, 68, 0.22);
+  --topbar-bg: rgba(5, 6, 8, 0.88);
+  --backdrop-bg: rgba(0, 0, 0, 0.64);
+  --canvas-bg: #0D0E12;
+  --track-bg: #232323;
+}
+
+/* 完整浅色主题 */
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-deep: #FFFFFF;
+  --bg: #FFFFFF;
+  --surface: #F4F5F7;
+  --surface-2: #ECEEF2;
+  --surface-hover: #E6E8ED;
+  --border: #E4E4E7;
+  --border-strong: #C9CACE;
+  --text: #111214;
+  --text-2: #5D5E63;
+  --text-3: #8D9195;
+  --accent: var(--blue-600);
+  --accent-text: var(--blue-600);
+  --accent-solid: var(--blue-600);
+  --accent-hover: #243FD8;
+  --accent-soft: rgba(48, 76, 240, 0.1);
+  --accent-ink: #FFFFFF;
+
+  --line: var(--border);
+  --ink: var(--text);
+  --ink-muted: var(--text-2);
+  --ink-faint: var(--text-3);
+  --ok: color-mix(in srgb, var(--success) 72%, #111214);
+  --ok-soft: rgba(34, 197, 94, 0.12);
+  --warn: color-mix(in srgb, var(--warning) 72%, #111214);
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --danger-text: color-mix(in srgb, var(--danger) 88%, #111214);
+  --danger-soft: rgba(239, 68, 68, 0.11);
+  --danger-hover: rgba(239, 68, 68, 0.18);
+  --topbar-bg: rgba(255, 255, 255, 0.9);
+  --backdrop-bg: rgba(17, 18, 20, 0.28);
+  --canvas-bg: #F4F5F7;
+  --track-bg: #E4E4E7;
+}
+
+[data-scene="app"] {
+  --radius: 8px;
+  --radius-lg: 12px;
+}
+
+/* 超大屏可读性增强：避免 CSS zoom 干扰既有固定定位弹窗坐标与 100vh 画布高度 */
+@media (min-width: 2200px) {
+  :root {
+    --page-x: 56px;
+  }
+
+  html {
+    font-size: 16.5px;
+  }
+}
+
+/* View Transitions 主题切换克制淡入淡出 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 220ms;
+  animation-timing-function: var(--ease);
 }
 
 @layer base {
@@ -51,11 +158,12 @@
   }
 
   html {
-    background: var(--bg);
-    color: var(--ink);
+    background: var(--bg-deep);
+    color: var(--text);
     font-family: var(--font-sans);
-    font-size: 16px;
-    line-height: 1.5;
+    font-size: 15px;
+    line-height: 1.65;
+    overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
@@ -68,9 +176,26 @@
 
   body {
     margin: 0;
-    background: var(--bg);
-    color: var(--ink);
+    background: var(--bg-deep);
+    color: var(--text);
     min-height: 100vh;
+    overflow-x: clip;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+}
+
+@keyframes mp-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
@@ -83,88 +208,208 @@
     font-family: var(--font-mono);
   }
 
-  /* Compact dashboard density */
+  /* Arc 标志手法：等宽元数据标签 */
+  .mp-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.4;
+    letter-spacing: 0.04em;
+    color: var(--text-3);
+  }
+
+  /* 统一全页列线容器：后台铺满且左右边距一致 */
+  .mp-container {
+    width: 100%;
+    max-width: 1920px;
+    margin-inline: auto;
+    padding-inline: var(--page-x);
+  }
+
+  /* 页面主栈与去框章节 */
   .mp-dashboard {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 32px;
   }
 
+  .mp-section {
+    padding-top: 28px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* 去框平铺指标带：主背景直出，仅上下 1px 刻度横线分隔 */
+  .mp-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px 32px;
+    padding-block: 24px;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  @media (min-width: 1024px) {
+    .mp-kpi-strip {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+
+  .mp-kpi-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .mp-kpi-label {
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--text-2);
+  }
+
+  .mp-kpi-value {
+    font-size: clamp(24px, 2vw, 30px);
+    font-weight: 400;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mp-kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.4;
+    letter-spacing: 0.02em;
+    color: var(--text-3);
+  }
+
+  /* 次级内容卡片：纯底色区分，不同时加描边 */
   .mp-card {
     background: var(--surface);
-    border-radius: var(--rad-md);
-    padding: 14px 16px;
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
   }
 
   .mp-card-tight {
     background: var(--surface);
-    border-radius: var(--rad-md);
-    padding: 10px 12px;
+    border-radius: var(--radius-lg);
+    padding: 12px 16px;
   }
 
+  /* 主图表与主表格直接平铺背景，去掉包围描边盒子 */
   .mp-panel {
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: var(--rad-md);
-    padding: 12px 14px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
   }
 
-  .mp-kpi-value {
-    font-size: 24px;
-    font-weight: 700;
-    line-height: 28px;
-    letter-spacing: -0.02em;
+  /* 标题体系：偏大偏轻，与等宽元数据拉开对比 */
+  .mp-page-title {
+    margin: 0;
+    font-size: clamp(22px, 1.8vw, 28px);
+    font-weight: 400;
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+    color: var(--text);
+  }
+
+  /* Arc 标志手法：主标题末尾蓝色句号 */
+  .mp-page-title::after {
+    content: ".";
+    color: var(--accent);
+    margin-left: 1px;
+    font-weight: 500;
+  }
+
+  .mp-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 500;
+    line-height: 1.35;
+    letter-spacing: -0.015em;
+    color: var(--text);
   }
 
   .mp-card-title {
     margin: 0;
     font-size: 14px;
-    font-weight: 600;
-    line-height: 20px;
-    color: var(--ink);
-  }
-
-  /* Typography rules: Title 18px bold #181818, Body 14px/16px #181818 / #6A6A6A */
-  .mp-title {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 600;
-    line-height: 24px;
-    letter-spacing: -0.015em;
-    color: var(--ink);
-  }
-
-  .mp-page-title {
-    margin: 0;
-    font-size: 24px;
-    font-weight: 700;
-    line-height: 32px;
-    letter-spacing: -0.025em;
-    color: var(--ink);
+    font-weight: 500;
+    line-height: 1.4;
+    letter-spacing: -0.01em;
+    color: var(--text);
   }
 
   .mp-body {
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 400;
-    color: var(--ink);
+    color: var(--text);
   }
 
   .mp-body-sm {
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 400;
-    color: var(--ink-muted);
+    color: var(--text-2);
   }
 
-  /* Single-row sticky topbar that hides on scroll down */
+  /* 轻度入场淡入（仅用于区块初载，不阻塞交互） */
+  .mp-enter {
+    animation: mp-fade-up var(--dur) var(--ease) both;
+  }
+
+  .mp-enter-d1 {
+    animation-delay: 40ms;
+  }
+
+  .mp-enter-d2 {
+    animation-delay: 80ms;
+  }
+
+  /* 语义轻量徽标（无描边，仅靠淡色底区分） */
+  .mp-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 1.4;
+    font-weight: 500;
+  }
+
+  .mp-tag-accent {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .mp-tag-ok {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
+  .mp-tag-warn {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+
+  .mp-tag-danger {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+  }
+
+  /* 单行粘性顶栏：仅 1px 底线，无厚重毛玻璃与阴影 */
   .mp-topbar {
     position: sticky;
     top: 0;
     z-index: 40;
     height: var(--topbar-h);
-    background: rgba(255, 255, 255, 0.92);
-    backdrop-filter: saturate(180%) blur(12px);
-    border-bottom: 1px solid var(--line);
-    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    background: var(--topbar-bg);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    transition: transform 240ms var(--ease);
   }
 
   @supports (container-type: scroll-state) {
@@ -183,81 +428,89 @@
     transform: none;
   }
 
-  /* Controls & buttons (8px-40px radii, zero gradients, zero heavy shadows) */
+  /* 按钮与输入控件：8px 圆角，精准声明过渡属性 */
   .mp-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
     height: 36px;
-    padding: 0 16px;
-    border-radius: var(--rad-sm);
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--ink);
-    font-size: 14px;
+    padding: 0 14px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition:
+      background-color var(--dur-fast) ease,
+      border-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform 140ms var(--ease-out);
   }
 
-  .mp-btn:hover:not(:disabled) {
-    background: var(--surface);
+  .mp-btn:active:not(:disabled) {
+    transform: scale(0.975);
   }
 
   .mp-btn:disabled {
-    opacity: 0.45;
+    opacity: 0.42;
     cursor: not-allowed;
   }
 
-  .mp-btn-primary {
-    height: 40px;
-    padding: 0 24px;
-    border-radius: var(--rad-pill);
-    border: none;
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-weight: 600;
+  .mp-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
-  .mp-btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
+  .mp-btn-primary {
+    height: 36px;
+    padding: 0 18px;
+    border-radius: var(--radius);
+    border: 1px solid transparent;
+    background: var(--accent-solid);
+    color: #FFFFFF;
+    font-weight: 500;
   }
 
   .mp-btn-ghost {
     border-color: transparent;
     background: transparent;
-    color: var(--ink-muted);
-  }
-
-  .mp-btn-ghost:hover:not(:disabled) {
-    background: var(--surface);
-    color: var(--ink);
+    color: var(--text-2);
   }
 
   .mp-btn-danger {
     border-color: transparent;
     background: var(--danger-soft);
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
-  .mp-btn-danger:hover:not(:disabled) {
-    background: #fee4e2;
+  .mp-btn-active {
+    border-color: transparent;
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
 
   .mp-input {
     height: 36px;
     padding: 0 12px;
-    border-radius: var(--rad-sm);
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--ink);
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
     font-family: inherit;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 400;
     outline: none;
-    transition: border-color 140ms ease;
+    transition:
+      border-color var(--dur-fast) ease,
+      background-color var(--dur-fast) ease;
+  }
+
+  .mp-input::placeholder {
+    color: var(--text-3);
   }
 
   .mp-select {
@@ -267,221 +520,385 @@
     gap: 8px;
     height: 36px;
     padding: 0 10px 0 12px;
-    border-radius: var(--rad-sm);
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--ink);
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
     font-family: inherit;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 400;
     white-space: nowrap;
     cursor: pointer;
     outline: none;
-    transition: border-color 140ms ease, background-color 140ms ease;
+    transition:
+      border-color var(--dur-fast) ease,
+      background-color var(--dur-fast) ease,
+      transform 140ms var(--ease-out);
   }
 
-  .mp-select:hover {
-    background: var(--surface);
+  .mp-select:active {
+    transform: scale(0.985);
   }
 
   .mp-input:focus,
-  .mp-select:focus {
+  .mp-select:focus-visible {
     border-color: var(--accent);
   }
 
-  /* Segmented control (12px radius) */
+  /* 分段筛选：明度差底面，无外框描边，8px 圆角 */
   .mp-seg {
     display: inline-flex;
     align-items: center;
-    padding: 4px;
-    gap: 4px;
-    border-radius: var(--rad-md);
+    padding: 3px;
+    gap: 2px;
+    border-radius: var(--radius);
     background: var(--surface);
   }
 
   .mp-seg > button {
     height: 28px;
     padding: 0 12px;
-    border-radius: var(--rad-sm);
+    border-radius: 6px;
     border: none;
     background: transparent;
-    color: var(--ink-muted);
-    font-size: 14px;
+    color: var(--text-2);
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 140ms ease, color 140ms ease;
+    transition:
+      background-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform 120ms var(--ease-out);
+  }
+
+  .mp-seg > button:active {
+    transform: scale(0.975);
   }
 
   .mp-seg > button.active {
-    background: var(--bg);
-    color: var(--ink);
-    font-weight: 600;
+    background: var(--surface-2);
+    color: var(--text);
   }
 
-/* Intent-revealed controls: hidden at rest, revealed on hover / focus-within */
-.intent-host .intent-actions {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 150ms ease;
-}
+  [data-theme="light"] .mp-seg > button.active {
+    background: var(--bg-deep);
+    color: var(--text);
+  }
 
-.intent-host:hover .intent-actions,
-.intent-host:focus-within .intent-actions,
-.intent-host[data-active="true"] .intent-actions {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-@media (hover: none) {
+  /* 意图显隐控件 */
   .intent-host .intent-actions {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-fast) ease;
+  }
+
+  .intent-host:focus-within .intent-actions,
+  .intent-host[data-active="true"] .intent-actions {
     opacity: 1;
     pointer-events: auto;
   }
-}
 
-/* Native <dialog> modals & slide-over drawers */
-dialog.mp-dialog {
-  margin: auto;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--rad-dialog);
-  background: var(--bg);
-  color: var(--ink);
-  max-width: min(720px, calc(100vw - 32px));
-  width: 100%;
-  max-height: calc(100vh - 48px);
-  overflow: auto;
-  box-shadow: 0 12px 40px rgba(24, 24, 24, 0.08);
-}
+  /* 仅在精细指针设备启用悬停反馈，避免触屏误触发 */
+  @media (hover: hover) and (pointer: fine) {
+    .mp-btn:hover:not(:disabled) {
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
 
-dialog.mp-dialog:modal {
-  overscroll-behavior: contain;
-}
+    .mp-btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: transparent;
+    }
 
-dialog.mp-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
-  background: rgba(24, 24, 24, 0.24);
-  backdrop-filter: blur(4px);
-}
+    .mp-btn-ghost:hover:not(:disabled) {
+      background: var(--surface);
+      border-color: transparent;
+      color: var(--text);
+    }
 
-dialog.mp-drawer {
-  margin: 0 0 0 auto;
-  padding: 0;
-  border: none;
-  border-left: 1px solid var(--line);
-  border-radius: 0;
-  background: var(--bg);
-  color: var(--ink);
-  width: min(640px, 100vw);
-  height: 100vh;
-  max-height: 100vh;
-  overflow: auto;
-}
+    .mp-btn-danger:hover:not(:disabled) {
+      background: var(--danger-hover);
+      border-color: transparent;
+    }
 
-dialog.mp-drawer:modal {
-  overscroll-behavior: contain;
-}
+    .mp-btn-active:hover:not(:disabled) {
+      background: var(--accent-soft);
+      border-color: transparent;
+    }
 
-dialog.mp-drawer::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
-  background: rgba(24, 24, 24, 0.18);
-}
+    .mp-select:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+    }
 
-/* Native Popover Cascade Menu + Safe Triangle CSS Bridge */
-.mp-popover-menu {
-  margin: 0;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--rad-menu);
-  background: var(--bg);
-  color: var(--ink);
-  min-width: 220px;
-  box-shadow: 0 8px 28px rgba(24, 24, 24, 0.07);
-  overflow: visible;
-  inset: auto;
-}
+    .mp-seg > button:hover:not(.active) {
+      color: var(--text);
+    }
 
-.mp-popover-menu[data-bridge]::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  pointer-events: auto;
-  z-index: -1;
-  clip-path: polygon(
-    var(--tri-ax, 0px) var(--tri-ay, 0px),
-    var(--tri-bx, 0px) var(--tri-by, 0px),
-    var(--tri-cx, 0px) var(--tri-cy, 0px)
-  );
-}
+    .intent-host:hover .intent-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
 
-/* Responsive semantic table with @container */
-.mp-table-wrap {
-  overflow-x: auto;
-  max-inline-size: 100%;
-  container-type: inline-size;
-}
-
-.mp-table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  font-size: 14px;
-}
-
-.mp-table thead th {
-  position: sticky;
-  top: 0;
-  background: var(--bg);
-  text-align: left;
-  padding: 12px 16px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--ink-muted);
-  border-bottom: 1px solid var(--line);
-  white-space: nowrap;
-}
-
-.mp-table tbody td {
-  padding: 16px;
-  color: var(--ink);
-  border-bottom: 1px solid var(--line);
-  vertical-align: middle;
-}
-
-.mp-table tbody tr:hover td {
-  background: var(--surface);
-}
-
-@container (width < 560px) {
-  .mp-table,
-  .mp-table thead,
-  .mp-table tbody,
-  .mp-table tr,
-  .mp-table th,
-  .mp-table td {
-    display: block;
+    .mp-table tbody tr:hover td {
+      background: var(--surface);
+    }
   }
-  .mp-table thead {
-    display: none;
+
+  @media (hover: none) {
+    .intent-host .intent-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
-  .mp-table tbody tr {
-    padding: 12px 0;
-    border-bottom: 1px solid var(--line);
+
+  /* 原生 <dialog> 居中弹窗（微缩 + 淡入） */
+  dialog.mp-dialog {
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg-deep);
+    color: var(--text);
+    max-width: min(720px, calc(100vw - 32px));
+    width: 100%;
+    max-height: calc(100vh - 48px);
+    overflow: auto;
+    transform-origin: center;
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    transition:
+      opacity 220ms var(--ease),
+      transform 220ms var(--ease);
   }
+
+  dialog.mp-dialog[open] {
+    @starting-style {
+      opacity: 0;
+      transform: scale(0.96) translateY(6px);
+    }
+  }
+
+  dialog.mp-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.mp-dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: var(--backdrop-bg);
+    opacity: 1;
+    transition: opacity 220ms var(--ease);
+  }
+
+  dialog.mp-dialog[open]::backdrop {
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
+  /* 原生 <dialog> 侧滑抽屉（iOS/Arc 抽屉曲线） */
+  dialog.mp-drawer {
+    margin: 0 0 0 auto;
+    padding: 0;
+    border: none;
+    border-left: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--bg-deep);
+    color: var(--text);
+    width: min(640px, 100vw);
+    height: 100vh;
+    max-height: 100vh;
+    overflow: auto;
+    transform: translateX(0);
+    opacity: 1;
+    transition:
+      transform 300ms var(--ease-drawer),
+      opacity 220ms var(--ease);
+  }
+
+  dialog.mp-drawer[open] {
+    @starting-style {
+      transform: translateX(100%);
+      opacity: 0.96;
+    }
+  }
+
+  dialog.mp-drawer:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.mp-drawer::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: var(--backdrop-bg);
+    opacity: 1;
+    transition: opacity 240ms var(--ease);
+  }
+
+  dialog.mp-drawer[open]::backdrop {
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
+  /* 原生 Popover 菜单 / 下拉（锚定触发点微缩淡入） */
+  .mp-popover-menu {
+    margin: 0;
+    padding: 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    color: var(--text);
+    min-width: 220px;
+    overflow: visible;
+    inset: auto;
+    transform-origin: var(--popover-origin, top left);
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    transition:
+      opacity 180ms var(--ease),
+      transform 180ms var(--ease);
+  }
+
+  .mp-popover-menu:popover-open {
+    @starting-style {
+      opacity: 0;
+      transform: scale(0.96) translateY(-4px);
+    }
+  }
+
+  .mp-popover-menu[data-bridge]::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: auto;
+    z-index: -1;
+    clip-path: polygon(
+      var(--tri-ax, 0px) var(--tri-ay, 0px),
+      var(--tri-bx, 0px) var(--tri-by, 0px),
+      var(--tri-cx, 0px) var(--tri-cy, 0px)
+    );
+  }
+
+  /* 语义表格：纯 1px 横线平铺，无外框竖线 */
+  .mp-table-wrap {
+    overflow-x: auto;
+    max-inline-size: 100%;
+    container-type: inline-size;
+  }
+
+  .mp-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 13.5px;
+  }
+
+  .mp-table thead th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-deep);
+    text-align: left;
+    padding: 12px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-3);
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .mp-table thead th:first-child,
+  .mp-table tbody td:first-child {
+    padding-left: 0;
+  }
+
+  .mp-table thead th:last-child,
+  .mp-table tbody td:last-child {
+    padding-right: 0;
+  }
+
   .mp-table tbody td {
-    padding: 6px 8px;
-    border-bottom: none;
-    display: flex;
-    justify-content: space-between;
-    gap: 16px;
+    padding: 14px;
+    color: var(--text);
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+    transition: background-color var(--dur-fast) ease;
   }
+
+  @container (width < 560px) {
+    .mp-table,
+    .mp-table thead,
+    .mp-table tbody,
+    .mp-table tr,
+    .mp-table th,
+    .mp-table td {
+      display: block;
+    }
+    .mp-table thead {
+      display: none;
+    }
+    .mp-table tbody tr {
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .mp-table tbody td {
+      padding: 6px 0;
+      border-bottom: none;
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+    }
     .mp-table tbody td::before {
       content: attr(data-label);
-      color: var(--ink-muted);
+      color: var(--text-2);
       font-weight: 500;
+    }
+  }
+
+  /* 打标工作台高频交互铁律：严格 0ms 零动画干扰 */
+  .mp-workbench,
+  .mp-workbench *,
+  .mp-workbench *::before,
+  .mp-workbench *::after {
+    animation-duration: 0ms !important;
+    transition-duration: 0ms !important;
+  }
+
+  .mp-workbench .mp-btn:active:not(:disabled),
+  .mp-workbench .mp-select:active,
+  .mp-workbench .mp-seg > button:active {
+    transform: none !important;
+  }
+}
+
+/* 尊重系统减少动态效果偏好：去除位移与缩放，保留轻柔淡入 */
+@media (prefers-reduced-motion: reduce) {
+  .mp-enter {
+    animation: none;
+  }
+
+  .mp-btn:active:not(:disabled),
+  .mp-select:active,
+  .mp-seg > button:active {
+    transform: none;
+  }
+
+  .mp-topbar,
+  dialog.mp-dialog,
+  dialog.mp-drawer,
+  .mp-popover-menu {
+    transition-property: opacity;
+    transition-duration: 150ms;
+    transition-timing-function: ease;
+  }
+
+  dialog.mp-dialog[open],
+  dialog.mp-drawer[open],
+  .mp-popover-menu:popover-open {
+    @starting-style {
+      transform: none;
     }
   }
 }

@@ -69,20 +69,20 @@ export function ProfileModal({
                 className="w-14 h-14 rounded-full object-cover border border-[var(--line)] shrink-0"
               />
             ) : (
-              <div className="w-14 h-14 rounded-full bg-[var(--surface)] border border-[var(--line)] flex items-center justify-center text-[20px] font-semibold text-[#181818] shrink-0">
+              <div className="w-14 h-14 rounded-full bg-[var(--surface)] border border-[var(--border)] flex items-center justify-center text-[20px] font-medium text-[var(--text)] shrink-0">
                 {initials}
               </div>
             )}
             <div className="min-w-0 space-y-1">
-              <div className="text-[18px] font-semibold text-[#181818] truncate">
+              <div className="text-[18px] font-medium text-[var(--text)] truncate">
                 {me.name || me.login}
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-[14px] text-[var(--ink-muted)]">
+              <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--text-2)]">
                 <a
                   href={`https://github.com/${encodeURIComponent(me.login)}`}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 hover:text-[#181818] no-underline text-[var(--ink-muted)]"
+                  className="inline-flex items-center gap-1 hover:text-[var(--text)] no-underline text-[var(--text-2)]"
                 >
                   <AppIcon name="github" />
                   <span className="mono">@{me.login}</span>
@@ -91,9 +91,9 @@ export function ProfileModal({
             </div>
           </div>
 
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--accent-soft)] text-[#0071E3] text-[13px] font-semibold shrink-0">
-            <AppIcon name="shieldCheck" color="#0071E3" />
-            <span>
+          <span className="mp-tag mp-tag-accent px-2.5 py-1 text-[12px] shrink-0">
+            <AppIcon name="shieldCheck" color="var(--accent-text)" />
+            <span className="mono">
               {me.tier_code} · {me.tier_label}
             </span>
           </span>
@@ -101,17 +101,17 @@ export function ProfileModal({
 
         {/* Permissions Checklist */}
         <div className="space-y-3">
-          <div className="text-[14px] font-semibold text-[#181818]">当前权限范围</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5">
+          <div className="text-[13px] font-medium text-[var(--text)]">当前权限范围</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
             {PERM_ITEMS.map((item) => {
               const granted = item.check(p);
               return (
                 <div
                   key={item.label}
-                  className="flex items-center gap-2 text-[14px] py-1"
-                  style={{ color: granted ? '#181818' : 'var(--ink-muted)' }}
+                  className="flex items-center gap-2 text-[13px] py-1"
+                  style={{ color: granted ? 'var(--text)' : 'var(--text-3)' }}
                 >
-                  <AppIcon name={granted ? 'check' : 'minus'} color={granted ? '#15803D' : '#AEAEB2'} />
+                  <AppIcon name={granted ? 'check' : 'minus'} color={granted ? 'var(--ok)' : 'var(--text-3)'} />
                   <span className={granted ? 'font-medium' : 'opacity-70'}>{item.label}</span>
                 </div>
               );
@@ -121,8 +121,8 @@ export function ProfileModal({
 
         {/* Upgrade Request when < L3 */}
         {me.tier_rank < 3 && (
-          <div className="space-y-4 pt-6 border-t border-[var(--line)]">
-            <div className="text-[14px] font-semibold text-[#181818]">申请更高权限</div>
+          <div className="space-y-4 pt-6 border-t border-[var(--border)]">
+            <div className="text-[13px] font-medium text-[var(--text)]">申请更高权限</div>
             <form
               className="flex flex-wrap items-center gap-3"
               onSubmit={(e) => {
@@ -158,7 +158,7 @@ export function ProfileModal({
               <div className="space-y-1.5">
                 {(reqsQ.data?.requests || []).map((r) => (
                   <div key={r.id} className="text-[13px] text-[var(--ink-muted)] flex items-center gap-2">
-                    <span className="font-medium text-[#181818]">{r.requested_tier}</span>
+                    <span className="font-medium text-[var(--text)]">{r.requested_tier}</span>
                     <span>·</span>
                     <span>{REQ_STATUS_LABEL[r.status] || r.status}</span>
                     <span>·</span>

@@ -6,6 +6,7 @@ import { CascadeMenu, type MenuLeafItem } from './CascadeMenu';
 import { AppIcon } from './Icon';
 import { Select } from './Select';
 import { ProfileModal } from '../features/auth/ProfileModal';
+import { useTheme } from '../styles/theme';
 
 const DAY_OPTIONS = [1, 3, 7, 14, 30];
 
@@ -38,6 +39,7 @@ export function AppShell({
   const location = useLocation();
   const [hiddenTopbar, setHiddenTopbar] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const { theme, toggleTheme } = useTheme();
 
   // JS scroll-direction fallback for browsers without container scroll-state
   useEffect(() => {
@@ -133,26 +135,32 @@ export function AppShell({
   }, [navigate, p.admin]);
 
   const path = location.pathname;
+  const dataTab = new URLSearchParams(location.search).get('tab');
   const isTelemetry = ['/overview', '/features', '/diff', '/env', '/'].includes(path);
   const isDiagnostics = ['/errors', '/feedback', '/bundles'].includes(path);
   const isData = path.startsWith('/curation') || path.startsWith('/datasets');
+  const isCurationMobile = path.startsWith('/curation') || (path === '/datasets' && dataTab === 'curation');
+  const isExportsMobile = path === '/datasets' && dataTab === 'exports';
+  const isDatasetsOverviewMobile = path.startsWith('/datasets') && !isCurationMobile && !isExportsMobile;
   const isAdmin = path.startsWith('/admin');
   const isMcp = path.startsWith('/mcp');
 
   const isLabeling = path.includes('/label');
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--ink)]">
+    <div className="min-h-screen bg-[var(--bg-deep)] text-[var(--text)]">
       <header className={`mp-topbar ${hiddenTopbar ? 'is-hidden' : ''}`}>
-        <div className="mx-auto flex h-full max-w-[1360px] items-center justify-between gap-2 sm:gap-3 px-4 sm:px-6 xl:px-10">
-          <div className="flex items-center gap-4 shrink-0">
+        <div className="mp-container flex h-full items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-6 shrink-0">
             <button
               type="button"
-              className="flex items-center gap-2 text-[15px] sm:text-[16px] font-semibold tracking-tight text-[#181818] cursor-pointer shrink-0"
+              className="flex items-center gap-2 text-[15px] font-medium tracking-tight text-[var(--text)] cursor-pointer shrink-0"
               onClick={() => navigate('/overview')}
             >
-              <AppIcon name="compass" color="#0071E3" />
-              <span>MaaPetit</span>
+              <AppIcon name="compass" color="var(--blue-400)" />
+              <span>
+                MaaPetit<span className="text-[var(--accent)]">.</span>
+              </span>
             </button>
 
             <nav className="hidden md:flex items-center gap-1" aria-label="主导航">
@@ -177,7 +185,7 @@ export function AppShell({
                     <button
                       key={d}
                       type="button"
-                      className={days === d ? 'active num' : 'num'}
+                      className={days === d ? 'active num mono' : 'num mono'}
                       onClick={() => setDays(d)}
                     >
                       {d}d
@@ -198,7 +206,7 @@ export function AppShell({
                   <button
                     type="button"
                     className={`hidden xl:inline-flex mp-btn h-9 px-2.5 shrink-0 ${
-                      includeUnreleased ? 'bg-[var(--accent-soft)] text-[#0071E3] border-[#0071E3]/30' : ''
+                      includeUnreleased ? 'mp-btn-active' : ''
                     }`}
                     aria-pressed={includeUnreleased}
                     onClick={() => setIncludeUnreleased(!includeUnreleased)}
@@ -208,9 +216,10 @@ export function AppShell({
                 )}
                 <button
                   type="button"
-                  className="mp-btn w-9 px-0 shrink-0"
+                  className="mp-btn mp-btn-ghost w-9 px-0 shrink-0"
                   onClick={onRefresh}
                   aria-label="刷新"
+                  title="刷新数据"
                 >
                   <AppIcon name="refresh" className={isRefreshing ? 'animate-spin' : ''} />
                 </button>
@@ -219,20 +228,30 @@ export function AppShell({
 
             <button
               type="button"
+              className="mp-btn mp-btn-ghost w-9 px-0 shrink-0"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
+              title={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
+            >
+              <AppIcon name={theme === 'dark' ? 'sun' : 'moon'} />
+            </button>
+
+            <button
+              type="button"
               className={`mp-btn w-9 px-0 sm:w-auto sm:px-3 shrink-0 ${
-                isMcp ? 'bg-[var(--accent-soft)] text-[#0071E3] border-[#0071E3]/30' : ''
+                isMcp ? 'mp-btn-active' : 'mp-btn-ghost'
               }`}
               onClick={() => navigate('/mcp')}
               aria-label="MCP"
             >
-              <AppIcon name="key" color={isMcp ? '#0071E3' : 'currentColor'} />
-              <span className="hidden sm:inline">MCP</span>
+              <AppIcon name="key" color={isMcp ? 'var(--accent-text)' : 'currentColor'} />
+              <span className="hidden sm:inline mono text-[12px]">MCP</span>
             </button>
 
             <CascadeMenu
               label={`@${me.login}`}
               triggerClassName="px-2 sm:px-2.5 min-w-0"
-              labelClassName="max-w-[84px] lg:max-w-[112px] truncate"
+              labelClassName="max-w-[84px] lg:max-w-[112px] truncate mono text-[13px]"
               items={[
                 {
                   id: 'profile',
@@ -256,19 +275,19 @@ export function AppShell({
       </header>
 
       {/* Mobile compact nav row */}
-      <nav className="flex md:hidden items-center gap-2 overflow-x-auto no-scrollbar px-4 py-3 border-b border-[var(--line)]">
-        <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/overview')}>总览</button>
-        <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/features')}>功能</button>
-        {p.release_diff && <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/diff')}>对比</button>}
-        <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/env')}>环境</button>
-        {p.errors && <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/errors')}>异常</button>}
-        {p.datasets && <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/datasets')}>数据中心</button>}
-        {(p.samples || p.curate) && <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/datasets?tab=curation')}>清洗</button>}
-        {p.datasets && <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/datasets?tab=exports')}>导出</button>}
-        {p.admin && <button type="button" className="mp-btn h-8 px-3" onClick={() => navigate('/admin/access')}>管理</button>}
+      <nav className="flex md:hidden items-center gap-2 overflow-x-auto no-scrollbar px-[var(--page-x)] py-3 border-b border-[var(--border)]">
+        <button type="button" className={`mp-btn h-8 px-3 ${path === '/overview' || path === '/' ? 'mp-btn-active' : ''}`} onClick={() => navigate('/overview')}>总览</button>
+        <button type="button" className={`mp-btn h-8 px-3 ${path.startsWith('/features') ? 'mp-btn-active' : ''}`} onClick={() => navigate('/features')}>功能</button>
+        {p.release_diff && <button type="button" className={`mp-btn h-8 px-3 ${path === '/diff' ? 'mp-btn-active' : ''}`} onClick={() => navigate('/diff')}>对比</button>}
+        <button type="button" className={`mp-btn h-8 px-3 ${path === '/env' ? 'mp-btn-active' : ''}`} onClick={() => navigate('/env')}>环境</button>
+        {p.errors && <button type="button" className={`mp-btn h-8 px-3 ${path === '/errors' ? 'mp-btn-active' : ''}`} onClick={() => navigate('/errors')}>异常</button>}
+        {p.datasets && <button type="button" className={`mp-btn h-8 px-3 ${isDatasetsOverviewMobile ? 'mp-btn-active' : ''}`} onClick={() => navigate('/datasets')}>数据中心</button>}
+        {(p.samples || p.curate) && <button type="button" className={`mp-btn h-8 px-3 ${isCurationMobile ? 'mp-btn-active' : ''}`} onClick={() => navigate('/datasets?tab=curation')}>清洗</button>}
+        {p.datasets && <button type="button" className={`mp-btn h-8 px-3 ${isExportsMobile ? 'mp-btn-active' : ''}`} onClick={() => navigate('/datasets?tab=exports')}>导出</button>}
+        {p.admin && <button type="button" className={`mp-btn h-8 px-3 ${isAdmin ? 'mp-btn-active' : ''}`} onClick={() => navigate('/admin/access')}>管理</button>}
       </nav>
 
-      <main className={isLabeling ? 'w-full' : isTelemetry ? 'mx-auto max-w-[1360px] px-4 lg:px-8 py-4 lg:py-5' : 'mx-auto max-w-[1360px] px-6 lg:px-12 py-12'}>
+      <main className={isLabeling ? 'w-full' : 'mp-container py-8 lg:py-10'}>
         <Outlet />
       </main>
 
