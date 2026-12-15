@@ -48,4 +48,11 @@ EXPOSE 19426
 # write to a cache dir) at container start, which fails for the non-root user.
 # Migrations run inline for single-container `docker run`; docker-compose sets
 # MP_RUN_MIGRATIONS=0 and runs them from the one-shot `migrate` service instead.
-CMD ["sh", "-c", "set -e; if [ \"${MP_RUN_MIGRATIONS:-1}\" = \"1\" ]; then alembic upgrade head; fi; exec uvicorn app.main:app --host \"${MP_HOST:-0.0.0.0}\" --port \"${MP_PORT:-19426}\""]
+#
+# `--proxy-headers` lets uvicorn rewrite the request scheme/client from
+# X-Forwarded-Proto / X-Forwarded-For, so the CSRF same-origin check and the
+# public-origin scheme see `https` behind a TLS-terminating reverse proxy instead
+# of the container-local `http`. Trusted proxy addresses stay at uvicorn's
+# safe default (loopback); set FORWARDED_ALLOW_IPS to the proxy's address when it
+# reaches the container over the Docker network.
+CMD ["sh", "-c", "set -e; if [ \"${MP_RUN_MIGRATIONS:-1}\" = \"1\" ]; then alembic upgrade head; fi; exec uvicorn app.main:app --proxy-headers --host \"${MP_HOST:-0.0.0.0}\" --port \"${MP_PORT:-19426}\""]

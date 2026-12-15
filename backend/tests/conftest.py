@@ -74,6 +74,7 @@ def _make_mock_transport() -> httpx.MockTransport:
                         "count": 17,
                         "firstSeen": "2026-12-14T00:00:00Z",
                         "lastSeen": "2026-12-14T12:00:00Z",
+                        "project": {"id": 1, "slug": "maapetit"},
                     }
                 ],
             )
@@ -89,6 +90,7 @@ def _make_mock_transport() -> httpx.MockTransport:
                     "count": 17,
                     "firstSeen": "2026-12-14T00:00:00Z",
                     "lastSeen": "2026-12-14T12:00:00Z",
+                    "project": {"id": 1, "slug": "maapetit"},
                 },
             )
         if request.url.path.endswith("/issues/42/events/latest/"):

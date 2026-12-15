@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import csv
 from datetime import datetime, timedelta, timezone
 import io
+import logging
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -15,6 +18,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.core.security import sanitize_error_text
 from app.db.base import utcnow
 from app.db.models import (
     Annotation,
@@ -59,6 +63,8 @@ from app.services.telemetry_service import ingest_telemetry_dir
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
+logger = logging.getLogger(__name__)
+
 # Catalog sections that back real security policy. They have dedicated, validated
 # admin flows (POST /api/admin/mcp, POST /api/admin/access) and must never be writable
 # through the generic catalog override endpoint, which would bypass every check.
@@ -66,11 +72,15 @@ RESERVED_CATALOG_SECTIONS = frozenset({"rbac_policy", "mcp_policy"})
 
 # A CSV cell starting with one of these is interpreted as a formula by spreadsheet apps.
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+# Leading whitespace is trimmed by some spreadsheet importers, so `" =1+1"` still
+# evaluates. Anything in this set before a formula byte must be neutralized too.
+_CSV_LEADING_IGNORED = " \t\r\n\f\v"
 
 
 def _csv_safe(value: Any) -> str:
     text = "" if value is None else str(value)
-    if text.startswith(_CSV_FORMULA_PREFIXES):
+    stripped = text.lstrip(_CSV_LEADING_IGNORED)
+    if stripped.startswith(_CSV_FORMULA_PREFIXES):
         return "'" + text
     return text
 
@@ -385,6 +395,14 @@ async def admin_trigger_sync(
         job.status = "succeeded"
         job.result = res
         job.finished_at = utcnow()
+        # A sync service signals a partial failure in-body (`{"ok": False}`) instead of
+        # raising; the job record must not claim success in that case.
+        sync_ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+        sync_error = ""
+        if not sync_ok:
+            job.status = "failed"
+            sync_error = sanitize_error_text(str((res or {}).get("error") or "sync_incomplete"))
+            job.error = sync_error
         await record_audit(
             db,
             actor=user["login"],
@@ -395,13 +413,50 @@ async def admin_trigger_sync(
             detail=res,
         )
         await db.commit()
-        return JSONResponse(status_code=200, content={"ok": True, "job_id": job.id, "result": res})
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": sync_ok,
+                "job_id": job.id,
+                "result": res,
+                "error": sync_error,
+            },
+        )
     except Exception as exc:
-        job.status = "failed"
-        job.error = str(exc)[:300]
-        job.finished_at = utcnow()
-        await db.commit()
-        return JSONResponse(status_code=500, content={"ok": False, "error": job.error})
+        # The failure may have left the session in a rolled-back-only state (a DB
+        # error during an ingest, for instance): committing on it would raise
+        # PendingRollbackError and mask the real cause, so reset the transaction and
+        # record the failure in a fresh one.
+        ref = uuid4().hex[:12]
+        logger.exception("admin_sync_failed target=%s ref=%s", body.target, ref)
+        error_text = f"sync_failed: {type(exc).__name__} (ref {ref})"
+        job_id = job.id
+        with suppress(Exception):
+            await db.rollback()
+        with suppress(Exception):
+            failed_job = await db.get(BackgroundJob, job_id)
+            if failed_job is not None:
+                failed_job.status = "failed"
+                failed_job.error = error_text
+                failed_job.finished_at = utcnow()
+            else:
+                db.add(
+                    BackgroundJob(
+                        id=job_id,
+                        job_type=f"sync_{body.target}",
+                        status="failed",
+                        payload={"target": body.target},
+                        error=error_text,
+                        triggered_by=user["login"],
+                        started_at=utcnow(),
+                        finished_at=utcnow(),
+                    )
+                )
+            await db.commit()
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "error": error_text, "error_ref": ref},
+        )
 
 
 @router.get("/health")

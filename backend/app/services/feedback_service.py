@@ -370,20 +370,17 @@ class FeedbackService:
             for it in self._mock_data.get("items") or []:
                 if it.get("ticket_id") != tid:
                     continue
-                if _attachment_ids(it):
-                    return aid in _attachment_ids(it), 200
-                return aid in json.dumps(it, ensure_ascii=False), 200
+                return aid in _attachment_ids(it), 200
             return False, 404
         code, data = await self._request_json("GET", f"/api/v1/admin/feedbacks/{quote(tid)}")
         if code != 200:
             return False, code if code in (404, 503) else 502
         ticket = data.get("ticket") if isinstance(data.get("ticket"), dict) else data
-        ids = _attachment_ids(ticket)
-        if ids:
-            return aid in ids, 200
-        # Detail payloads that omit the attachment list: fall back to a positive
-        # containment check over the whole ticket record (fail closed).
-        return aid in json.dumps(ticket, ensure_ascii=False), 200
+        # Only the identifiers actually listed in the ticket's `attachments` array count.
+        # A substring match over the whole serialized ticket would also hit an id that a
+        # submitter merely *typed* into the description, turning any ticket into a
+        # cross-ticket attachment oracle.
+        return aid in _attachment_ids(ticket), 200
 
     async def fetch_attachment(
         self, ticket_id: str, att_id: str
@@ -463,8 +460,7 @@ class FeedbackService:
                 await _close()
                 return 502, None, {"ok": False, "error": f"upstream_error: {type(exc).__name__}"}
             await _close()
-            payload = bytes(buffered)
-            return 200, _buffered_stream(payload, ctype, out_headers), {}
+            return 200, _buffered_stream(buffered, ctype, out_headers), {}
 
         stream = AttachmentStream(
             status_code=200,
@@ -472,20 +468,37 @@ class FeedbackService:
             headers=out_headers,
             byte_iter=resp.aiter_bytes(ATTACHMENT_CHUNK_BYTES),
             closer=_close,
+            # Resolve the ceiling at call time so it always matches the one the
+            # pre-flight Content-Length check above used.
+            max_bytes=MAX_ATTACHMENT_BYTES,
         )
         return 200, stream, {}
 
 
-def _buffered_stream(payload: bytes, ctype: str, headers: dict[str, str]) -> AttachmentStream:
+def _buffered_stream(
+    payload: bytes | bytearray,
+    ctype: str,
+    headers: dict[str, str],
+    *,
+    max_bytes: int | None = None,
+) -> AttachmentStream:
     async def _iter():
-        if payload:
-            yield payload
+        # Stream fixed-size slices straight off the existing buffer. `bytes(buffered)`
+        # would copy the whole payload and momentarily double the memory for a body
+        # that may already be at the MAX_ATTACHMENT_BYTES ceiling.
+        view = memoryview(payload)
+        try:
+            for start in range(0, len(view), ATTACHMENT_CHUNK_BYTES):
+                yield bytes(view[start : start + ATTACHMENT_CHUNK_BYTES])
+        finally:
+            view.release()
 
     return AttachmentStream(
         status_code=200,
         content_type=base_media_type(ctype) or "application/octet-stream",
         headers=headers,
         byte_iter=_iter(),
+        max_bytes=MAX_ATTACHMENT_BYTES if max_bytes is None else max_bytes,
     )
 
 

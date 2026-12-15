@@ -228,6 +228,26 @@ def create_app(
         openapi_url="/openapi.json" if docs_on else None,
     )
 
+    allowed_mutation_origins = tuple(
+        {*[str(o) for o in cfg.cors_origins], str(cfg.normalized_origin)}
+    )
+
+    # Middlewares are registered innermost-first: the last one added runs first.
+    # They are pure ASGI so streamed bodies (attachments, exports) pass through untouched.
+    #
+    # Order matters: CORSMiddleware is added LAST so it is outermost and decorates
+    # *every* response — including the 403 from CsrfGuardMiddleware and the 429 from
+    # HeavyEndpointLimitMiddleware. Otherwise an allowlisted cross-origin frontend
+    # cannot even read the error body of a rejected request. SecurityHeadersMiddleware
+    # stays directly inside CORS so hardening headers are still attached to those
+    # short-circuit responses.
+    app.add_middleware(HeavyEndpointLimitMiddleware)
+    app.add_middleware(
+        CsrfGuardMiddleware,
+        allowed_origins=allowed_mutation_origins,
+        exempt_paths=_CSRF_EXEMPT_PATHS,
+    )
+    app.add_middleware(SecurityHeadersMiddleware)
     if cfg.cors_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -242,20 +262,6 @@ def create_app(
                 CSRF_HEADER.title(),
             ],
         )
-
-    allowed_mutation_origins = tuple(
-        {*[str(o) for o in cfg.cors_origins], str(cfg.normalized_origin)}
-    )
-
-    # Middlewares are registered innermost-first: the last one added runs first.
-    # They are pure ASGI so streamed bodies (attachments, exports) pass through untouched.
-    app.add_middleware(HeavyEndpointLimitMiddleware)
-    app.add_middleware(
-        CsrfGuardMiddleware,
-        allowed_origins=allowed_mutation_origins,
-        exempt_paths=_CSRF_EXEMPT_PATHS,
-    )
-    app.add_middleware(SecurityHeadersMiddleware)
 
     app.dependency_overrides[get_settings] = lambda: cfg
 

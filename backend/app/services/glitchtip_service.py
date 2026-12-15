@@ -239,10 +239,9 @@ class GlitchTipService:
         else:
             pid = raw if raw is not None else issue.get("projectId")
         if pid in (None, ""):
-            # GlitchTip/Sentry-compatible APIs do not always echo the project on the
-            # issue detail; the endpoint is authenticated with a project-scoped token,
-            # so the issue can only be reachable if the token can see it.
-            return True
+            # Fail closed: an issue payload without any project field cannot be
+            # proven to belong to the configured project, so refuse it.
+            return False
         try:
             return int(pid) == int(self.cfg.project_id)
         except (TypeError, ValueError):

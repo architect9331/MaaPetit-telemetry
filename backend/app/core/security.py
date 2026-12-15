@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -106,7 +107,9 @@ def verify_token(
     if require_exp or exp is not None:
         if isinstance(exp, bool) or not isinstance(exp, (int, float)):
             return None
-        if not (float(exp) == float(exp)):  # reject NaN
+        # `inf` passes both a NaN self-comparison and `time.time() > inf`, which would
+        # make a token valid forever; require a real finite deadline.
+        if not math.isfinite(float(exp)):
             return None
         if time.time() > float(exp):
             return None
@@ -132,10 +135,24 @@ def _origin_of(value: str) -> str:
     host = (parts.hostname or "").lower()
     if not host:
         return ""
-    port = parts.port
+    try:
+        port = parts.port
+    except ValueError:
+        # Malformed port (`https://host:abc`): treat as an unusable origin rather than
+        # letting the ValueError become a 500 on an attacker-controlled header.
+        return ""
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     return f"{scheme}://{host}" + (f":{port}" if port else "")
+
+
+def _host_origin(host: str, scheme: str) -> str:
+    """Normalize a `Host` header into `scheme://host[:port]` (default ports stripped)."""
+    raw = str(host or "").strip()
+    sch = str(scheme or "").strip().lower()
+    if not raw or not sch:
+        return ""
+    return _origin_of(f"{sch}://{raw}")
 
 
 def csrf_rejection_reason(
@@ -149,17 +166,22 @@ def csrf_rejection_reason(
 
     Only mutating methods (POST/PUT/PATCH/DELETE) are inspected. Rules, in order:
 
-    1. `Sec-Fetch-Site: cross-site` -> reject. Browsers set this only on genuine
-       cross-site requests, so a same-origin page never trips it.
-    2. `Sec-Fetch-Site: same-origin` / `none` -> accept: the browser already told
-       us the request did not cross an origin boundary.
-    3. A request carrying `Origin` must be same-origin with the request `Host` or
-       listed in `allowed_origins` (CORS allowlist + configured public origin);
-       `Origin: null` (opaque) is always rejected.
-    4. A request carrying only `Referer` is validated against the same rule.
-    5. A request with none of those headers (CLI tools, server-to-server calls,
-       the test suite's ASGI client) is accepted: it cannot be produced by a
-       victim's browser carrying their ambient session cookie.
+    1. When `Origin` is present it is the *only* origin signal that counts: an
+       opaque `Origin` (`Origin: null`, sandboxed iframes, `data:` documents) is
+       rejected outright and never falls back to `Referer`. Only a completely
+       absent `Origin` falls back to `Referer`.
+    2. An origin listed in `allowed_origins` (the configured `cors_origins` plus
+       the public origin) is accepted even when the browser labelled the request
+       `Sec-Fetch-Site: cross-site` — that is precisely what an allowlisted
+       cross-origin frontend looks like.
+    3. Any other `Sec-Fetch-Site: cross-site` request is rejected.
+    4. `Sec-Fetch-Site: same-origin` / `none` is accepted: the browser already
+       told us the request did not cross an origin boundary.
+    5. Otherwise the request origin must be same-origin with the request `Host`
+       (default ports `:80` / `:443` normalized away before comparing).
+    6. A request with neither `Origin` nor `Referer` (CLI tools, server-to-server
+       calls, the test suite's ASGI client) is accepted: it cannot be produced by
+       a victim's browser carrying their ambient session cookie.
 
     This blocks every HTML-driven CSRF vector, because a cross-site `<form>` or
     `fetch` always announces itself via `Origin` and/or `Sec-Fetch-Site`, and a
@@ -170,33 +192,45 @@ def csrf_rejection_reason(
     is accepted and is *not* required: requiring it would break same-origin
     browser flows and non-browser clients while adding no protection, because an
     attacker able to send custom headers cross-origin is already allowed by the
-    CORS allowlist that rule 3 enforces.
+    CORS allowlist that rule 2 enforces.
     """
     if not is_mutating_method(method):
         return None
 
     hdrs = headers or {}
     fetch_site = str(hdrs.get("sec-fetch-site") or "").strip().lower()
+    origin_hdr = str(hdrs.get("origin") or "").strip()
+    referer_hdr = str(hdrs.get("referer") or "").strip()
+
+    if origin_hdr:
+        # `Origin` is authoritative. Falling back to `Referer` here would let a
+        # sandboxed iframe (`Origin: null` + a same-origin `Referer`) through.
+        request_origin = _origin_of(origin_hdr)
+        if not request_origin:
+            return "csrf_opaque_origin"
+    elif referer_hdr:
+        request_origin = _origin_of(referer_hdr)
+        if not request_origin:
+            return "csrf_opaque_origin"
+    else:
+        request_origin = ""
+
+    if not request_origin:
+        # No origin signal at all: not producible by a victim's browser carrying
+        # their ambient session cookie, unless the browser flagged it cross-site.
+        return "csrf_cross_site_fetch" if fetch_site == "cross-site" else None
+
+    allowed = {o for o in (_origin_of(x) for x in allowed_origins) if o}
+    if request_origin in allowed:
+        return None
     if fetch_site == "cross-site":
         return "csrf_cross_site_fetch"
     if fetch_site in ("same-origin", "none"):
         return None
 
-    origin_hdr = str(hdrs.get("origin") or "").strip()
-    referer_hdr = str(hdrs.get("referer") or "").strip()
-    if not origin_hdr and not referer_hdr:
-        return None
-
-    request_origin = _origin_of(origin_hdr) or _origin_of(referer_hdr)
-    if not request_origin:
-        # `Origin: null` and friends: an opaque origin, never trustworthy.
-        return "csrf_opaque_origin"
-
-    host = str(hdrs.get("host") or "").strip().lower()
-    allowed = {_origin_of(o) for o in allowed_origins if _origin_of(o)}
     scheme = str(request_scheme or "").strip().lower() or request_origin.split("://", 1)[0]
-    same_origin = bool(host) and request_origin == f"{scheme}://{host}"
-    if not same_origin and request_origin not in allowed:
+    host_origin = _host_origin(str(hdrs.get("host") or ""), scheme)
+    if not host_origin or request_origin != host_origin:
         return "csrf_origin_mismatch"
     return None
 

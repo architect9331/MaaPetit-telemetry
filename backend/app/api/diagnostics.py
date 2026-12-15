@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.background import BackgroundTask
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
@@ -18,6 +18,8 @@ from app.services.feedback_service import AttachmentTooLargeError, FeedbackServi
 from app.services.glitchtip_service import GlitchTipService
 
 router = APIRouter(prefix="/api", tags=["diagnostics"])
+
+logger = logging.getLogger(__name__)
 
 
 def _glitchtip(request: Request, settings: Settings = Depends(get_settings)) -> GlitchTipService:
@@ -273,14 +275,25 @@ async def api_feedback_attachment(
             async for chunk in stream.aiter_bytes():
                 yield chunk
         except AttachmentTooLargeError:
-            # Response headers are already sent; aborting the body makes the client
-            # observe a truncated transfer instead of a plausible-looking corrupt file.
-            yield b""
+            # Headers are already on the wire, so there is no 413 left to send. Let the
+            # exception escape instead of yielding a final chunk: that kills the
+            # connection mid-transfer, so the client sees a broken download rather than
+            # a cleanly-terminated 200 carrying a truncated (corrupt) file.
+            logger.warning(
+                "attachment_stream_aborted ticket=%s attachment=%s reason=too_large",
+                ticket_id,
+                att_id,
+            )
+            raise
+        finally:
+            # Runs on normal completion, on the abort above, and when the client
+            # disconnects mid-transfer — a BackgroundTask alone is skipped when the
+            # body generator is closed early, which leaked the upstream response.
+            await stream.aclose()
 
     return StreamingResponse(
         _body(),
         status_code=200,
         media_type=stream.headers.get("Content-Type", "application/octet-stream"),
         headers=stream.headers,
-        background=BackgroundTask(stream.aclose),
     )

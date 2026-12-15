@@ -476,7 +476,11 @@ def _glitchtip_app(tmp_path: Path, issue_project_id: int):
         url = str(request.url)
         if url.endswith("/api/0/issues/42/"):
             if request.method == "PUT":
-                return httpx.Response(200, json={"id": "42", "status": "resolved"})
+                return httpx.Response(
+                    200,
+                    json={"id": "42", "status": "resolved",
+                          "project": {"id": issue_project_id}},
+                )
             return httpx.Response(
                 200,
                 json={"id": "42", "shortId": "OTHER-42", "title": "foreign issue",
