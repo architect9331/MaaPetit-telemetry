@@ -785,9 +785,30 @@ export function DatasetsPage() {
                         className="mono text-[11px] text-[var(--text-3)] hover:text-[var(--accent-text)] cursor-pointer"
                         title="点击复制完整 SHA-256"
                         onClick={() => {
-                          navigator.clipboard?.writeText(r.zip_sha256);
-                          setCopiedSha(r.zip_sha256);
-                          window.setTimeout(() => setCopiedSha(''), 1500);
+                          const markCopied = () => {
+                            setReleaseError('');
+                            setCopiedSha(r.zip_sha256);
+                            window.setTimeout(
+                              () => setCopiedSha((cur) => (cur === r.zip_sha256 ? '' : cur)),
+                              1500,
+                            );
+                          };
+                          const reportCopyError = () => {
+                            setCopiedSha('');
+                            setReleaseError('复制失败：浏览器拒绝或不支持剪贴板写入，请手动选择 SHA-256 复制。');
+                          };
+                          if (!navigator.clipboard?.writeText) {
+                            reportCopyError();
+                            return;
+                          }
+                          try {
+                            void navigator.clipboard
+                              .writeText(r.zip_sha256)
+                              .then(markCopied)
+                              .catch(reportCopyError);
+                          } catch {
+                            reportCopyError();
+                          }
                         }}
                       >
                         {copiedSha === r.zip_sha256

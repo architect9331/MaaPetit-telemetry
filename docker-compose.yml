@@ -54,13 +54,17 @@ services:
         condition: service_completed_successfully
     # All MP_* variables defined in .env are passed into the container as-is;
     # variables not present there are simply not set (so config.json values are
-    # not shadowed by empty-string env overrides). Explicit environment values
-    # below win over env_file. Do not add `${VAR:-}` defaults for bool/list
-    # fields (e.g. MP_ENABLE_DOCS, MP_CORS_ORIGINS) here: Compose substitutes an
-    # empty string, which pydantic rejects at startup. Put those in .env with a
-    # valid value (MP_CORS_ORIGINS must be a JSON array such as ["https://a.example"]).
+    # not shadowed by empty-string env overrides). `.env` is optional: operators
+    # may instead provide MP_* / POSTGRES_* through systemd or the host
+    # environment. Explicit environment values below win over env_file. Do not
+    # add `${VAR:-}` defaults for bool/list/config fields (e.g. MP_ENABLE_DOCS,
+    # MP_CORS_ORIGINS, MP_AUTO_SYNC_ENABLED) here: Compose substitutes an empty
+    # string, which pydantic rejects at startup, and any non-empty default would
+    # silently override the value in config.json. Put those in .env with a valid
+    # value (MP_CORS_ORIGINS must be a JSON array such as ["https://a.example"]).
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       MP_HOST: 0.0.0.0
       MP_PORT: 19426
@@ -69,12 +73,6 @@ services:
       MP_DATABASE_URL: *database-url
       CONFIG_PATH: ${CONFIG_PATH:-/app/config.json}
       MP_STATIC_DIR: /app/static
-      # Operational switches with safe non-empty defaults (overridable via .env).
-      MP_ENABLE_NETWORK_SYNC: ${MP_ENABLE_NETWORK_SYNC:-true}
-      MP_AUTO_SYNC_ENABLED: ${MP_AUTO_SYNC_ENABLED:-true}
-      MP_AUTO_SYNC_INTERVAL_MINUTES: ${MP_AUTO_SYNC_INTERVAL_MINUTES:-5}
-      MP_AUTO_RELEASE_SYNC_MINUTES: ${MP_AUTO_RELEASE_SYNC_MINUTES:-60}
-      MP_HEAVY_CONCURRENCY: ${MP_HEAVY_CONCURRENCY:-2}
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     ports:
       - "127.0.0.1:19426:19426"

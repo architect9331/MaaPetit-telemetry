@@ -827,7 +827,11 @@ async def test_release_build_leaves_no_temp_files(test_env):
     assert r_rel.status_code == 201
     archives = settings.datasets_dir / "archives"
     names = sorted(p.name for p in archives.iterdir())
-    assert names == ["rel_ds-v9.zip"], f"stray temp artifacts left behind: {names}"
+    # Unique per-release archive path: no shared `rel_ds-v9.zip` can be clobbered
+    # by a concurrent build; exactly one ZIP (and no temp artifacts) remains.
+    assert len(names) == 1 and names[0].startswith("rel_ds-v9-") and names[0].endswith(".zip"), (
+        f"stray temp artifacts left behind: {names}"
+    )
 
 
 @pytest.mark.asyncio

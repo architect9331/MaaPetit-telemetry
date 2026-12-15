@@ -152,13 +152,15 @@ EOF
 docker compose up -d --build
 ```
 
-> 公网部署请将 `POSTGRES_PASSWORD` 替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `docker-compose.yml` 的 `env_file: .env` 整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
+> 公网部署请将 `POSTGRES_PASSWORD` 替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `docker-compose.yml` 的 `env_file`（`required: false`，可省略）整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
+>
+> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
 
 编排包含三个服务：
 
 - `postgres`：PostgreSQL 16，数据持久化到 `pg_data` 卷。
 - `migrate`：一次性运行 `alembic upgrade head`，成功后退出。
-- `backend`：构建前端静态产物后由 FastAPI 统一托管，监听 `127.0.0.1:19426`，运行时业务数据挂载到 `telemetry_storage` 卷。
+- `backend`：构建前端静态产物后由 FastAPI 统一托管，监听 `127.0.0.1:19426`，以 UID `10001` 运行，运行时业务数据挂载到 `telemetry_storage` 卷；挂载的 `config.json` 需对该 UID 可读。
 
 启动后访问 `http://127.0.0.1:19426/`（前端）与 `http://127.0.0.1:19426/health`。通过 `CONFIG_PATH` 或 `MP_*` 环境变量可覆盖配置；若代理服务需要传递 `X-Forwarded-*`，请为后端设置合适的 `FORWARDED_ALLOW_IPS`。
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -27,10 +26,10 @@ def _glitchtip(request: Request, settings: Settings = Depends(get_settings)) -> 
     return GlitchTipService(settings, http_client=getattr(request.app.state, "http_client", None))
 
 
-async def _feedback(request: Request, settings: Settings = Depends(get_settings)) -> FeedbackService:
-    return await asyncio.to_thread(
-        FeedbackService, settings, getattr(request.app.state, "http_client", None)
-    )
+def _feedback(request: Request, settings: Settings = Depends(get_settings)) -> FeedbackService:
+    # FeedbackService holds no per-request state; its mock/upstream caches are
+    # process-wide, so constructing it directly per request is cheap.
+    return FeedbackService(settings, getattr(request.app.state, "http_client", None))
 
 
 def _bundles(settings: Settings = Depends(get_settings)) -> BundlesService:

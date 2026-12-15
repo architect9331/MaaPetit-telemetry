@@ -52,6 +52,12 @@ _HEAVY_PATH_RE = re.compile(
     r")/?$"
 )
 
+# These paths have a lightweight GET form (status/list) alongside a heavy POST
+# form (run sync / create release): only the POST is semaphore-guarded.
+_HEAVY_POST_ONLY_RE = re.compile(
+    r"^/api/(?:admin/sync|datasets/[^/]+/releases)/?$"
+)
+
 # JSON-RPC MCP transport: authenticated by a Bearer token (no ambient cookie authority),
 # so it is not a CSRF surface and non-browser MCP clients are allowed to call it.
 _CSRF_EXEMPT_PATHS = frozenset({"/mcp"})
@@ -282,7 +288,12 @@ class HeavyEndpointLimitMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not _HEAVY_PATH_RE.match(str(scope.get("path") or "")):
+        path = str(scope.get("path") or "")
+        if scope["type"] != "http" or not _HEAVY_PATH_RE.match(path):
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method") or "").upper()
+        if method != "POST" and _HEAVY_POST_ONLY_RE.match(path):
             await self.app(scope, receive, send)
             return
         state = getattr(scope.get("app"), "state", None)

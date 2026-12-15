@@ -182,7 +182,12 @@ async def test_curation_and_annotation_lifecycle(test_env):
     # Release YOLO dataset ZIP and verify contents
     r_rel_y = await client.post("/api/datasets/fish_det_v1/releases", json={"version_tag": "v1.0"}, cookies=l3_cookies)
     assert r_rel_y.status_code == 201
-    zpath_y = Path(settings.datasets_dir) / "archives" / r_rel_y.json()["release"]["zip_filename"]
+    # The user-facing filename stays stable, while the on-disk path carries the
+    # release id so a concurrent rebuild can never overwrite/delete this ZIP.
+    archives = Path(settings.datasets_dir) / "archives"
+    zpaths_y = sorted(archives.glob("fish_det_v1-v1.0-*.zip"))
+    assert len(zpaths_y) == 1
+    zpath_y = zpaths_y[0]
     assert zpath_y.is_file()
     with zipfile.ZipFile(zpath_y, "r") as zf:
         names = set(zf.namelist())

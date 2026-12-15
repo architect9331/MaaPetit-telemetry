@@ -173,7 +173,10 @@ async def test_concurrent_release_same_tag_returns_409_and_keeps_winner_zip(test
     assert loser_body["error"] == "release_tag_already_exists"
 
     # The published ZIP still matches the winner's metadata (nobody overwrote it).
-    archive = settings.datasets_dir / "archives" / "race_ds-v1.zip"
+    archives = settings.datasets_dir / "archives"
+    zips = sorted(archives.glob("race_ds-v1-*.zip"))
+    assert len(zips) == 1
+    archive = zips[0]
     assert archive.is_file()
     assert archive.stat().st_size == winner["zip_size_bytes"]
     assert ds_svc._sha256_file_and_size(archive)[0] == winner["zip_sha256"]
@@ -182,7 +185,7 @@ async def test_concurrent_release_same_tag_returns_409_and_keeps_winner_zip(test
     monkeypatch.undo()
     listed = (await client.get("/api/datasets/race_ds/releases", cookies=l3)).json()["releases"]
     assert [r["version_tag"] for r in listed] == ["v1"]
-    assert [p.name for p in archive.parent.iterdir()] == ["race_ds-v1.zip"]
+    assert [p.name for p in archive.parent.iterdir()] == [archive.name]
 
     # Once the tag is taken, a later build with the same tag is refused too.
     r_dup = await client.post("/api/datasets/race_ds/releases", json={"version_tag": "v1"}, cookies=l3)
@@ -216,8 +219,11 @@ async def test_failed_release_build_releases_its_tag_reservation(test_env, monke
     r_retry = await client.post("/api/datasets/fail_rel_ds/releases", json={"version_tag": "v1"}, cookies=l3)
     assert r_retry.status_code == 201
     assert r_retry.json()["release"]["status"] == "ready"
-    archive = settings.datasets_dir / "archives" / "fail_rel_ds-v1.zip"
-    assert [p.name for p in archive.parent.iterdir()] == ["fail_rel_ds-v1.zip"]
+    archives = settings.datasets_dir / "archives"
+    # The failed attempt must have cleaned up its own file, leaving only the
+    # retry's ZIP (whose on-disk name carries its release id).
+    zips = sorted(archives.glob("fail_rel_ds-v1-*.zip"))
+    assert len(zips) == 1
 
 
 @pytest.mark.asyncio

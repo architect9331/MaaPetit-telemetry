@@ -6,9 +6,10 @@ import asyncio
 import json
 from pathlib import Path, PurePosixPath
 import re
+import threading
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -36,6 +37,12 @@ _FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CDISP_FILENAME_RE = re.compile(r'filename\*?=(?:"([^"]*)"|([^;]+))', re.IGNORECASE)
 # Keys upstream may use to expose an attachment id inside a ticket payload.
 _ATTACHMENT_ID_KEYS = ("id", "att_id", "attachment_id", "file_id", "token", "sha256", "url", "path")
+
+# Share caches across the short-lived FeedbackService instances created per request.
+# Both are plain dicts guarded by a lock (operations happen in worker threads too).
+_CACHE_LOCK = threading.Lock()
+_MOCK_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_UPSTREAM_CACHE: dict[tuple[str, str, str, int], tuple[str, str]] = {}
 
 
 def base_media_type(raw: str) -> str:
@@ -141,28 +148,60 @@ class FeedbackService:
         self._mock_data: dict[str, Any] | None = None
         self._mock_file_path = Path(self.cfg.mock_file) if self.cfg.mock_file else None
         self._mock_loaded = False
-        self._upstream_cache: tuple[str, str] | None = None
 
     async def _ensure_mock_loaded(self) -> None:
-        """Load the mock JSON off the event loop once per service instance."""
+        """Load the mock JSON off the event loop once per file version (process-wide)."""
         if self._mock_loaded:
             return
         self._mock_loaded = True
-        if self._mock_file_path is None or not self._mock_file_path.is_file():
+        path = self._mock_file_path
+        if path is None:
             return
         try:
-            raw = await asyncio.to_thread(self._mock_file_path.read_text, encoding="utf-8")
+            st = await asyncio.to_thread(path.stat)
+        except OSError:
+            self._mock_data = None
+            return
+        signature = (st.st_mtime_ns, st.st_size)
+        key = str(path)
+        with _CACHE_LOCK:
+            cached = _MOCK_FILE_CACHE.get(key)
+            if cached is not None and cached[0] == signature:
+                self._mock_data = cached[1]
+                return
+        try:
+            raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
             parsed = json.loads(raw)
-            self._mock_data = parsed if isinstance(parsed, dict) else None
         except Exception:
             self._mock_data = None
+            return
+        if not isinstance(parsed, dict):
+            self._mock_data = None
+            return
+        with _CACHE_LOCK:
+            _MOCK_FILE_CACHE[key] = (signature, parsed)
+        self._mock_data = parsed
+
+    def _upstream_cache_key(self) -> tuple[str, str, str, int]:
+        config_path = str(self.cfg.config_path or "")
+        mtime_ns = 0
+        if config_path:
+            try:
+                mtime_ns = Path(config_path).stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+        return (str(self.cfg.base_url or "").strip(), str(self.cfg.admin_token or "").strip(), config_path, mtime_ns)
 
     def _resolve_upstream(self) -> tuple[str, str]:
-        if self._upstream_cache is not None:
-            return self._upstream_cache
+        key = self._upstream_cache_key()
+        with _CACHE_LOCK:
+            cached = _UPSTREAM_CACHE.get(key)
+            if cached is not None:
+                return cached
         base_url, tok = self._resolve_upstream_uncached()
         if base_url and tok:
-            self._upstream_cache = (base_url, tok)
+            with _CACHE_LOCK:
+                _UPSTREAM_CACHE.setdefault(key, (base_url, tok))
         return base_url, tok
 
     def _resolve_upstream_uncached(self) -> tuple[str, str]:
@@ -185,8 +224,6 @@ class FeedbackService:
         return "", ""
 
     async def _resolve_upstream_async(self) -> tuple[str, str]:
-        if self._upstream_cache is not None:
-            return self._upstream_cache
         return await asyncio.to_thread(self._resolve_upstream)
 
     @property
@@ -356,7 +393,16 @@ class FeedbackService:
                 return 400, {"ok": False, "error": "invalid_priority"}
             clean["priority"] = pr
         if "github_issue_url" in patch and patch["github_issue_url"] is not None:
-            clean["github_issue_url"] = str(patch["github_issue_url"]).strip()[:300]
+            raw_url = str(patch["github_issue_url"]).strip()
+            if raw_url:
+                parsed_url = urlsplit(raw_url)
+                if (
+                    parsed_url.scheme.lower() not in ("http", "https")
+                    or not parsed_url.netloc
+                    or any(ch.isspace() or ord(ch) < 0x20 for ch in raw_url)
+                ):
+                    return 400, {"ok": False, "error": "invalid_github_issue_url"}
+            clean["github_issue_url"] = raw_url[:300]
         if "github_issue_number" in patch:
             clean["github_issue_number"] = patch["github_issue_number"]
         if "maintainer_note" in patch and patch["maintainer_note"] is not None:
@@ -543,6 +589,22 @@ def _content_length(raw: Any) -> int | None:
     return value if value >= 0 else None
 
 
+def _attachment_ref_candidates(raw: str) -> set[str]:
+    """Return identifiers for a raw attachment reference, stripping query/fragment."""
+    value = str(raw or "").strip()
+    if not value:
+        return set()
+    clean = value.split("#", 1)[0].split("?", 1)[0].strip()
+    if not clean:
+        return set()
+    found = {clean}
+    path_part = urlsplit(clean).path if "://" in clean else clean
+    name = PurePosixPath(path_part.replace("\\", "/")).name
+    if name:
+        found.add(name)
+    return found
+
+
 def _attachment_ids(ticket: Any) -> set[str]:
     """Collect every attachment identifier exposed by a ticket payload."""
     found: set[str] = set()
@@ -553,13 +615,12 @@ def _attachment_ids(ticket: Any) -> set[str]:
         return found
     for entry in attachments:
         if isinstance(entry, str):
-            found.add(entry.strip())
+            found.update(_attachment_ref_candidates(entry))
             continue
         if not isinstance(entry, dict):
             continue
         for key in _ATTACHMENT_ID_KEYS:
             val = entry.get(key)
-            if isinstance(val, str) and val.strip():
-                found.add(val.strip())
-                found.add(PurePosixPath(val.strip()).name)
+            if isinstance(val, str):
+                found.update(_attachment_ref_candidates(val))
     return found

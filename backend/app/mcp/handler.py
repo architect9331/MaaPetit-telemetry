@@ -405,11 +405,18 @@ async def _execute_tool(
         ds_id = str(args.get("dataset_id") or "").strip()
         if allowed_datasets and ds_id not in allowed_datasets:
             return False, {"error": "dataset_not_allowed", "dataset_id": ds_id}
+        raw_tokens = args.get("sample_tokens")
+        if raw_tokens is None:
+            return False, {"error": "sample_tokens_required"}
+        if not isinstance(raw_tokens, list) or not raw_tokens:
+            return False, {"error": "invalid_sample_tokens"}
+        if len(raw_tokens) > 100:
+            return False, {"error": "invalid_sample_tokens", "max_items": 100}
         code, payload = await promote_samples_to_dataset(
             db,
             settings,
             dataset_id=ds_id,
-            sample_tokens=list(args.get("sample_tokens") or []),
+            sample_tokens=list(raw_tokens),
             split=str(args.get("split") or "train").strip(),
             actor=login,
             actor_tier=str(user["tier"]),
@@ -449,7 +456,9 @@ async def _execute_tool(
 
     if name == "labeling_lock":
         action = str(args.get("action") or "").strip()
-        raw_ids = args.get("item_ids") or []
+        raw_ids = args.get("item_ids")
+        if raw_ids is None:
+            return False, {"error": "invalid_lock_request"}
         if not isinstance(raw_ids, list):
             return False, {"error": "invalid_lock_request"}
         item_ids: list[int] = []
@@ -460,22 +469,28 @@ async def _execute_tool(
             item_ids.append(iid_val)
         if action not in ("claim", "release") or not item_ids:
             return False, {"error": "invalid_lock_request"}
-        ds_by_item: dict[int, str] = {}
-        if allowed_datasets:
-            rows = (
-                await db.execute(
-                    select(DatasetItem.id, DatasetItem.dataset_id).where(
-                        DatasetItem.id.in_(sorted(set(item_ids)))
-                    )
+        item_meta: dict[int, tuple[str, str]] = {}
+        rows = (
+            await db.execute(
+                select(DatasetItem.id, DatasetItem.dataset_id, DatasetItem.status).where(
+                    DatasetItem.id.in_(sorted(set(item_ids)))
                 )
-            ).all()
-            ds_by_item = {int(rid): str(did) for rid, did in rows}
+            )
+        ).all()
+        item_meta = {int(rid): (str(did), str(st)) for rid, did, st in rows}
         mcp_sid = f"mcp:{user.get('token_id') or login}"
         results: list[dict[str, Any]] = []
         ok_cnt = 0
         for iid_int in item_ids:
-            if allowed_datasets and ds_by_item.get(iid_int) not in allowed_datasets:
+            meta = item_meta.get(iid_int)
+            ds_id = meta[0] if meta else None
+            if allowed_datasets and ds_id not in allowed_datasets:
                 results.append({"item_id": iid_int, "ok": False, "error": "dataset_not_allowed"})
+                continue
+            # Never acquire a lease on a human-approved / in-review item: AI
+            # annotations cannot overwrite those, so a lock only blocks humans.
+            if action == "claim" and meta is not None and meta[1] in ("approved", "in_review"):
+                results.append({"item_id": iid_int, "ok": False, "error": "human_annotation_protected"})
                 continue
             if action == "claim":
                 code, payload = await claim_dataset_item(
@@ -546,6 +561,22 @@ async def _execute_tool(
                     continue
             as_draft = bool(entry.get("as_draft", False))
             keep_lock = bool(entry.get("keep_lock", False))
+            boxes_raw = entry.get("boxes")
+            if boxes_raw is None:
+                boxes_val: list[Any] = []
+            elif isinstance(boxes_raw, list):
+                boxes_val = boxes_raw
+            else:
+                results.append({"item_id": iid, "ok": False, "error": "invalid_boxes"})
+                continue
+            polygons_raw = entry.get("polygons")
+            if polygons_raw is None:
+                polygons_val: list[Any] = []
+            elif isinstance(polygons_raw, list):
+                polygons_val = polygons_raw
+            else:
+                results.append({"item_id": iid, "ok": False, "error": "invalid_polygons"})
+                continue
             code, payload = await submit_annotation(
                 db,
                 settings,
@@ -553,8 +584,8 @@ async def _execute_tool(
                 actor=login,
                 actor_tier=str(user["tier"]),
                 source="ai_mcp",
-                boxes=entry.get("boxes") or [],
-                polygons=entry.get("polygons") or [],
+                boxes=boxes_val,
+                polygons=polygons_val,
                 model_hint=str(entry.get("model_hint") or "mcp-agent"),
                 confidence=entry.get("confidence"),
                 note=str(entry.get("note") or ""),
@@ -589,6 +620,8 @@ async def _audit_tool_denied(
     tool_name: str,
     reason: str,
     extra: dict[str, Any] | None = None,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     """Best-effort audit entry for MCP tool rejections (never blocks the reply).
 
@@ -608,18 +641,24 @@ async def _audit_tool_denied(
         },
     }
     try:
+        if session_factory is not None:
+            async with session_factory() as audit_db:
+                await record_audit(audit_db, commit=True, **audit_kwargs)
+            return
         bind = getattr(db, "bind", None)
         if isinstance(bind, AsyncEngine):
             factory = async_sessionmaker(bind, class_=AsyncSession, expire_on_commit=False)
             async with factory() as audit_db:
                 await record_audit(audit_db, commit=True, **audit_kwargs)
             return
-        # Fallback: isolate the insert in a savepoint and never roll back the
-        # caller's outer transaction if the audit insert itself fails.
+        # Fallback without a session factory: isolate the insert in a savepoint,
+        # then commit explicitly -- denial paths return immediately and get_db()
+        # rolls back an uncommitted request transaction on close.
         try:
             async with db.begin_nested():
                 await record_audit(db, commit=False, **audit_kwargs)
                 await db.flush()
+            await db.commit()
         except Exception:
             logger.exception("mcp rejection audit failed tool=%s", tool_name)
     except Exception:
@@ -633,6 +672,7 @@ async def handle_mcp_jsonrpc(
     user: dict[str, Any],
     msg: dict[str, Any],
     http_client: httpx.AsyncClient | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         return 400, _rpc_error(None, -32600, "Invalid JSON-RPC 2.0 request")
@@ -693,12 +733,13 @@ async def handle_mcp_jsonrpc(
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         tdef = TOOL_BY_NAME.get(name)
         if not tdef:
-            await _audit_tool_denied(db, user, name, "unknown_tool")
+            await _audit_tool_denied(db, user, name, "unknown_tool", session_factory=session_factory)
             return 200, _rpc_result(req_id, _tool_text({"error": f"unknown_tool:{name}"}, is_error=True))
         if rank < int(tdef.get("min_rank", 1)):
             await _audit_tool_denied(
                 db, user, name, "insufficient_tier",
                 {"required_rank": tdef["min_rank"], "your_rank": rank},
+                session_factory=session_factory,
             )
             return 200, _rpc_result(
                 req_id,
@@ -717,6 +758,7 @@ async def handle_mcp_jsonrpc(
             await _audit_tool_denied(
                 db, user, name, "tool_not_applicable_for_tier",
                 {"max_rank": int(max_rank), "your_rank": rank},
+                session_factory=session_factory,
             )
             return 200, _rpc_result(
                 req_id,
@@ -735,6 +777,7 @@ async def handle_mcp_jsonrpc(
             await _audit_tool_denied(
                 db, user, name, "insufficient_token_scope",
                 {"required_scope": req_scope},
+                session_factory=session_factory,
             )
             return 200, _rpc_result(
                 req_id,
@@ -751,6 +794,7 @@ async def handle_mcp_jsonrpc(
             await _audit_tool_denied(
                 db, user, name, "global_mcp_write_disabled",
                 {"required_scope": req_scope},
+                session_factory=session_factory,
             )
             return 200, _rpc_result(
                 req_id,

@@ -218,9 +218,27 @@ export function McpPage({ me }: { me: MeResponse }) {
   }, [bearerValue, clientFormat, origin]);
 
   const copyText = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(''), 1600);
+    const markCopied = () => {
+      setActionMsg(null);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1600);
+    };
+    const reportCopyError = () => {
+      setCopiedKey('');
+      setActionMsg({
+        tone: 'err',
+        text: '复制失败：浏览器拒绝或不支持剪贴板写入，请手动选择文本复制。',
+      });
+    };
+    if (!navigator.clipboard?.writeText) {
+      reportCopyError();
+      return;
+    }
+    try {
+      void navigator.clipboard.writeText(text).then(markCopied).catch(reportCopyError);
+    } catch {
+      reportCopyError();
+    }
   };
 
   const tokens = tokensQ.data?.tokens || [];

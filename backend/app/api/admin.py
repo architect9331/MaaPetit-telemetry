@@ -120,6 +120,7 @@ def _audit_status_clause(db: AsyncSession, want_ok: bool) -> Any:
 class AccessMutateBody(BaseModel):
     action: str  # set_tier | remove | block | unblock | sync_candidates | import_candidates | update_repo_policy
     login: str = ""
+    github_id: int | None = None
     tier: str = ""
     note: str = ""
     auto_grant_repo_developers: bool | None = None
@@ -131,6 +132,7 @@ class McpAdminBody(BaseModel):
     token_id: str = ""
     request_id: str = ""
     login: str = ""
+    github_id: int | None = None
     label: str | None = None
     scopes: list[str] | None = None
     allowed_datasets: list[str] | None = None
@@ -225,6 +227,7 @@ async def admin_mutate_access(
         login=body.login,
         tier=body.tier,
         note=body.note,
+        github_id=body.github_id,
     )
     if not ok:
         return JSONResponse(status_code=400, content={"ok": False, "error": err})
@@ -322,7 +325,12 @@ async def admin_mutate_mcp(
         if not ok:
             return JSONResponse(status_code=400, content={"ok": False, "error": err})
     elif body.action == "revoke_user_tokens":
-        ok, _ = await revoke_user_mcp_tokens(db, target_login=body.login, actor=user["login"])
+        ok, _ = await revoke_user_mcp_tokens(
+            db,
+            target_login=body.login,
+            actor=user["login"],
+            github_id=body.github_id,
+        )
         if not ok:
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_login"})
     elif body.action == "update_policy":

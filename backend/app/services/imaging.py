@@ -60,6 +60,10 @@ MAX_BOXES = 1000
 MAX_POLYGONS = 500
 MAX_POINTS_PER_POLYGON = 2000
 MAX_TOTAL_POLYGON_POINTS = 10000
+# A label file is parsed in one pass; cap it so a corrupt/hostile file cannot
+# force unbounded CPU or produce an unusable annotation row.
+MAX_YOLO_TXT_LINES = 10000
+MAX_YOLO_TXT_CHARS = 2_000_000
 
 _INT_RE = re.compile(r"^[+-]?[0-9]+$")
 
@@ -220,22 +224,77 @@ def format_yolo_txt(boxes: list[dict[str, Any]]) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
-def parse_yolo_txt(text: str) -> list[dict[str, Any]]:
-    boxes: list[dict[str, Any]] = []
-    for line in str(text or "").splitlines():
-        parts = line.strip().split()
-        if len(parts) < 5:
-            continue
+def _parse_text_class_id(token: str) -> int:
+    """Parse a YOLO class-id token without ever raising OverflowError.
+
+    Class ids in label files are integers, but legacy writers emit variants such
+    as ``+1``, ``01`` or ``1.0``. Accept those, reject booleans/non-numbers,
+    non-integral values, NaN/Inf and ids outside the platform's 0..255 range.
+    """
+    raw = token.strip()
+    if _INT_RE.match(raw):
+        cls_id = int(raw)
+    else:
         try:
-            cls_id = int(float(parts[0]))
-            cx, cy, w, h = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
-            boxes.append({
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid class id {raw!r}") from exc
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"invalid class id {raw!r}")
+        cls_id = int(value)
+    if not (0 <= cls_id <= 255):
+        raise ValueError(f"class id {cls_id} out of range")
+    return cls_id
+
+
+def parse_yolo_txt(text: str) -> list[dict[str, Any]]:
+    """Parse YOLO detection label text into validated, normalised boxes.
+
+    Blank lines and ``#`` comments are ignored. Any non-empty line that is not a
+    valid ``class cx cy w h [conf]`` row raises ``ValueError`` (the same failure
+    contract as the ``validate_*`` helpers) instead of silently dropping data or
+    leaking an uncaught ``OverflowError`` for ``inf`` input.
+    """
+    if text is None:
+        return []
+    if not isinstance(text, str):
+        raise ValueError("yolo txt must be a string")
+    if len(text) > MAX_YOLO_TXT_CHARS:
+        raise ValueError("yolo txt too large")
+    lines = text.splitlines()
+    if len(lines) > MAX_YOLO_TXT_LINES:
+        raise ValueError("yolo txt has too many lines")
+
+    boxes: list[dict[str, Any]] = []
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 5:
+            raise ValueError(f"line {lineno}: expected at least 5 fields")
+        try:
+            cls_id = _parse_text_class_id(parts[0])
+            cx = _finite_float(parts[1], "cx")
+            cy = _finite_float(parts[2], "cy")
+            w = _finite_float(parts[3], "w")
+            h = _finite_float(parts[4], "h")
+            if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
+                raise ValueError("center out of [0,1] bounds")
+            if not (0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+                raise ValueError("width/height must be in (0,1]")
+            item: dict[str, Any] = {
                 "cls": cls_id,
                 "cx": round(cx, 6),
                 "cy": round(cy, 6),
                 "w": round(w, 6),
                 "h": round(h, 6),
-            })
-        except ValueError:
-            continue
+            }
+            if len(parts) >= 6:
+                conf = _parse_conf(parts[5], "conf")
+                if conf is not None:
+                    item["conf"] = conf
+            boxes.append(item)
+        except ValueError as exc:
+            raise ValueError(f"line {lineno}: {exc}") from exc
     return boxes

@@ -136,6 +136,7 @@ async def mcp_endpoint(
         user=user,
         msg=msg,
         http_client=getattr(request.app.state, "http_client", None),
+        session_factory=getattr(request.app.state, "session_factory", None),
     )
     if code == 202 or resp is None:
         return Response(status_code=202)

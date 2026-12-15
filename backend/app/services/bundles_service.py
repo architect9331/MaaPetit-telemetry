@@ -13,6 +13,14 @@ from app.core.security import safe_resolve_under, sanitize_multiline_text
 
 BUNDLE_NAME_RE = re.compile(r"^[a-f0-9]{64}\.zip$", re.IGNORECASE)
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+IMAGE_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
 TEXT_EXTS = {".log", ".txt", ".json", ".md", ".yaml", ".yml", ".csv"}
 
 # Zip-bomb guards: the ZIP header `file_size` is attacker-controlled, so every
@@ -186,10 +194,17 @@ class BundlesService:
                                 item["preview"] = ""
                                 item["preview_truncated"] = True
                     entries.append(item)
+        except FileNotFoundError:
+            return 404, {"ok": False, "error": "bundle_not_found"}
         except Exception as exc:
             return 500, {"ok": False, "error": f"zip_read_failed: {type(exc).__name__}"}
 
-        st = zpath.stat()
+        try:
+            st = zpath.stat()
+        except OSError:
+            # The bundle can be pruned between resolve/zip-open and stat; report
+            # it as missing instead of surfacing a 500.
+            return 404, {"ok": False, "error": "bundle_not_found"}
         return 200, {
             "ok": True,
             "bundle": {
@@ -224,7 +239,9 @@ class BundlesService:
             return 500, b"", "application/octet-stream"
 
         ext = Path(ep).suffix.lower()
-        ctype = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+        # Map MIME strictly from the validated extension; never trust the ZIP entry's
+        # own metadata. Unknown extensions fall back to a generic binary type.
+        ctype = IMAGE_MEDIA_TYPES.get(ext, "application/octet-stream")
         return 200, raw, ctype
 
     # Async wrappers: ZIP inspection decompresses attacker-supplied data and scans
