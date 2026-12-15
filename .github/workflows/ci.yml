@@ -1,8 +1,11 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches: [main, rewrite/v3]
+    branches: [main]
   pull_request:
 
 jobs:
@@ -22,6 +25,17 @@ jobs:
         run: |
           uv --directory backend run --python 3.12 alembic upgrade head --sql >/dev/null
           uv --directory backend run --python 3.12 alembic downgrade head:base --sql >/dev/null
+      - name: Python syntax check
+        run: uv --directory backend run --python 3.12 python -m compileall -q app scripts tests
+      - name: Run Alembic upgrade -> downgrade -> upgrade on SQLite
+        env:
+          MP_DATABASE_URL: sqlite+aiosqlite:///./ci_migration_test.db
+        run: |
+          rm -f backend/ci_migration_test.db
+          uv --directory backend run --python 3.12 alembic upgrade head
+          uv --directory backend run --python 3.12 alembic downgrade base
+          uv --directory backend run --python 3.12 alembic upgrade head
+          rm -f backend/ci_migration_test.db
       - name: Run pytest (SQLite)
         run: uv --directory backend run --python 3.12 pytest -v
 

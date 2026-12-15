@@ -52,6 +52,15 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    # All MP_* variables defined in .env are passed into the container as-is;
+    # variables not present there are simply not set (so config.json values are
+    # not shadowed by empty-string env overrides). Explicit environment values
+    # below win over env_file. Do not add `${VAR:-}` defaults for bool/list
+    # fields (e.g. MP_ENABLE_DOCS, MP_CORS_ORIGINS) here: Compose substitutes an
+    # empty string, which pydantic rejects at startup. Put those in .env with a
+    # valid value (MP_CORS_ORIGINS must be a JSON array such as ["https://a.example"]).
+    env_file:
+      - .env
     environment:
       MP_HOST: 0.0.0.0
       MP_PORT: 19426
@@ -60,6 +69,13 @@ services:
       MP_DATABASE_URL: *database-url
       CONFIG_PATH: ${CONFIG_PATH:-/app/config.json}
       MP_STATIC_DIR: /app/static
+      # Operational switches with safe non-empty defaults (overridable via .env).
+      MP_ENABLE_NETWORK_SYNC: ${MP_ENABLE_NETWORK_SYNC:-true}
+      MP_AUTO_SYNC_ENABLED: ${MP_AUTO_SYNC_ENABLED:-true}
+      MP_AUTO_SYNC_INTERVAL_MINUTES: ${MP_AUTO_SYNC_INTERVAL_MINUTES:-5}
+      MP_AUTO_RELEASE_SYNC_MINUTES: ${MP_AUTO_RELEASE_SYNC_MINUTES:-60}
+      MP_HEAVY_CONCURRENCY: ${MP_HEAVY_CONCURRENCY:-2}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     ports:
       - "127.0.0.1:19426:19426"
     volumes:
@@ -72,6 +88,10 @@ services:
       # empty *directory* at the missing source path, the app then skips the
       # non-file path, and MP_* env vars alone drive the settings (MP_* env vars
       # take precedence over JSON values).
+      # NOTE: the container runs as UID 10001 (see backend/Dockerfile). If you
+      # create ./config.json as root with mode 0600 the app cannot read it and
+      # fails at startup with PermissionError; keep it readable for UID 10001
+      # (e.g. `chown 10001 ./config.json && chmod 600 ./config.json`).
       - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
       - telemetry_storage:/var/lib/maapetit-telemetry
 

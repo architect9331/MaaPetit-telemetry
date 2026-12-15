@@ -12,13 +12,14 @@ from typing import Any
 from sqlalchemy import select
 
 from app.core.config import Settings, load_settings
-from app.core.rbac import ASSIGNABLE_TIERS
+from app.core.rbac import ASSIGNABLE_TIERS, tier_rank
 from app.db.base import Base, utcnow
 from app.db.models import AccessRequest, AccessRoster, BlockedUser, McpToken
 from app.db.session import create_engine_and_sessionmaker
 from app.services.dataset_service import import_legacy_datasets, sync_samples_dir
 from app.services.github_service import GitHubService
 from app.services.telemetry_service import ingest_telemetry_dir
+from app.mcp.tools import normalize_requested_scopes
 
 
 def _dt_from_epoch(ts: int | float | None) -> datetime | None:
@@ -85,14 +86,24 @@ async def run_migration(settings: Settings, *, create_tables: bool = False) -> d
                     exists = (await db.execute(select(McpToken.id).where(McpToken.token_hash == thash))).scalar_one_or_none()
                     if exists is not None or await db.get(McpToken, tid) is not None:
                         continue
+                    token_login = str(t.get("login") or "").lower()[:80]
+                    # v2 tokens had no granular scopes and behaved as read tokens for the
+                    # owner's tier. Expand legacy 'read' into canonical v3 scopes bounded by
+                    # that tier, so admin_locked subset comparisons keep working later.
+                    if token_login in settings.normalized_owners:
+                        token_rank = tier_rank("owner")
+                    else:
+                        roster_row = await db.get(AccessRoster, token_login)
+                        token_rank = tier_rank(roster_row.tier if roster_row is not None else "contributor")
+                    canonical_scopes = normalize_requested_scopes(["read"], rank=token_rank) or ["telemetry:read"]
                     db.add(
                         McpToken(
                             id=tid,
                             token_hash=thash,
                             prefix=str(t.get("prefix") or "")[:32],
-                            login=str(t.get("login") or "").lower()[:80],
+                            login=token_login,
                             label=str(t.get("label") or "Coding Agent")[:80],
-                            scopes=["read"],
+                            scopes=canonical_scopes,
                             created_at=_dt_from_epoch(t.get("created_at")) or utcnow(),
                             last_used_at=_dt_from_epoch(t.get("last_used_at")),
                             revoked_at=_dt_from_epoch(t.get("revoked_at")),
@@ -119,10 +130,15 @@ async def run_migration(settings: Settings, *, create_tables: bool = False) -> d
                             requested_tier=str(r.get("requested_tier") or "core")[:32],
                             reason=str(r.get("reason") or ""),
                             status=str(r.get("status") or "pending")[:24],
-                            reviewed_by=str(r.get("reviewed_by") or "")[:80],
-                            review_note=str(r.get("review_note") or ""),
+                            # v2 stored these as decided_by/decision_note/decided_at;
+                            # accept both spellings so historical approvals aren't dropped.
+                            reviewed_by=str(r.get("reviewed_by") or r.get("decided_by") or "")[:80],
+                            review_note=str(r.get("review_note") or r.get("decision_note") or ""),
                             created_at=_dt_from_epoch(r.get("created_at")) or utcnow(),
-                            reviewed_at=_dt_from_epoch(r.get("reviewed_at")),
+                            reviewed_at=(
+                                _dt_from_epoch(r.get("reviewed_at"))
+                                or _dt_from_epoch(r.get("decided_at"))
+                            ),
                         )
                     )
                     req_cnt += 1

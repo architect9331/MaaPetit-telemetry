@@ -16,6 +16,7 @@ from app.db.base import Base
 from app.db.session import create_engine_and_sessionmaker
 from app.services.auth_service import mutate_roster
 from app.services.dataset_service import (
+    claim_dataset_item,
     create_dataset,
     promote_samples_to_dataset,
     submit_annotation,
@@ -291,28 +292,46 @@ async def seed_demo(demo_dir: Path) -> Path:
             db, settings, dataset_id="coastal_seg_v1", sample_tokens=tokens[:2], split="train", actor="architect9331", actor_tier="owner"
         )
 
-        _, y_items = await query_dataset_items(db, "fish_det_v1", limit=5)
-        if y_items["items"]:
-            await submit_annotation(
+        demo_ai_actor = "alice_maint"
+        demo_ai_session = "seed-demo"
+
+        async def _seed_ai_submission(item_id: int, **annotation_kwargs) -> None:
+            # source='ai_mcp' requires the caller to hold the item lock first; claim
+            # and submit with the same session id, then fail loudly on any 409/400.
+            claim_code, claim_payload = await claim_dataset_item(
                 db,
                 settings,
-                item_id=y_items["items"][0]["id"],
-                actor="alice_maint",
+                item_id=item_id,
+                actor=demo_ai_actor,
+                session_id=demo_ai_session,
+            )
+            if claim_code != 200:
+                raise RuntimeError(f"seed_demo claim failed for item {item_id}: {claim_payload}")
+            sub_code, sub_payload = await submit_annotation(
+                db,
+                settings,
+                item_id=item_id,
+                actor=demo_ai_actor,
                 actor_tier="maintainer",
                 source="ai_mcp",
+                session_id=demo_ai_session,
+                **annotation_kwargs,
+            )
+            if sub_code != 200:
+                raise RuntimeError(f"seed_demo preannotation failed for item {item_id}: {sub_payload}")
+
+        _, y_items = await query_dataset_items(db, "fish_det_v1", limit=5)
+        if y_items["items"]:
+            await _seed_ai_submission(
+                y_items["items"][0]["id"],
                 boxes=[{"cls": 0, "cx": 0.5, "cy": 0.5, "w": 0.45, "h": 0.45, "conf": 0.94}],
                 model_hint="gemini-vision",
             )
 
         _, s_items = await query_dataset_items(db, "coastal_seg_v1", limit=5)
         if s_items["items"]:
-            await submit_annotation(
-                db,
-                settings,
-                item_id=s_items["items"][0]["id"],
-                actor="alice_maint",
-                actor_tier="maintainer",
-                source="ai_mcp",
+            await _seed_ai_submission(
+                s_items["items"][0]["id"],
                 polygons=[{"cls": 1, "points": [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]}],
                 model_hint="sam-agent",
             )

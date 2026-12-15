@@ -9,7 +9,7 @@
 
 面向 [MaaPetit](https://github.com/architect9331/MaaPetit) 开发者的全栈遥测与视觉数据平台：聚合线上遥测指标与运行诊断信息，提供视觉采样清洗、多人协同打标能力，并通过远程 MCP 服务让 AI Agent 参与数据整理与预标注。
 
-当前仓库为 v3 重构版本（`rewrite/v3` 分支），后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`。
+当前仓库为 v3 重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`。
 
 ## 功能概览
 
@@ -99,25 +99,34 @@ cp backend/config.example.json config.json
 按需修改 `config.json` 中的 `database_url`、`public_origin`、`owner_logins`、GitHub OAuth、GlitchTip、反馈服务与存储目录等字段：
 
 - `config.json` 通过环境变量 `CONFIG_PATH` 指定路径加载；未指定时使用内置默认值。
-- 所有配置项均可由 `MP_*` 环境变量覆盖（优先级高于 JSON），嵌套配置使用双下划线，例如 `MP_DATABASE_URL`、`MP_FEEDBACK__BASE_URL`。
-- 本地联调可在 `config.json` 中配置 `dev_bypass_login` 与 `dev_bypass_tier` 跳过 OAuth，**切勿在公网环境启用**。
+- 所有配置项均可由 `MP_*` 环境变量覆盖（优先级高于 JSON），嵌套配置使用双下划线，例如 `MP_DATABASE_URL`、`MP_FEEDBACK__BASE_URL`。列表类变量使用 JSON 数组格式，例如 `MP_CORS_ORIGINS='["https://a.example"]'`、`MP_OWNER_LOGINS='["your-github-username"]'`。
+- **会话密钥与 `public_origin` 必须匹配**：模板的 `public_origin` 为 `https://telemetry.example.com` 且 `session_secret` 为空，非本地 origin 下缺失或占位 `session_secret` 会拒绝启动（避免使用临时随机密钥）；本地开发请将 `public_origin` 改为 `http://127.0.0.1:19426`，或显式提供 `session_secret` / `MP_SESSION_SECRET`。
+- 本地联调可在 `config.json` 或环境变量中配置 `dev_bypass_login` 与 `dev_bypass_tier` 跳过 OAuth（仅当 `public_origin` 为本地地址时生效），**切勿在公网环境启用**；`backend/.env.example` 中相关项默认已注释关闭，模板 `config.example.json` 也不包含 dev bypass 字段。
 - 环境变量字段说明可参考 [backend/.env.example](backend/.env.example)。
 
 ### 2. 启动数据库与后端
 
 ```bash
-cat > .env <<'EOF'
-POSTGRES_PASSWORD=change-me
-MP_SESSION_SECRET=change-me-to-a-long-random-secret
+cat > .env <<EOF
+# 与 config.example.json 默认 database_url（maapetit:maapetit@127.0.0.1:5432/maapetit_telemetry）保持一致
+POSTGRES_PASSWORD=maapetit
+MP_SESSION_SECRET=$(openssl rand -hex 32)
 EOF
 
 docker compose up -d postgres
 
+# 若修改了 .env 中的 POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB，请同步更新
+# config.json 的 database_url（或导出 MP_DATABASE_URL 覆盖），否则迁移会连接认证失败。
+
 cd backend
 uv sync --python 3.12 --extra dev
+# 宿主机直接运行的 alembic / uvicorn 不会自动读取根目录 .env，需显式导出其中的 MP_* 变量
+set -a; source ../.env; set +a
 CONFIG_PATH="$PWD/../config.json" uv run --python 3.12 alembic upgrade head
 CONFIG_PATH="$PWD/../config.json" uv run --python 3.12 uvicorn app.main:app --host 127.0.0.1 --port 19426 --reload
 ```
+
+> 本地开发若沿用模板的 `public_origin=https://telemetry.example.com`，需确保上面已导出 `MP_SESSION_SECRET`；否则请把 `config.json` 的 `public_origin` 改为 `http://127.0.0.1:19426`，以匹配本地前端代理来源。
 
 后端默认监听 `http://127.0.0.1:19426`，健康检查为 `GET /health`。本地也可将 `database_url` 指向 `sqlite+aiosqlite:///./dev.db` 进行快速调试，生产环境请使用 PostgreSQL 16。
 
@@ -134,14 +143,16 @@ pnpm dev
 ## Docker Compose 部署
 
 ```bash
-cp backend/config.example.json config.json   # 填写真实配置
-cat > .env <<'EOF'
-POSTGRES_PASSWORD=change-me
-MP_SESSION_SECRET=change-me-to-a-long-random-secret
+cp backend/config.example.json config.json   # 填写真实配置（同步 database_url 与 .env 的 POSTGRES_*）
+cat > .env <<EOF
+POSTGRES_PASSWORD=maapetit
+MP_SESSION_SECRET=$(openssl rand -hex 32)
 EOF
 
 docker compose up -d --build
 ```
+
+> 公网部署请将 `POSTGRES_PASSWORD` 替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `docker-compose.yml` 的 `env_file: .env` 整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
 
 编排包含三个服务：
 
@@ -175,6 +186,8 @@ docker compose up -d --build
 ## MCP 客户端接入
 
 登录平台后进入 `/mcp` 页面，选择所需 Scope、有效期与限定数据集，签发个人 Token（前缀 `mpt_`）。
+
+> 说明：`/mcp` 在浏览器中由前端 SPA 页面承载（`GET /mcp` 返回前端页面），MCP 协议端点仅接受 `POST /mcp`（`DELETE /mcp` 返回 405 + `Allow: POST`）。v3 的 MCP 工具名与 v2 不兼容，从 v2 接入的客户端需按上表重新配置。
 
 **通用 JSON（Cursor / Codex / 其他兼容客户端）：**
 
@@ -218,7 +231,7 @@ TEST_DATABASE_URL='postgresql+asyncpg://maapetit:<password>@127.0.0.1:5432/maape
   uv run --python 3.12 pytest -v
 ```
 
-CI（`.github/workflows/ci.yml`）包含三个任务：SQLite 下的迁移 SQL 校验与测试、PostgreSQL 16 下的 `upgrade / downgrade / upgrade` 与测试、前端类型检查与构建。
+CI（`.github/workflows/ci.yml`）包含三个任务：SQLite 下的迁移 SQL 校验、在线 `upgrade / downgrade / upgrade` 与测试（含 Python 语法检查），PostgreSQL 16 下的 `upgrade / downgrade / upgrade` 与测试，以及前端类型检查与构建。
 
 ## 运维脚本
 
