@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
+import uuid
 
 import httpx
 from sqlalchemy import desc, func, select
@@ -45,6 +47,8 @@ from app.services.telemetry_service import (
 PROTOCOL_VERSION = "2025-03-26"
 SERVER_INFO = {"name": "maapetit-telemetry-v3", "version": "3.0.0"}
 
+logger = logging.getLogger(__name__)
+
 
 def _rpc_result(req_id: Any, result: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -76,13 +80,32 @@ def _coerce_int(value: Any) -> tuple[int | None, bool]:
     return None, False
 
 
+class _BadArgs(ValueError):
+    """Raised when a tool argument fails validation (surfaced as a tool error)."""
+
+
+def _int_arg(args: dict[str, Any], key: str, default: int, *, minimum: int = 1, maximum: int | None = None) -> int:
+    """Read an integer argument, rejecting non-numeric junk instead of raising TypeError."""
+    raw = args.get(key)
+    if raw is None or raw == "":
+        return default
+    value, ok = _coerce_int(raw)
+    if not ok or value is None:
+        raise _BadArgs(f"argument '{key}' must be an integer")
+    if value < minimum:
+        raise _BadArgs(f"argument '{key}' must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        value = maximum
+    return value
+
+
 async def _exec_telemetry_query(
     db: AsyncSession,
     rank: int,
     args: dict[str, Any],
 ) -> tuple[bool, Any]:
     view = str(args.get("view") or "").strip()
-    days = int(args.get("days") or (14 if view == "release_diff" else 7))
+    days = _int_arg(args, "days", 14 if view == "release_diff" else 7, minimum=1, maximum=30)
     ver = str(args.get("version") or "").strip()
 
     if view in ("action_detail", "panel", "release_diff", "failures") and rank < 2:
@@ -143,7 +166,7 @@ async def _exec_telemetry_query(
             version=ver,
             action=str(args.get("action") or "").strip(),
             outcome=str(args.get("outcome") or "exception").strip(),
-            limit=min(100, int(args.get("limit") or 40)),
+            limit=_int_arg(args, "limit", 40, minimum=1, maximum=100),
         )
 
     return False, {"error": f"unknown_view:{view}"}
@@ -168,7 +191,7 @@ async def _exec_diagnostics_inspect(
         gt = GlitchTipService(settings, http_client=http_client)
         return True, await gt.get_issues(
             status=str(args.get("status") or "unresolved").strip(),
-            limit=int(args.get("limit") or 30),
+            limit=_int_arg(args, "limit", 30, minimum=1, maximum=100),
         )
 
     if src == "error_detail":
@@ -182,8 +205,8 @@ async def _exec_diagnostics_inspect(
             query=str(args.get("q") or ""),
             level=str(args.get("level") or ""),
             trace_id=str(args.get("trace_id") or ""),
-            hours=int(args.get("hours") or 24),
-            limit=min(50, int(args.get("limit") or 20)),
+            hours=_int_arg(args, "hours", 24, minimum=1, maximum=168),
+            limit=_int_arg(args, "limit", 20, minimum=1, maximum=50),
         )
         return code == 200, payload
 
@@ -199,7 +222,7 @@ async def _exec_diagnostics_inspect(
             category=str(args.get("category") or ""),
             module=str(args.get("module") or ""),
             q=str(args.get("q") or ""),
-            limit=min(50, int(args.get("limit") or 25)),
+            limit=_int_arg(args, "limit", 25, minimum=1, maximum=50),
             tier_rank=min(rank, 2),
         )
         return code == 200, payload
@@ -211,12 +234,12 @@ async def _exec_diagnostics_inspect(
 
     if src == "bundles":
         bundles = BundlesService(settings.bundles_dir)
-        return True, bundles.list_recent(limit=min(50, int(args.get("limit") or 20)))
+        return True, await bundles.alist_recent(limit=_int_arg(args, "limit", 20, minimum=1, maximum=50))
 
     if src == "bundle_detail":
         bundles = BundlesService(settings.bundles_dir)
         bname = str(args.get("bundle_name") or "").strip()
-        code, payload = bundles.inspect_bundle(bname)
+        code, payload = await bundles.ainspect_bundle(bname)
         if code == 200 and isinstance(payload.get("bundle"), dict):
             sig = issue_download_sig(settings, kind="bundle", target=bname, login=login, token_id=tok_id)
             payload["bundle"]["signed_download_url"] = f"{origin}/api/mcp/download?sig={sig}"
@@ -336,7 +359,7 @@ async def _execute_tool(
             scene=str(args.get("scene") or ""),
             lighting=str(args.get("lighting") or ""),
             triage_status=triage_st,
-            limit=min(36, int(args.get("limit") or 12)),
+            limit=_int_arg(args, "limit", 12, minimum=1, maximum=36),
         )
         for it in res.get("items") or []:
             sig = issue_download_sig(settings, kind="sample", target=it["id"], login=login, token_id=tok_id)
@@ -384,6 +407,7 @@ async def _execute_tool(
             split=str(args.get("split") or "train").strip(),
             actor=login,
             actor_tier=str(user["tier"]),
+            source="ai_mcp",
         )
         return code == 200, payload
 
@@ -398,10 +422,10 @@ async def _execute_tool(
             ds_id,
             split=str(args.get("split") or ""),
             status=st,
-            limit=min(60, int(args.get("limit") or 10) * 2),
+            limit=min(60, _int_arg(args, "limit", 10, minimum=1, maximum=30) * 2),
         )
         if code == 200:
-            want_limit = min(30, int(args.get("limit") or 10))
+            want_limit = _int_arg(args, "limit", 10, minimum=1, maximum=30)
             unlocked_items = [
                 it
                 for it in (payload.get("items") or [])
@@ -419,20 +443,31 @@ async def _execute_tool(
 
     if name == "labeling_lock":
         action = str(args.get("action") or "").strip()
-        item_ids = list(args.get("item_ids") or [])
+        raw_ids = args.get("item_ids") or []
+        if not isinstance(raw_ids, list):
+            return False, {"error": "invalid_lock_request"}
+        item_ids: list[int] = []
+        for raw_id in raw_ids[:30]:
+            iid_val, iid_ok = _coerce_int(raw_id)
+            if not iid_ok or iid_val is None or iid_val <= 0:
+                return False, {"error": "invalid_item_id", "value": str(raw_id)[:32]}
+            item_ids.append(iid_val)
         if action not in ("claim", "release") or not item_ids:
             return False, {"error": "invalid_lock_request"}
         ds_by_item: dict[int, str] = {}
         if allowed_datasets:
             rows = (
-                await db.execute(select(DatasetItem.id, DatasetItem.dataset_id).where(DatasetItem.id.in_([int(i) for i in item_ids[:30]])))
+                await db.execute(
+                    select(DatasetItem.id, DatasetItem.dataset_id).where(
+                        DatasetItem.id.in_(sorted(set(item_ids)))
+                    )
+                )
             ).all()
             ds_by_item = {int(rid): str(did) for rid, did in rows}
         mcp_sid = f"mcp:{user.get('token_id') or login}"
         results: list[dict[str, Any]] = []
         ok_cnt = 0
-        for iid in item_ids[:30]:
-            iid_int = int(iid)
+        for iid_int in item_ids:
             if allowed_datasets and ds_by_item.get(iid_int) not in allowed_datasets:
                 results.append({"item_id": iid_int, "ok": False, "error": "dataset_not_allowed"})
                 continue
@@ -638,6 +673,20 @@ async def handle_mcp_jsonrpc(
                     is_error=True,
                 ),
             )
+        max_rank = tdef.get("max_rank")
+        if max_rank is not None and rank > int(max_rank):
+            return 200, _rpc_result(
+                req_id,
+                _tool_text(
+                    {
+                        "error": "tool_not_applicable_for_tier",
+                        "your_tier": user["tier_code"],
+                        "max_rank": int(max_rank),
+                        "hint": "This tool is only meaningful for lower tiers; your tier already has that capability.",
+                    },
+                    is_error=True,
+                ),
+            )
         req_scope = str(tdef.get("required_scope") or "telemetry:read")
         if req_scope not in eff_scopes:
             return 200, _rpc_result(
@@ -675,17 +724,41 @@ async def handle_mcp_jsonrpc(
                 eff_scopes=eff_scopes,
                 policy=policy,
             )
+        except _BadArgs as exc:
+            # Invalid argument type/range is a client error, not a server fault:
+            # answer with a proper JSON-RPC Invalid params error.
+            return 200, _rpc_error(req_id, -32602, f"Invalid params: {exc}")
         except Exception as exc:
-            ok, payload = False, {"error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+            # A failed statement leaves the session in an aborted transaction on
+            # PostgreSQL; without this rollback every subsequent query on the same
+            # session (the token stats + audit write below) raises PendingRollbackError.
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception("mcp tool=%s rollback failed", name)
+            # Never leak SQL / driver / host details to the caller: log the full
+            # exception server-side and return a generic, request-traceable error.
+            err_id = uuid.uuid4().hex[:12]
+            logger.exception("mcp tool=%s failed (ref=%s)", name, err_id)
+            ok, payload = False, {
+                "error": "internal_error",
+                "message": "The tool failed on the server. Reference this id when reporting: "
+                + err_id,
+                "ref": err_id,
+            }
         dur_ms = int((time.monotonic() - t0) * 1000)
 
         tok_id = str(user.get("token_id") or "")
         if tok_id:
-            tok_row = await db.get(McpToken, tok_id)
-            if tok_row is not None:
-                tok_row.call_count = int(tok_row.call_count or 0) + 1
-                tok_row.last_tool = name[:64]
-                tok_row.last_used_at = utcnow()
+            try:
+                tok_row = await db.get(McpToken, tok_id)
+                if tok_row is not None:
+                    tok_row.call_count = int(tok_row.call_count or 0) + 1
+                    tok_row.last_tool = name[:64]
+                    tok_row.last_used_at = utcnow()
+            except Exception:
+                logger.exception("mcp tool=%s token stats update failed", name)
+                await db.rollback()
 
         await record_audit(
             db,

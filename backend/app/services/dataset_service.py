@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import random
 import re
 import shutil
 import tempfile
 from typing import Any
+import uuid
 import yaml
 import zipfile
 
@@ -100,6 +102,95 @@ ALLOWED_META_KEYS = (
     "frame_kind",
     "lighting_hint",
 )
+
+
+# PostgreSQL allows at most 32767 bind parameters per statement, so large
+# `IN (...)` lists must be split into chunks.
+_IN_CHUNK = 500
+
+
+def _chunked(values: list[Any], size: int) -> list[list[Any]]:
+    if size <= 0:
+        size = 500
+    return [values[i : i + size] for i in range(0, len(values), size)]
+
+
+def _item_disk_paths(datasets_dir: Path | str, item: DatasetItem, ann_rows: list[Annotation]) -> list[Path]:
+    """Resolve every on-disk artifact owned by a dataset item (image + masks)."""
+    root = Path(datasets_dir)
+    out: list[Path] = []
+    img = safe_resolve_under(root, item.rel_image_path)
+    if img is not None:
+        out.append(img)
+    for ann in ann_rows:
+        if not ann.mask_rel_path:
+            continue
+        mpath = safe_resolve_under(root, ann.mask_rel_path)
+        if mpath is not None:
+            out.append(mpath)
+    return out
+
+
+async def _still_referenced(db: AsyncSession, datasets_dir: Path | str, paths: list[Path]) -> set[Path]:
+    """Subset of `paths` still referenced by another item/annotation row.
+
+    Guards against deleting a file that a surviving row points at (legacy data
+    may have two items sharing one image path).
+    """
+    root = Path(datasets_dir)
+    rel_to_path: dict[str, Path] = {}
+    for p in paths:
+        try:
+            rel_to_path[str(p.relative_to(root)).replace("\\", "/")] = p
+        except ValueError:
+            continue
+    if not rel_to_path:
+        return set()
+
+    keys = list(rel_to_path)
+    referenced: set[Path] = set()
+    for chunk in _chunked(keys, _IN_CHUNK):
+        item_rows = (
+            await db.execute(select(DatasetItem.rel_image_path).where(DatasetItem.rel_image_path.in_(chunk)))
+        ).scalars().all()
+        ann_rows = (
+            await db.execute(select(Annotation.mask_rel_path).where(Annotation.mask_rel_path.in_(chunk)))
+        ).scalars().all()
+        for rel in list(item_rows) + list(ann_rows):
+            p = rel_to_path.get(str(rel))
+            if p is not None:
+                referenced.add(p)
+    return referenced
+
+
+async def _annotations_by_item(db: AsyncSession, item_ids: list[int]) -> dict[int, list[Annotation]]:
+    """Load all annotations for the given items, grouped by item id."""
+    out: dict[int, list[Annotation]] = {}
+    if not item_ids:
+        return out
+    for chunk in _chunked(item_ids, _IN_CHUNK):
+        rows = (
+            await db.execute(select(Annotation).where(Annotation.item_id.in_(chunk)))
+        ).scalars().all()
+        for a in rows:
+            out.setdefault(int(a.item_id), []).append(a)
+    return out
+
+
+async def _unlink_paths(paths: list[Path]) -> int:
+    """Best-effort delete of disk artifacts; never raises."""
+    def _run() -> int:
+        removed = 0
+        for p in paths:
+            try:
+                if p.is_file():
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    return await asyncio.to_thread(_run)
 
 
 def _mask_token_for(rel_path: str) -> str:
@@ -322,6 +413,79 @@ async def query_samples(
     }
 
 
+def _phash_blocks(phash: str, blocks: int) -> list[str]:
+    """Split a 16-hex (64-bit) dHash into `blocks` disjoint slices."""
+    if blocks <= 0:
+        return [phash]
+    step = max(1, len(phash) // blocks)
+    out = [phash[i : i + step] for i in range(0, step * blocks, step)]
+    out[-1] = phash[step * (blocks - 1) :]
+    return out
+
+
+def _find_near_duplicate_groups(
+    records: list[tuple[int, str, str, dict[str, Any]]],
+    *,
+    max_hamming: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Near-duplicate dHash clustering via pigeonhole LSH bucketing.
+
+    `records` are plain `(sample_id, phash, sha256, serialized_sample)` tuples so
+    nothing ORM-bound crosses the thread boundary. Splitting the 64-bit dHash into
+    `max_hamming + 1` disjoint blocks guarantees that any pair within
+    `max_hamming` bits shares at least one block exactly, so only same-block pairs
+    are compared instead of the full O(N^2) matrix.
+    """
+    if not records or limit <= 0:
+        return []
+    h = max(0, min(16, int(max_hamming)))
+    n_blocks = h + 1
+
+    buckets: dict[tuple[int, str], list[int]] = defaultdict(list)
+    by_id: dict[int, tuple[int, str, str, dict[str, Any]]] = {}
+    keys_by_id: dict[int, list[tuple[int, str]]] = {}
+    for rec in records:
+        sid, ph, _sha, _payload = rec
+        by_id[sid] = rec
+        keys = [(bi, blk) for bi, blk in enumerate(_phash_blocks(ph, n_blocks))]
+        keys_by_id[sid] = keys
+        for key in keys:
+            buckets[key].append(sid)
+
+    clusters: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for rec in records:
+        sid, ph, sha, _payload = rec
+        if sid in seen_ids or not ph:
+            continue
+        candidate_ids: set[int] = set()
+        for key in keys_by_id[sid]:
+            for other_id in buckets.get(key, ()):
+                if other_id != sid and other_id not in seen_ids:
+                    candidate_ids.add(other_id)
+        if not candidate_ids:
+            continue
+        group = [rec]
+        for other_id in sorted(candidate_ids):
+            other = by_id[other_id]
+            if not other[1] or sha == other[2]:
+                continue
+            if hamming_distance_hex(ph, other[1]) <= h:
+                group.append(other)
+                seen_ids.add(other_id)
+        if len(group) > 1:
+            seen_ids.add(sid)
+            clusters.append({
+                "kind": "near_phash",
+                "anchor_phash": ph,
+                "samples": [g[3] for g in group],
+            })
+        if len(clusters) >= limit:
+            break
+    return clusters
+
+
 async def find_sample_duplicates(
     db: AsyncSession,
     *,
@@ -342,27 +506,16 @@ async def find_sample_duplicates(
         if len(grp) > 1
     ]
 
-    near_clusters: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
-    for i, a in enumerate(rows):
-        if a.id in seen_ids or not a.phash:
-            continue
-        grp = [a]
-        for b in rows[i + 1 :]:
-            if b.id in seen_ids or not b.phash or a.sha256 == b.sha256:
-                continue
-            if hamming_distance_hex(a.phash, b.phash) <= max_hamming:
-                grp.append(b)
-                seen_ids.add(b.id)
-        if len(grp) > 1:
-            seen_ids.add(a.id)
-            near_clusters.append({
-                "kind": "near_phash",
-                "anchor_phash": a.phash,
-                "samples": [_sample_dict(s) for s in grp],
-            })
-        if len(near_clusters) >= limit:
-            break
+    # The pairwise dHash comparison is pure CPU: keep it off the event loop.
+    # Serialize rows first so no ORM-bound object crosses the thread boundary.
+    near_records = [
+        (int(r.id), (r.phash or "").strip().lower(), r.sha256 or "", _sample_dict(r))
+        for r in rows
+        if len((r.phash or "").strip()) == 16
+    ]
+    near_clusters = await asyncio.to_thread(
+        _find_near_duplicate_groups, near_records, max_hamming=max_hamming, limit=limit
+    )
 
     return {
         "exact_duplicate_groups": exact_clusters[:limit],
@@ -486,6 +639,7 @@ async def promote_samples_to_dataset(
     split: str,
     actor: str,
     actor_tier: str,
+    source: str = "human",
 ) -> tuple[int, dict[str, Any]]:
     ds = await db.get(Dataset, dataset_id.strip())
     if ds is None:
@@ -508,8 +662,10 @@ async def promote_samples_to_dataset(
 
     promoted: list[dict[str, Any]] = []
     skipped = 0
+    used_names: set[str] = set()
     for s in samples:
-        if s.triage_status == "quarantine":
+        # Never promote discarded/quarantined samples into a training dataset.
+        if s.triage_status in ("quarantine", "discard"):
             skipped += 1
             continue
         if s.sha256 and s.sha256 in existing_shas:
@@ -519,20 +675,32 @@ async def promote_samples_to_dataset(
         if src_path is None or not src_path.is_file():
             skipped += 1
             continue
-        rel_img = f"{ds.id}/images/{split}/{src_path.name}"
+        # Two samples from different subdirectories can share a filename; namespace
+        # the on-disk name with the sample token so promotions never overwrite
+        # each other's image (and therefore never collide on item token either).
+        dst_name = src_path.name
+        rel_img = f"{ds.id}/images/{split}/{dst_name}"
         dst_path = safe_resolve_under(Path(settings.datasets_dir), rel_img)
         if dst_path is None:
             skipped += 1
             continue
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_path, dst_path)
+        if dst_name in used_names or await asyncio.to_thread(dst_path.exists):
+            dst_name = f"{src_path.stem}__{s.token}{src_path.suffix}"
+            rel_img = f"{ds.id}/images/{split}/{dst_name}"
+            dst_path = safe_resolve_under(Path(settings.datasets_dir), rel_img)
+            if dst_path is None:
+                skipped += 1
+                continue
+        used_names.add(dst_name)
+        await asyncio.to_thread(dst_path.parent.mkdir, parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.copy2, src_path, dst_path)
 
         item_tok = hashlib.sha256(rel_img.encode("utf-8")).hexdigest()[:22]
         item = DatasetItem(
             dataset_id=ds.id,
             sample_id=s.id,
             token=item_tok,
-            filename=src_path.name,
+            filename=dst_name,
             rel_image_path=rel_img,
             sha256=s.sha256,
             width=s.width,
@@ -546,9 +714,9 @@ async def promote_samples_to_dataset(
         if s.triage_status == "pending":
             s.triage_status = "keep"
             s.triage_by = actor
-            s.triage_source = "human"
+            s.triage_source = source
             s.triaged_at = utcnow()
-        promoted.append({"token": item_tok, "filename": src_path.name, "split": split})
+        promoted.append({"token": item_tok, "filename": dst_name, "split": split})
 
     await record_audit(
         db,
@@ -740,34 +908,58 @@ async def update_dataset_classes(
 
 async def list_datasets(db: AsyncSession) -> list[dict[str, Any]]:
     datasets = (await db.execute(select(Dataset).order_by(Dataset.id.asc()))).scalars().all()
-    out: list[dict[str, Any]] = []
-    for ds in datasets:
-        rows = (
-            await db.execute(
-                select(DatasetItem.status, func.count(DatasetItem.id))
-                .where(DatasetItem.dataset_id == ds.id)
-                .group_by(DatasetItem.status)
-            )
-        ).all()
-        counts = {st: int(cnt) for st, cnt in rows}
-        sp_rows = (
-            await db.execute(
-                select(DatasetItem.split, func.count(DatasetItem.id))
-                .where(DatasetItem.dataset_id == ds.id)
-                .group_by(DatasetItem.split)
-            )
-        ).all()
-        split_counts = {sp: int(cnt) for sp, cnt in sp_rows}
-        rel = (
-            await db.execute(
-                select(DatasetRelease)
-                .where(DatasetRelease.dataset_id == ds.id, DatasetRelease.status == "ready")
-                .order_by(desc(DatasetRelease.id))
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        out.append(_dataset_dict(ds, counts, rel, split_counts=split_counts))
-    return out
+    if not datasets:
+        return []
+
+    ds_ids = [ds.id for ds in datasets]
+    # Three batched queries total instead of 3 * N (one round-trip per dataset).
+    status_rows = (
+        await db.execute(
+            select(DatasetItem.dataset_id, DatasetItem.status, func.count(DatasetItem.id))
+            .where(DatasetItem.dataset_id.in_(ds_ids))
+            .group_by(DatasetItem.dataset_id, DatasetItem.status)
+        )
+    ).all()
+    counts_by_ds: dict[str, dict[str, int]] = {}
+    for did, st, cnt in status_rows:
+        counts_by_ds.setdefault(str(did), {})[str(st)] = int(cnt)
+
+    split_rows = (
+        await db.execute(
+            select(DatasetItem.dataset_id, DatasetItem.split, func.count(DatasetItem.id))
+            .where(DatasetItem.dataset_id.in_(ds_ids))
+            .group_by(DatasetItem.dataset_id, DatasetItem.split)
+        )
+    ).all()
+    splits_by_ds: dict[str, dict[str, int]] = {}
+    for did, sp, cnt in split_rows:
+        splits_by_ds.setdefault(str(did), {})[str(sp)] = int(cnt)
+
+    # Latest ready release per dataset: window function keeps this to one query.
+    rank_col = func.row_number().over(
+        partition_by=DatasetRelease.dataset_id, order_by=desc(DatasetRelease.id)
+    )
+    rel_sub = (
+        select(DatasetRelease.id.label("rel_id"), rank_col.label("rn"))
+        .where(DatasetRelease.dataset_id.in_(ds_ids), DatasetRelease.status == "ready")
+        .subquery()
+    )
+    rel_rows = (
+        await db.execute(
+            select(DatasetRelease).join(rel_sub, DatasetRelease.id == rel_sub.c.rel_id).where(rel_sub.c.rn == 1)
+        )
+    ).scalars().all()
+    latest_by_ds = {r.dataset_id: r for r in rel_rows}
+
+    return [
+        _dataset_dict(
+            ds,
+            counts_by_ds.get(ds.id, {}),
+            latest_by_ds.get(ds.id),
+            split_counts=splits_by_ds.get(ds.id, {}),
+        )
+        for ds in datasets
+    ]
 
 
 def _serialize_item_payload(item: DatasetItem, ann: Annotation | None) -> dict[str, Any]:
@@ -876,8 +1068,11 @@ async def query_dataset_items(
     ann_ids = {it.current_annotation_id for it in page_items if it.current_annotation_id}
     ann_map: dict[int, Annotation] = {}
     if ann_ids:
-        ann_rows = (await db.execute(select(Annotation).where(Annotation.id.in_(ann_ids)))).scalars().all()
-        ann_map = {a.id: a for a in ann_rows}
+        for chunk in _chunked(sorted(ann_ids), _IN_CHUNK):
+            ann_rows = (
+                await db.execute(select(Annotation).where(Annotation.id.in_(chunk)))
+            ).scalars().all()
+            ann_map.update({a.id: a for a in ann_rows})
     page = [
         _serialize_item_payload(it, ann_map.get(it.current_annotation_id) if it.current_annotation_id else None)
         for it in page_items
@@ -937,13 +1132,25 @@ async def _lock_item_row(db: AsyncSession, item_id: int) -> DatasetItem | None:
     return await db.get(DatasetItem, item_id)
 
 
+# Sources that are machine-generated. They share the human-in-the-loop guardrails
+# (never auto-approve, never overwrite a human-approved/in-review annotation) but
+# differ in lock requirements: MCP agents must hold the item lock, bulk
+# preannotation imports are an offline batch operation.
+MACHINE_ANNOTATION_SOURCES = frozenset({"ai_mcp", "preannotation"})
+
+
 def _check_lock_conflict(
     item: DatasetItem,
     now: datetime,
     actor: str,
     session_id: str = "",
 ) -> tuple[bool, bool]:
-    """Return (has_conflict, same_user_other_tab)."""
+    """Return (has_conflict, same_user_other_tab).
+
+    A missing/empty `client_session_id` must NOT be treated as "matches any
+    session" — that let a caller silently overwrite a lock held by the same
+    account in another tab (or by an MCP agent).
+    """
     active = bool(item.lock_owner and item.lock_expires_at and _as_utc(item.lock_expires_at) > now)
     if not active:
         return False, False
@@ -951,7 +1158,7 @@ def _check_lock_conflict(
     if item.lock_owner != actor_l:
         return True, False
     clean_sid = str(session_id or "").strip()[:64]
-    if item.lock_session_id and clean_sid and item.lock_session_id != clean_sid:
+    if item.lock_session_id and item.lock_session_id != clean_sid:
         return True, True
     return False, False
 
@@ -1136,7 +1343,7 @@ async def submit_annotation(
             "item": await _serialize_item(db, item),
         }
 
-    if source == "ai_mcp" and item.status in ("approved", "in_review") and not force_overwrite:
+    if source in MACHINE_ANNOTATION_SOURCES and item.status in ("approved", "in_review") and not force_overwrite:
         return 409, {
             "ok": False,
             "error": "human_annotation_protected",
@@ -1183,12 +1390,16 @@ async def submit_annotation(
 
     mask_rel = ""
     if ds.task_type == "seg":
-        stem = Path(item.filename).stem
-        mask_rel = f"{ds.id}/masks/{item.split}/{stem}_v{next_ver}.png"
+        # Namespaced by item token: two items whose filenames share a stem (e.g.
+        # from different source subdirectories) must not overwrite each other's
+        # mask file or mask_token.
+        mask_rel = f"{ds.id}/masks/{item.split}/{item.token or item.id}_v{next_ver}.png"
         mpath = safe_resolve_under(Path(settings.datasets_dir), mask_rel)
         if mpath is None:
             return 400, {"ok": False, "error": "invalid_mask_path"}
-        rasterize_polygons_to_mask(item.width or 1280, item.height or 720, clean_polys, mpath)
+        await asyncio.to_thread(
+            rasterize_polygons_to_mask, item.width or 1280, item.height or 720, clean_polys, mpath
+        )
 
     ann = Annotation(
         item_id=item.id,
@@ -1217,8 +1428,9 @@ async def submit_annotation(
         item.lock_session_id = ""
         item.lock_expires_at = None
 
-    # Critical human-in-the-loop guardrail: AI MCP submissions NEVER auto-approve.
-    if source == "ai_mcp":
+    # Critical human-in-the-loop guardrail: machine submissions (AI MCP / bulk
+    # preannotation) NEVER auto-approve.
+    if source in MACHINE_ANNOTATION_SOURCES:
         item.status = "ai_draft" if as_draft else "in_review"
     elif as_draft:
         item.status = "annotating"
@@ -1368,12 +1580,13 @@ async def rollback_annotation(
 
     mask_rel = ""
     if ds.task_type == "seg":
-        stem = Path(item.filename).stem
-        mask_rel = f"{ds.id}/masks/{item.split}/{stem}_v{next_ver}.png"
+        mask_rel = f"{ds.id}/masks/{item.split}/{item.token or item.id}_v{next_ver}.png"
         mpath = safe_resolve_under(Path(settings.datasets_dir), mask_rel)
         if mpath is None:
             return 400, {"ok": False, "error": "invalid_mask_path"}
-        rasterize_polygons_to_mask(item.width or 1280, item.height or 720, ann.polygons or [], mpath)
+        await asyncio.to_thread(
+            rasterize_polygons_to_mask, item.width or 1280, item.height or 720, ann.polygons or [], mpath
+        )
 
     new_ann = Annotation(
         item_id=item.id,
@@ -1446,6 +1659,7 @@ def _release_dict(rel_row: DatasetRelease, ds: Dataset | None = None) -> dict[st
 
 async def batch_update_dataset_items(
     db: AsyncSession,
+    settings: Settings | None = None,
     *,
     dataset_id: str,
     item_ids: list[int],
@@ -1468,17 +1682,23 @@ async def batch_update_dataset_items(
     if not clean_ids:
         return 400, {"ok": False, "error": "item_ids_required"}
 
-    rows = (
-        await db.execute(
-            select(DatasetItem).where(DatasetItem.dataset_id == ds.id, DatasetItem.id.in_(clean_ids))
-        )
-    ).scalars().all()
+    stmt = select(DatasetItem).where(DatasetItem.dataset_id == ds.id, DatasetItem.id.in_(clean_ids))
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        # Deterministic lock order (id ASC) prevents deadlocks between concurrent
+        # batch/auto-split/claim operations on overlapping items.
+        stmt = stmt.order_by(DatasetItem.id.asc()).with_for_update()
+    rows = (await db.execute(stmt)).scalars().all()
     if not rows:
         return 404, {"ok": False, "error": "no_matching_items"}
 
     now = utcnow()
     updated = 0
     skipped = 0
+    stale_files: list[Path] = []
+    ann_by_item: dict[int, list[Annotation]] = {}
+    if action == "delete":
+        ann_by_item = await _annotations_by_item(db, [it.id for it in rows])
     for it in rows:
         conflict, _ = _check_lock_conflict(it, now, actor, "")
         if conflict and not force:
@@ -1515,6 +1735,10 @@ async def batch_update_dataset_items(
             it.lock_expires_at = None
             updated += 1
         elif action == "delete":
+            # Collect the on-disk artifacts before the rows disappear; they are
+            # unlinked (off the event loop) once the DB delete has committed.
+            if settings is not None:
+                stale_files.extend(_item_disk_paths(settings.datasets_dir, it, ann_by_item.get(it.id, [])))
             it.current_annotation_id = None
             await db.flush()
             await db.execute(delete(Annotation).where(Annotation.item_id == it.id))
@@ -1531,6 +1755,13 @@ async def batch_update_dataset_items(
         detail={"requested": len(clean_ids), "updated": updated, "skipped": skipped, "split": split},
     )
     await db.commit()
+
+    if stale_files and settings is not None:
+        # Skip anything a surviving row still points at before unlinking.
+        keep = await _still_referenced(db, settings.datasets_dir, stale_files)
+        if keep:
+            stale_files = [p for p in stale_files if p not in keep]
+        await _unlink_paths(stale_files)
 
     all_rows = (await db.execute(select(DatasetItem).where(DatasetItem.dataset_id == ds.id))).scalars().all()
     return 200, {
@@ -1563,9 +1794,25 @@ async def auto_split_dataset(
     stmt = select(DatasetItem).where(DatasetItem.dataset_id == ds.id).order_by(DatasetItem.id.asc())
     if status_filter:
         stmt = stmt.where(DatasetItem.status == status_filter.strip())
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        # Lock rows in a deterministic order so a concurrent annotator can neither
+        # slip a submission in mid-rebalance nor deadlock with this transaction.
+        stmt = stmt.with_for_update()
     items = list((await db.execute(stmt)).scalars().all())
     if not items:
         return 400, {"ok": False, "error": "no_items_to_split"}
+
+    now = utcnow()
+    locked = [it for it in items if _check_lock_conflict(it, now, actor, "")[0]]
+    if locked:
+        return 409, {
+            "ok": False,
+            "error": "items_locked",
+            "locked_item_ids": [it.id for it in locked[:20]],
+            "locked_count": len(locked),
+            "hint": "Release the annotation locks (or force-unlock as Owner) before auto-splitting.",
+        }
 
     rng = random.Random(int(seed))
     rng.shuffle(items)
@@ -1640,11 +1887,17 @@ async def _collect_dataset_archive(
     ann_ids = [it.current_annotation_id for it in export_items if it.current_annotation_id]
     ann_map: dict[int, Annotation] = {}
     if ann_ids:
-        ann_rows = (await db.execute(select(Annotation).where(Annotation.id.in_(ann_ids)))).scalars().all()
-        ann_map = {a.id: a for a in ann_rows}
+        # Chunked: a large dataset would otherwise exceed PostgreSQL's 32767
+        # bind-parameter limit for a single `IN (...)`.
+        for chunk in _chunked(sorted(set(ann_ids)), _IN_CHUNK):
+            ann_rows = (
+                await db.execute(select(Annotation).where(Annotation.id.in_(chunk)))
+            ).scalars().all()
+            ann_map.update({a.id: a for a in ann_rows})
 
     entries: list[dict[str, Any]] = []
     ds_root = Path(settings.datasets_dir)
+    used_names: dict[str, set[str]] = {}
     for it in export_items:
         img_path = safe_resolve_under(ds_root, it.rel_image_path)
         if fmt != "labels_only" and (img_path is None or not img_path.is_file()):
@@ -1655,10 +1908,20 @@ async def _collect_dataset_archive(
             mpath = safe_resolve_under(ds_root, ann.mask_rel_path)
             if mpath is not None and mpath.is_file():
                 mask_path = mpath
+        # Archive member names must be unique per split: two items can share a
+        # filename (and therefore a stem for labels/masks) otherwise the later
+        # write silently overwrites the earlier one inside the ZIP.
+        split_used = used_names.setdefault(it.split, set())
+        arc_name = it.filename
+        if arc_name in split_used:
+            stem_p = Path(it.filename)
+            arc_name = f"{stem_p.stem}__{it.token or it.id}{stem_p.suffix}"
+        split_used.add(arc_name)
         entries.append(
             {
                 "id": it.id,
                 "filename": it.filename,
+                "arc_name": arc_name,
                 "split": it.split,
                 "status": it.status,
                 "width": int(it.width or 1280),
@@ -1707,10 +1970,11 @@ def _write_dataset_archive_to_zip_sync(
     for it in entries:
         split_counts[it["split"]] += 1
         img_path = it["image_path"]
+        arc_name = it.get("arc_name") or it["filename"]
         if fmt != "labels_only" and img_path is not None:
-            zf.write(img_path, arcname=f"images/{it['split']}/{it['filename']}")
+            zf.write(img_path, arcname=f"images/{it['split']}/{arc_name}")
 
-        stem = Path(it["filename"]).stem
+        stem = Path(arc_name).stem
         iw = it["width"]
         ih = it["height"]
         boxes = it["boxes"]
@@ -1718,7 +1982,7 @@ def _write_dataset_archive_to_zip_sync(
         ann_count = len(boxes) if task_type == "yolo" else len(polys)
         summary_writer.writerow([
             it["id"],
-            it["filename"],
+            arc_name,
             it["split"],
             it["status"],
             iw,
@@ -1735,7 +1999,7 @@ def _write_dataset_archive_to_zip_sync(
             )
             sp_coco["images"].append({
                 "id": it["id"],
-                "file_name": f"images/{it['split']}/{it['filename']}",
+                "file_name": f"images/{it['split']}/{arc_name}",
                 "width": iw,
                 "height": ih,
             })
@@ -1895,22 +2159,32 @@ async def build_dataset_release(
         return 400, {"ok": False, "error": "invalid_archive_path"}
     await asyncio.to_thread(zip_path.parent.mkdir, parents=True, exist_ok=True)
 
-    total_cnt, split_counts = await _write_dataset_archive_file(
-        db,
-        settings,
-        ds,
-        zip_path,
-        version_tag=vtag,
-        export_format=export_format,
-        include_statuses=include_statuses or ["approved"],
-        splits=splits,
-    )
+    # Build into a sibling temp file and publish with an atomic os.replace so a
+    # concurrent reader (or a second concurrent release build) never observes a
+    # half-written ZIP at the final path.
+    tmp_path = zip_path.parent / f".{zip_filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        total_cnt, split_counts = await _write_dataset_archive_file(
+            db,
+            settings,
+            ds,
+            tmp_path,
+            version_tag=vtag,
+            export_format=export_format,
+            include_statuses=include_statuses or ["approved"],
+            splits=splits,
+        )
 
-    if total_cnt == 0:
-        await asyncio.to_thread(zip_path.unlink, missing_ok=True)
-        return 400, {"ok": False, "error": "no_matching_items_for_export"}
+        if total_cnt == 0:
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+            return 400, {"ok": False, "error": "no_matching_items_for_export"}
 
-    zsha, zsize = await asyncio.to_thread(_sha256_file_and_size, zip_path)
+        zsha, zsize = await asyncio.to_thread(_sha256_file_and_size, tmp_path)
+        await asyncio.to_thread(os.replace, tmp_path, zip_path)
+    except BaseException:
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+        raise
+
     rel_row = DatasetRelease(
         dataset_id=ds.id,
         version_tag=vtag,

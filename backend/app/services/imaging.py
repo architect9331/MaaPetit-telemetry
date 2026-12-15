@@ -10,6 +10,11 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
+# Decompression-bomb guard: refuse absurdly large decoded images (~40 MP) instead
+# of relying on Pillow's ~178 MP default.
+MAX_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
 
 def inspect_image_and_phash(path: Path) -> tuple[int, int, str, str]:
     """Return (width, height, sha256_hex, dhash_16hex)."""
@@ -126,8 +131,16 @@ def rasterize_polygons_to_mask(
             draw.polygon(pts, fill=cls_id)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    mask.save(tmp_path, format="PNG")
-    os.replace(tmp_path, out_path)
+    try:
+        mask.save(tmp_path, format="PNG")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        # Never leave a half-written temp mask behind on failure.
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def format_yolo_txt(boxes: list[dict[str, Any]]) -> str:

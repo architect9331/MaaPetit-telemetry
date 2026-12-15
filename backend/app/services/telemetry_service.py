@@ -9,11 +9,11 @@ from pathlib import Path
 import re
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.security import hmac_anon_client, sha256_hex
+from app.core.security import hmac_anon_client, sanitize_error_text, sha256_hex
 from app.db.base import utcnow
 from app.db.models import OfficialRelease, TelemetryEvent, TelemetryIngestCheckpoint
 from app.services.github_service import normalize_version
@@ -190,6 +190,98 @@ def _parse_ts(raw_ts: str, fallback_day: str) -> tuple[datetime, str]:
     return now, now.strftime("%Y-%m-%d")
 
 
+# Rows / hashes per statement: keeps `IN (...)` and multi-row INSERT far below
+# PostgreSQL's 32767 bind-parameter ceiling.
+_INGEST_CHUNK = 500
+
+
+def _is_pg(db: AsyncSession) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
+def _line_is_complete(raw: bytes, line: str) -> bool:
+    """True when a line can be safely consumed and the offset advanced past it.
+
+    A trailing fragment without `\\n` is still being flushed by the writer. It is
+    only accepted if it already parses as a complete JSON record (an append-only
+    JSONL writer never splits a record across a `\\n`); otherwise the offset is
+    left where it is so the next pass re-reads the whole record. Advancing past a
+    partial line would both drop the event and corrupt the following parse.
+    """
+    if raw.endswith(b"\n") or not line:
+        return True
+    try:
+        json.loads(line)
+        return True
+    except Exception:
+        return False
+
+
+async def _load_locked_checkpoint(db: AsyncSession, filename: str) -> tuple[TelemetryIngestCheckpoint, bool]:
+    """Fetch (creating if needed) the ingest checkpoint with a row lock on PG.
+
+    Returns `(checkpoint, existed)`. Locking the checkpoint prevents two
+    concurrent ingest passes from reading the same byte range and racing to
+    insert identical events.
+    """
+    stmt = select(TelemetryIngestCheckpoint).where(TelemetryIngestCheckpoint.filename == filename)
+    if _is_pg(db):
+        stmt = stmt.with_for_update()
+    cp = (await db.execute(stmt)).scalar_one_or_none()
+    if cp is not None:
+        return cp, True
+
+    # No row yet: create the placeholder first so the lock can be taken on it.
+    db.add(
+        TelemetryIngestCheckpoint(
+            filename=filename, byte_offset=0, line_count=0, updated_at=utcnow()
+        )
+    )
+    try:
+        await db.commit()
+    except Exception:
+        # Another ingester created it concurrently — its row wins.
+        await db.rollback()
+    stmt = select(TelemetryIngestCheckpoint).where(TelemetryIngestCheckpoint.filename == filename)
+    if _is_pg(db):
+        stmt = stmt.with_for_update()
+    cp = (await db.execute(stmt)).scalar_one_or_none()
+    return cp, False  # type: ignore[return-value]
+
+
+async def _existing_event_hashes(db: AsyncSession, hashes: list[str]) -> set[str]:
+    """Resolve which event hashes are already stored, in batched IN(...) queries."""
+    found: set[str] = set()
+    for i in range(0, len(hashes), _INGEST_CHUNK):
+        chunk = hashes[i : i + _INGEST_CHUNK]
+        rows = (
+            await db.execute(select(TelemetryEvent.event_hash).where(TelemetryEvent.event_hash.in_(chunk)))
+        ).scalars().all()
+        found.update(rows)
+    return found
+
+
+async def _bulk_insert_events(db: AsyncSession, rows: list[dict[str, Any]]) -> None:
+    """Insert events in chunks, ignoring conflicts so concurrent ingesters cannot clash."""
+    if not rows:
+        return
+    bind = db.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    for i in range(0, len(rows), _INGEST_CHUNK):
+        chunk = rows[i : i + _INGEST_CHUNK]
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+        else:
+            db.add_all([TelemetryEvent(**r) for r in chunk])
+            continue
+        await db.execute(
+            dialect_insert(TelemetryEvent).values(chunk).on_conflict_do_nothing(index_elements=["event_hash"])
+        )
+
+
 async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str, Any]:
     """Incrementally ingest `telemetry_dir/*.jsonl` into `telemetry_events` using byte checkpoints."""
     tdir = Path(settings.telemetry_dir)
@@ -208,28 +300,38 @@ async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str
             file_size = p.stat().st_size
         except OSError:
             continue
-        cp = await db.get(TelemetryIngestCheckpoint, p.name)
-        offset = cp.byte_offset if cp else 0
+        cp, _existed = await _load_locked_checkpoint(db, p.name)
+        if cp is None:
+            continue
+        offset = int(cp.byte_offset or 0)
         if file_size < offset:
             # File truncated/rotated
             offset = 0
         if file_size == offset:
+            await db.commit()
             continue
 
         fallback_day = _fmt_day_from_stem(p.stem)
         new_lines = 0
         new_offset = offset
-        batch: list[TelemetryEvent] = []
+        # (event_hash, event row kwargs) for every complete, non-duplicate line.
+        pending: list[tuple[str, dict[str, Any]]] = []
         with p.open("rb") as fh:
             fh.seek(offset)
             while True:
                 raw_bytes = fh.readline()
                 if not raw_bytes:
                     break
-                new_offset = fh.tell()
                 line = raw_bytes.decode("utf-8", errors="replace").strip()
                 if not line:
+                    # Blank line: safe to consume, nothing to parse.
+                    new_offset = fh.tell()
                     continue
+                if not _line_is_complete(raw_bytes, line):
+                    # Partial trailing line — stop here and keep the offset so the
+                    # next pass re-reads the whole record.
+                    break
+                new_offset = fh.tell()
                 new_lines += 1
                 try:
                     rec = json.loads(line)
@@ -251,13 +353,6 @@ async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str
                 if ehash in existing_hashes_cache:
                     skipped += 1
                     continue
-                exists = (
-                    await db.execute(select(TelemetryEvent.id).where(TelemetryEvent.event_hash == ehash))
-                ).scalar_one_or_none()
-                if exists is not None:
-                    existing_hashes_cache.add(ehash)
-                    skipped += 1
-                    continue
 
                 dt, day_bucket = _parse_ts(str(rec.get("ts") or ""), fallback_day)
                 raw_client = str(rec.get("client") or "").strip()
@@ -270,38 +365,34 @@ async def ingest_telemetry_dir(db: AsyncSession, settings: Settings) -> dict[str
                 stop_reason = str(metrics.get("stop_reason") or data.get("stop_reason") or "")[:80]
 
                 existing_hashes_cache.add(ehash)
-                batch.append(
-                    TelemetryEvent(
-                        event_hash=ehash,
-                        ts=dt,
-                        day_bucket=day_bucket,
-                        kind=kind[:40],
-                        version=version[:80],
-                        client_anon_hash=client_anon,
-                        action=aname[:120],
-                        outcome=outcome[:32],
-                        duration_s=dur_s,
-                        stop_reason=stop_reason,
-                        data=data,
-                    )
-                )
-                inserted += 1
+                pending.append((
+                    ehash,
+                    {
+                        "event_hash": ehash,
+                        "ts": dt,
+                        "day_bucket": day_bucket,
+                        "kind": kind[:40],
+                        "version": version[:80],
+                        "client_anon_hash": client_anon,
+                        "action": aname[:120],
+                        "outcome": outcome[:32],
+                        "duration_s": dur_s,
+                        "stop_reason": stop_reason,
+                        "data": data,
+                    },
+                ))
 
-        if batch:
-            db.add_all(batch)
-        if cp is None:
-            db.add(
-                TelemetryIngestCheckpoint(
-                    filename=p.name,
-                    byte_offset=new_offset,
-                    line_count=new_lines,
-                    updated_at=utcnow(),
-                )
-            )
-        else:
-            cp.byte_offset = new_offset
-            cp.line_count = cp.line_count + new_lines
-            cp.updated_at = utcnow()
+        # Deduplicate against the DB in batches instead of one SELECT per line.
+        if pending:
+            known = await _existing_event_hashes(db, [eh for eh, _ in pending])
+            rows = [row for eh, row in pending if eh not in known]
+            skipped += len(pending) - len(rows)
+            await _bulk_insert_events(db, rows)
+            inserted += len(rows)
+
+        cp.byte_offset = new_offset
+        cp.line_count = int(cp.line_count or 0) + new_lines
+        cp.updated_at = utcnow()
         await db.commit()
 
     return {
@@ -502,6 +593,15 @@ def filter_dashboard_for_tier(payload: dict[str, Any], tier_rank: int) -> dict[s
     return out
 
 
+async def _load_official_versions(db: AsyncSession) -> set[str]:
+    """Lower-cased set of officially released version strings."""
+    return {
+        normalize_version(r).lower()
+        for r in (await db.execute(select(OfficialRelease.version))).scalars().all()
+        if r
+    }
+
+
 async def _load_window_events(
     db: AsyncSession,
     days: int,
@@ -527,11 +627,7 @@ async def _load_window_events(
         )
     ).scalars().all()
 
-    official = {
-        r.lower()
-        for r in (await db.execute(select(OfficialRelease.version))).scalars().all()
-    }
-    return all_days, list(events), official
+    return all_days, list(events), await _load_official_versions(db)
 
 
 async def get_dashboard(
@@ -540,11 +636,17 @@ async def get_dashboard(
     days: int = 7,
     version: str = "",
     include_unreleased: bool = False,
+    _preloaded: tuple[list[str], list[TelemetryEvent], set[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     days = max(1, min(30, int(days)))
     ver_filter = str(version or "").strip()
-    catalog = await load_effective_catalog(db)
-    all_days, raw_events, official_versions = await _load_window_events(db, days)
+    if _preloaded is not None:
+        # Reuse an already-loaded window (see get_release_diff) instead of hitting
+        # the database and re-deserializing every event a second/third time.
+        all_days, raw_events, official_versions, catalog = _preloaded
+    else:
+        catalog = await load_effective_catalog(db)
+        all_days, raw_events, official_versions = await _load_window_events(db, days)
 
     filtered_unreleased_events = 0
     if not include_unreleased and official_versions:
@@ -1286,7 +1388,20 @@ async def get_release_diff(
     target_version: str = "",
     include_unreleased: bool = False,
 ) -> dict[str, Any]:
-    all_dash = await get_dashboard(db, days=days, version="", include_unreleased=include_unreleased)
+    days = max(1, min(30, int(days)))
+    # Load the 30-day window once and reuse it for all three dashboards; the
+    # previous implementation re-queried and re-deserialized every event 3x.
+    catalog = await load_effective_catalog(db)
+    window = await _load_window_events(db, days)
+    preloaded = (window[0], window[1], window[2], catalog)
+
+    all_dash = await get_dashboard(
+        db,
+        days=days,
+        version="",
+        include_unreleased=include_unreleased,
+        _preloaded=preloaded,
+    )
     versions = [v["version"] for v in all_dash.get("versions", []) if v.get("events", 0) >= 5]
     if not target_version and len(versions) >= 1:
         target_version = versions[0]
@@ -1301,8 +1416,20 @@ async def get_release_diff(
             "target_version": target_version,
         }
 
-    base_d = await get_dashboard(db, days=days, version=base_version, include_unreleased=include_unreleased)
-    targ_d = await get_dashboard(db, days=days, version=target_version, include_unreleased=include_unreleased)
+    base_d = await get_dashboard(
+        db,
+        days=days,
+        version=base_version,
+        include_unreleased=include_unreleased,
+        _preloaded=preloaded,
+    )
+    targ_d = await get_dashboard(
+        db,
+        days=days,
+        version=target_version,
+        include_unreleased=include_unreleased,
+        _preloaded=preloaded,
+    )
 
     def _delta(a: float | None, b: float | None, digits: int = 4) -> float | None:
         if a is None or b is None:
@@ -1312,7 +1439,6 @@ async def get_release_diff(
     b_ov, t_ov = base_d["overview"], targ_d["overview"]
     b_feats = {f["action"]: f for f in base_d["features"]}
     t_feats = {f["action"]: f for f in targ_d["features"]}
-    catalog = await load_effective_catalog(db)
 
     feat_diffs = []
     for act in sorted(set(b_feats.keys()) | set(t_feats.keys())):
@@ -1401,29 +1527,74 @@ async def get_recent_failures(
 
     catalog = await load_effective_catalog(db)
     stop_labels = catalog.get("stop_reasons") if isinstance(catalog.get("stop_reasons"), dict) else {}
-    all_days, events, official = await _load_window_events(db, days)
+
+    window_days = sorted(
+        (
+            await db.execute(
+                select(TelemetryEvent.day_bucket)
+                .distinct()
+                .order_by(desc(TelemetryEvent.day_bucket))
+                .limit(days)
+            )
+        ).scalars().all()
+    )
+    if not window_days:
+        return {"ok": True, "days": days, "total_shown": 0, "actions": [], "items": []}
+
+    official = await _load_official_versions(db)
+
+    # Filtering is pushed down to SQL: previously the whole 30-day window was
+    # deserialized into Python (every event + JSON payload) just to keep a
+    # handful of failure rows.
+    base_conds = [
+        TelemetryEvent.day_bucket.in_(window_days),
+        TelemetryEvent.kind == "task_summary",
+        TelemetryEvent.outcome.in_(sorted(wanted_outcomes)),
+    ]
+    if ver_filter:
+        base_conds.append(TelemetryEvent.version == ver_filter)
+    if not include_unreleased and official:
+        variants: set[str] = set()
+        for v in official:
+            bare = normalize_version(v).lower()
+            variants.add(bare)
+            variants.add(f"v{bare}")
+        base_conds.append(func.lower(TelemetryEvent.version).in_(sorted(variants)))
+
+    facet_rows = (
+        await db.execute(
+            select(TelemetryEvent.action, func.count(TelemetryEvent.id))
+            .where(*base_conds)
+            .group_by(TelemetryEvent.action)
+        )
+    ).all()
+    action_counts: dict[str, int] = defaultdict(int)
+    for act_name, cnt in facet_rows:
+        action_counts[str(act_name or "unknown")] += int(cnt)
+
+    item_conds = list(base_conds)
+    if act_filter:
+        item_conds.append(TelemetryEvent.action == act_filter)
+    rows = (
+        await db.execute(
+            select(TelemetryEvent)
+            .where(*item_conds)
+            .order_by(TelemetryEvent.ts.desc(), TelemetryEvent.id.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
 
     items: list[dict[str, Any]] = []
-    action_counts: dict[str, int] = defaultdict(int)
-    for ev in reversed(events):
-        if ev.kind != "task_summary":
-            continue
-        if not include_unreleased and official and normalize_version(ev.version).lower() not in official:
-            continue
-        if ver_filter and ev.version != ver_filter:
-            continue
-        if ev.outcome not in wanted_outcomes:
-            continue
+    for ev in rows:
         aname = ev.action or "unknown"
-        action_counts[aname] += 1
-        if act_filter and aname != act_filter:
-            continue
-        if len(items) >= limit:
-            continue
         d = ev.data if isinstance(ev.data, dict) else {}
         m = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
         sr = ev.stop_reason or str(m.get("stop_reason") or d.get("stop_reason") or "").strip()
-        err_msg = str(d.get("error") or d.get("error_type") or m.get("error") or "").strip()[:200]
+        # Error strings originate from client logs: always sanitize before
+        # returning them (paths, e-mails, IPs, UIDs).
+        err_msg = sanitize_error_text(
+            str(d.get("error") or d.get("error_type") or m.get("error") or "").strip(), 200
+        )
         compact_metrics: dict[str, Any] = {}
         for mk, mv in list(m.items())[:12]:
             if isinstance(mv, (int, float, bool)) or (isinstance(mv, str) and len(mv) <= 48):

@@ -14,7 +14,7 @@ from starlette.background import BackgroundTask
 
 from app.core.config import Settings, get_settings
 from app.core.security import safe_resolve_under
-from app.db.models import Dataset, DatasetRelease
+from app.db.models import Dataset, DatasetItem, DatasetRelease
 from app.db.session import get_db
 from app.services.auth_service import record_audit, require_permission
 from app.services.dataset_service import (
@@ -258,9 +258,11 @@ async def api_dataset_items_batch(
     body: BatchItemsBody,
     user: dict[str, Any] = Depends(require_permission("dataset_manage")),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
     code, payload = await batch_update_dataset_items(
         db,
+        settings,
         dataset_id=dataset_id,
         item_ids=body.item_ids,
         action=body.action,
@@ -473,21 +475,54 @@ async def api_import_preannotations(
     ds = await db.get(Dataset, dataset_id.strip())
     if ds is None:
         return JSONResponse(status_code=404, content={"ok": False, "error": "dataset_not_found"})
+
+    # Every entry must belong to the dataset named in the path — otherwise this
+    # endpoint would let a caller write annotations into any other dataset (IDOR).
+    requested_ids = sorted({int(e.item_id) for e in body.items if int(e.item_id) > 0})
+    owned_ids: set[int] = set()
+    if requested_ids:
+        rows = (
+            await db.execute(
+                select(DatasetItem.id).where(
+                    DatasetItem.dataset_id == ds.id,
+                    DatasetItem.id.in_(requested_ids),
+                )
+            )
+        ).all()
+        owned_ids = {int(r[0]) for r in rows}
+    foreign_ids = [i for i in requested_ids if i not in owned_ids]
+    if foreign_ids:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "ok": False,
+                "error": "item_not_in_dataset",
+                "dataset_id": ds.id,
+                "item_ids": foreign_ids[:50],
+            },
+        )
+
     saved = 0
     errors: list[dict[str, Any]] = []
     for entry in body.items:
+        # Bulk preannotation import is an offline batch path, so it uses its own
+        # `preannotation` source instead of `ai_mcp` (which requires an actively
+        # held per-item lock and would therefore always fail with lock_required).
+        # The human-in-the-loop guardrails (never auto-approve, never overwrite a
+        # human-approved/in-review item) still apply to this source.
         code, res = await submit_annotation(
             db,
             settings,
             item_id=entry.item_id,
             actor=user["login"],
             actor_tier=user["tier"],
-            source="ai_mcp",
+            source="preannotation",
             boxes=entry.boxes,
             polygons=entry.polygons,
             model_hint=entry.model_hint,
             confidence=entry.confidence,
             as_draft=True,
+            auto_approve=False,
         )
         if code == 200:
             saved += 1
