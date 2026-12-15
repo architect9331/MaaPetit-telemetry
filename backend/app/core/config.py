@@ -9,8 +9,9 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,7 @@ class Settings(BaseSettings):
     public_origin: str = "http://127.0.0.1:19426"
     database_url: str = "postgresql+asyncpg://maapetit:maapetit@127.0.0.1:5432/maapetit_telemetry"
     repo: str = "architect9331/MaaPetit"
-    owner_logins: list[str] = Field(default_factory=lambda: ["architect9331"])
+    owner_logins: list[str] = Field(default_factory=list)
     extra_allowed_logins: list[str] = Field(default_factory=list)
 
     session_secret: str = ""
@@ -71,12 +72,15 @@ class Settings(BaseSettings):
     glitchtip: GlitchTipConfig = Field(default_factory=GlitchTipConfig)
 
     dev_bypass_login: str = ""
-    dev_bypass_tier: str = "owner"
+    dev_bypass_tier: str = "contributor"
     enable_network_sync: bool = True
-    auto_grant_repo_developers: bool = True
+    # Fail closed by default: repo developers are no longer auto-onboarded on
+    # first login. An Owner must opt in via Settings or the
+    # /api/admin/access `update_repo_policy` action.
+    auto_grant_repo_developers: bool = False
     repo_core_min_contributions: int = 15
     annotation_lock_ttl_seconds: int = 180
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:5178", "http://localhost:5178"])
+    cors_origins: list[str] = Field(default_factory=list)
 
     @property
     def normalized_owners(self) -> set[str]:
@@ -85,6 +89,25 @@ class Settings(BaseSettings):
     @property
     def normalized_origin(self) -> str:
         return self.public_origin.rstrip("/")
+
+    @property
+    def is_local_origin(self) -> bool:
+        host = (urlsplit(self.normalized_origin).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "testserver")
+
+    @field_validator("github_relay_url")
+    @classmethod
+    def _validate_relay_url(cls, value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        if parts.scheme == "https":
+            return raw
+        if parts.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+            return raw
+        raise ValueError("github_relay_url must use https:// (http:// is only allowed for localhost)")
 
     @model_validator(mode="after")
     def _ensure_session_secret(self) -> "Settings":
@@ -106,6 +129,12 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 file_data = raw
+        else:
+            logger.warning(
+                "CONFIG_PATH points to a missing file (%s); falling back to built-in defaults "
+                "and MP_* environment overrides.",
+                p,
+            )
 
     # Explicit MP_* environment variables win over JSON file values.
     env_overrides = Settings()

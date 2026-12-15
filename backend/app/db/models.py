@@ -65,6 +65,9 @@ class AccessRoster(Base):
     __tablename__ = "access_roster"
 
     login: Mapped[str] = mapped_column(String(80), primary_key=True)
+    # Immutable GitHub identity. NULL only for historical rows created before v3.1;
+    # such rows fall back to login matching during the migration window.
+    github_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     tier: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     note: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     added_by: Mapped[str] = mapped_column(String(80), default="", nullable=False)
@@ -76,6 +79,8 @@ class BlockedUser(Base):
     __tablename__ = "blocked_users"
 
     login: Mapped[str] = mapped_column(String(80), primary_key=True)
+    # Immutable GitHub identity so a rename cannot bypass a block.
+    github_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     reason: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     blocked_by: Mapped[str] = mapped_column(String(80), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -88,10 +93,15 @@ class McpToken(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     prefix: Mapped[str] = mapped_column(String(32), nullable=False)
     login: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    github_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     label: Mapped[str] = mapped_column(String(80), default="Coding Agent", nullable=False)
     scopes: Mapped[list[str]] = mapped_column(JSONBType, default=lambda: ["telemetry:read"], nullable=False)
     allowed_datasets: Mapped[list[str]] = mapped_column(JSONBType, default=list, nullable=False)
     is_disabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Set when an Owner/administrator disables the token; the token owner may not clear it.
+    disabled_by_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Set when an administrator narrows scopes / allowed_datasets; the owner may not widen again.
+    admin_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     call_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_tool: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -105,6 +115,7 @@ class AccessRequest(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     login: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    github_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     current_tier: Mapped[str] = mapped_column(String(32), nullable=False)
     requested_tier: Mapped[str] = mapped_column(String(32), nullable=False)
     reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -214,7 +225,9 @@ class DatasetItem(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False, index=True)
-    sample_id: Mapped[int | None] = mapped_column(ForeignKey("raw_samples.id", ondelete="SET NULL"), nullable=True)
+    sample_id: Mapped[int | None] = mapped_column(
+        ForeignKey("raw_samples.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     token: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     rel_image_path: Mapped[str] = mapped_column(String(512), nullable=False)
@@ -223,7 +236,7 @@ class DatasetItem(Base):
     height: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     split: Mapped[str] = mapped_column(String(32), default="train", nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
-    lock_owner: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    lock_owner: Mapped[str] = mapped_column(String(80), default="", nullable=False, index=True)
     lock_session_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     lock_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     current_annotation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)

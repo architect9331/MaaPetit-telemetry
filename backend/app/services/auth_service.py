@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 import secrets
 import time
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,7 +23,13 @@ from app.core.rbac import (
     tier_meta,
     tier_rank,
 )
-from app.core.security import sha256_hex, sign_token, verify_token
+from app.core.security import (
+    PURPOSE_DOWNLOAD,
+    PURPOSE_SESSION,
+    sha256_hex,
+    sign_token,
+    verify_token,
+)
 from app.db.base import utcnow
 from app.db.models import (
     AccessRequest,
@@ -37,6 +44,8 @@ from app.db.models import (
 from app.db.session import get_db
 from app.mcp.tools import normalize_requested_scopes
 from app.services.github_service import GitHubService
+
+logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "mp_telemetry_session"
 STATE_COOKIE = "mp_telemetry_oauth_state"
@@ -76,19 +85,133 @@ async def record_audit(
     return row
 
 
-async def resolve_user_access(db: AsyncSession, settings: Settings, login: str) -> tuple[bool, str]:
+async def _identity_for_login(db: AsyncSession, login: str, github_id: int | None = None) -> int | None:
+    """Resolve the immutable GitHub numeric id for a login (or pass through an explicit id)."""
+    if github_id is not None:
+        return int(github_id)
+    norm = str(login or "").strip().lower()
+    if not norm:
+        return None
+    row = (
+        await db.execute(select(User.github_id).where(User.login == norm))
+    ).scalar_one_or_none()
+    return int(row) if row is not None else None
+
+
+async def _find_identity_row(
+    db: AsyncSession,
+    model: type[Any],
+    login: str,
+    github_id: int | None,
+) -> Any | None:
+    """Look up an RBAC ledger row by immutable github_id, falling back to login.
+
+    The login fallback only applies to legacy rows whose `github_id` is still NULL;
+    a row that is already bound to a *different* github_id is never matched, so
+    re-registering a renamed member's old login cannot inherit their row.
+    """
+    norm = str(login or "").strip().lower()
+    if github_id is not None:
+        row = (
+            await db.execute(select(model).where(model.github_id == int(github_id)))
+        ).scalar_one_or_none()
+        if row is not None:
+            return row
+        row = await db.get(model, norm)
+        if row is None:
+            return None
+        stored = getattr(row, "github_id", None)
+        if stored is not None and int(stored) != int(github_id):
+            return None
+        return row
+    # Identity unknown (no GitHub session/token id available): only a legacy row that
+    # was never bound to an identity may be matched by login. A row pinned to a real
+    # github_id is off-limits, otherwise squatting a renamed member's login would
+    # inherit their tier/block.
+    row = await db.get(model, norm)
+    if row is None:
+        return None
+    if getattr(row, "github_id", None) is not None:
+        return None
+    return row
+
+
+def _identity_owned_by(row: Any, login: str, github_id: int | None) -> bool:
+    """True when `row` (token/request/roster entry) belongs to this identity.
+
+    A row pinned to a *different* github_id never matches, so a recycled login
+    string cannot inherit another account's tokens or pending requests.
+    """
+    norm = str(login or "").strip().lower()
+    row_gh_id = getattr(row, "github_id", None)
+    if github_id is not None and row_gh_id is not None:
+        return int(row_gh_id) == int(github_id)
+    return str(getattr(row, "login", "") or "").strip().lower() == norm
+
+
+def _token_owner_filter(login: str, github_id: int | None) -> Any:
+    """SQL filter selecting every token owned by an identity (legacy rows included)."""
+    norm = str(login or "").strip().lower()
+    if github_id is None:
+        return McpToken.login == norm
+    return or_(
+        McpToken.github_id == int(github_id),
+        and_(McpToken.github_id.is_(None), McpToken.login == norm),
+    )
+
+
+async def sync_identity_columns(db: AsyncSession, login: str, github_id: int | None) -> None:
+    """Bind immutable github_id onto legacy (NULL) ledger rows for this login.
+
+    Called right after a successful GitHub identity check so the identity gets
+    pinned before any later rename can happen. Flushed, not committed.
+    """
+    if github_id is None:
+        return
+    norm = str(login or "").strip().lower()
+    if not norm:
+        return
+    for model in (AccessRoster, BlockedUser, McpToken, AccessRequest):
+        rows = (
+            await db.execute(
+                select(model).where(model.login == norm, model.github_id.is_(None))
+            )
+        ).scalars().all()
+        for row in rows:
+            row.github_id = int(github_id)
+
+
+async def resolve_user_access(
+    db: AsyncSession,
+    settings: Settings,
+    login: str,
+    *,
+    github_id: int | None = None,
+) -> tuple[bool, str]:
     norm = str(login or "").strip().lower()
     if not norm:
         return False, "unauthenticated"
     if norm in settings.normalized_owners:
         return True, "owner"
-    blocked = await db.get(BlockedUser, norm)
+    gh_id = await _identity_for_login(db, norm, github_id)
+    blocked = await _find_identity_row(db, BlockedUser, norm, gh_id)
     if blocked is not None:
         return False, "blocked"
-    roster = await db.get(AccessRoster, norm)
+    roster = await _find_identity_row(db, AccessRoster, norm, gh_id)
     if roster is not None and roster.tier in ASSIGNABLE_TIERS:
         return True, roster.tier
     return False, "not_in_allowlist"
+
+
+class GitHubIdentityConflictError(HTTPException):
+    """Raised when a login resolves to a user row owned by a different GitHub account.
+
+    Subclasses `HTTPException` so an uncaught conflict surfaces as a 403 from the
+    OAuth callback instead of a 500.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
 async def upsert_github_user(db: AsyncSession, profile: dict[str, Any]) -> User:
@@ -114,7 +237,29 @@ async def upsert_github_user(db: AsyncSession, profile: dict[str, Any]) -> User:
         )
         db.add(user)
     else:
+        # A login match must never re-bind an account that belongs to a different,
+        # immutable GitHub identity: that is exactly how a renamed high-privilege
+        # member's login gets squatted by another account.
         if gh_id is not None:
+            existing_gh_id = int(user.github_id) if user.github_id is not None else None
+            if existing_gh_id is not None and existing_gh_id != int(gh_id):
+                await record_audit(
+                    db,
+                    actor=login,
+                    actor_tier="",
+                    category="rbac",
+                    action="github_identity_conflict",
+                    target=login,
+                    detail={
+                        "session_github_id": int(gh_id),
+                        "stored_github_id": existing_gh_id,
+                        "stored_login": user.login,
+                    },
+                    commit=True,
+                )
+                raise GitHubIdentityConflictError(
+                    f"login '{login}' is already bound to github_id {existing_gh_id}"
+                )
             user.github_id = int(gh_id)
         user.login = login
         user.display_name = str(profile.get("name") or user.display_name or login)[:160]
@@ -122,9 +267,31 @@ async def upsert_github_user(db: AsyncSession, profile: dict[str, Any]) -> User:
         user.profile_url = str(profile.get("profile_url") or user.profile_url or "")[:512]
         user.email = str(profile.get("email") or user.email or "")[:255]
         user.last_login_at = now
+    # Pin the immutable identity onto any legacy login-only ledger rows so a later
+    # rename cannot orphan them, then let them follow the rename.
+    await db.flush()
+    if gh_id is not None:
+        await sync_identity_columns(db, login, int(gh_id))
+        await _rename_identity_rows(db, int(gh_id), login)
     await db.commit()
     await db.refresh(user)
     return user
+
+
+async def _rename_identity_rows(db: AsyncSession, github_id: int, login: str) -> None:
+    """Keep the denormalized login column on pinned ledger rows in sync after a rename.
+
+    `AccessRoster`/`BlockedUser` use login as their primary key, so those rows are
+    addressed by `github_id` alone and are left untouched here -- re-keying a PK
+    would risk orphaning audit references for no functional gain.
+    """
+    for model in (McpToken, AccessRequest):
+        rows = (
+            await db.execute(select(model).where(model.github_id == int(github_id)))
+        ).scalars().all()
+        for row in rows:
+            if getattr(row, "login", None) != login:
+                row.login = login
 
 
 def issue_session_token(settings: Settings, user_info: dict[str, Any], tier: str) -> str:
@@ -137,7 +304,13 @@ def issue_session_token(settings: Settings, user_info: dict[str, Any], tier: str
         "iat": now,
         "exp": now + SESSION_TTL_SECONDS,
     }
-    return sign_token(settings.session_secret, payload)
+    gh_id = user_info.get("github_id")
+    if gh_id is not None:
+        try:
+            payload["ghid"] = int(gh_id)
+        except (TypeError, ValueError):
+            pass
+    return sign_token(settings.session_secret, payload, purpose=PURPOSE_SESSION)
 
 
 async def build_user_context(
@@ -150,17 +323,22 @@ async def build_user_context(
     token_scopes: list[str] | None = None,
     token_id: str = "",
     allowed_datasets: list[str] | None = None,
+    github_id: int | None = None,
 ) -> dict[str, Any] | None:
-    ok, live_tier = await resolve_user_access(db, settings, login)
+    ok, live_tier = await resolve_user_access(db, settings, login, github_id=github_id)
     if not ok:
         return None
     norm = str(login).strip().lower()
-    user_row = (await db.execute(select(User).where(User.login == norm))).scalar_one_or_none()
+    gh_id = await _identity_for_login(db, norm, github_id)
+    user_row = (
+        await db.execute(select(User).where(User.login == norm))
+    ).scalar_one_or_none()
     meta = tier_meta(live_tier)
     resolved_avatar = avatar_url or (user_row.avatar_url if user_row else "")
     resolved_name = name or (user_row.display_name if user_row else "") or norm
     return {
         "login": norm,
+        "github_id": gh_id,
         "name": resolved_name,
         "avatar_url": resolved_avatar,
         "role": live_tier,
@@ -176,6 +354,27 @@ async def build_user_context(
     }
 
 
+async def _revoke_tokens_for_identity(
+    db: AsyncSession,
+    *,
+    login: str,
+    github_id: int | None,
+) -> int:
+    """Revoke every live MCP token belonging to an identity. Flushes, does not commit."""
+    rows = (
+        await db.execute(
+            select(McpToken).where(
+                _token_owner_filter(login, github_id),
+                McpToken.revoked_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    now = utcnow()
+    for r in rows:
+        r.revoked_at = now
+    return len(rows)
+
+
 async def mutate_roster(
     db: AsyncSession,
     settings: Settings,
@@ -185,6 +384,8 @@ async def mutate_roster(
     login: str,
     tier: str = "",
     note: str = "",
+    github_id: int | None = None,
+    commit: bool = True,
 ) -> tuple[bool, str]:
     norm = str(login or "").strip().lstrip("@").lower()
     if not norm or len(norm) > 40 or not all(ch.isalnum() or ch in "-_" for ch in norm):
@@ -193,23 +394,43 @@ async def mutate_roster(
         return False, "cannot_modify_owner"
 
     clean_note = str(note or "").strip()[:200]
-    existing = await db.get(AccessRoster, norm)
+    gh_id = await _identity_for_login(db, norm, github_id)
+    existing = await _find_identity_row(db, AccessRoster, norm, gh_id)
     prev_tier = existing.tier if existing else ""
+    tier_downgraded = False
+    if existing is None and action in ("set_tier", "block"):
+        # The login key is occupied by a row pinned to a different GitHub identity;
+        # writing here would hijack that member's ledger entry.
+        keyed = await db.get(AccessRoster, norm) if action == "set_tier" else await db.get(BlockedUser, norm)
+        if keyed is not None and getattr(keyed, "github_id", None) is not None:
+            return False, "login_bound_to_other_identity"
 
     if action == "set_tier":
         target_tier = str(tier or "").strip().lower()
         if target_tier not in ASSIGNABLE_TIERS:
             return False, "invalid_tier"
-        blocked = await db.get(BlockedUser, norm)
+        blocked = await _find_identity_row(db, BlockedUser, norm, gh_id)
         if blocked is not None:
             await db.delete(blocked)
         if existing is None:
-            db.add(AccessRoster(login=norm, tier=target_tier, note=clean_note, added_by=actor))
+            db.add(
+                AccessRoster(
+                    login=norm,
+                    github_id=gh_id,
+                    tier=target_tier,
+                    note=clean_note,
+                    added_by=actor,
+                )
+            )
         else:
+            existing.login = norm
             existing.tier = target_tier
             existing.added_by = actor
+            if gh_id is not None:
+                existing.github_id = gh_id
             if clean_note:
                 existing.note = clean_note
+        tier_downgraded = bool(prev_tier) and tier_rank(target_tier) < tier_rank(prev_tier)
         await record_audit(
             db,
             actor=actor,
@@ -234,8 +455,15 @@ async def mutate_roster(
     elif action == "block":
         if existing is not None:
             await db.delete(existing)
-        if await db.get(BlockedUser, norm) is None:
-            db.add(BlockedUser(login=norm, reason=clean_note, blocked_by=actor))
+        if await _find_identity_row(db, BlockedUser, norm, gh_id) is None:
+            db.add(
+                BlockedUser(
+                    login=norm,
+                    github_id=gh_id,
+                    reason=clean_note,
+                    blocked_by=actor,
+                )
+            )
         await record_audit(
             db,
             actor=actor,
@@ -246,7 +474,7 @@ async def mutate_roster(
             detail={"prev_tier": prev_tier, "note": clean_note},
         )
     elif action == "unblock":
-        blocked = await db.get(BlockedUser, norm)
+        blocked = await _find_identity_row(db, BlockedUser, norm, gh_id)
         if blocked is not None:
             await db.delete(blocked)
         await record_audit(
@@ -261,7 +489,34 @@ async def mutate_roster(
     else:
         return False, "invalid_action"
 
-    await db.commit()
+    # Blocking, removing, or demoting a member must not leave their MCP tokens alive:
+    # tokens carry scopes minted for the tier they had at creation time.
+    tokens_revoked = 0
+    if action in ("block", "remove") or tier_downgraded:
+        tokens_revoked = await _revoke_tokens_for_identity(
+            db,
+            login=norm,
+            github_id=gh_id,
+        )
+        if tokens_revoked:
+            await record_audit(
+                db,
+                actor=actor,
+                actor_tier="owner",
+                category="mcp",
+                action="revoke_user_tokens",
+                target=norm,
+                detail={
+                    "revoked_count": tokens_revoked,
+                    "reason": f"roster_{action}",
+                    "prev_tier": prev_tier,
+                },
+            )
+
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return True, "ok"
 
 
@@ -361,6 +616,7 @@ async def auto_grant_repo_developer_if_eligible(
         return False, "not_in_allowlist"
 
     norm = str(login or "").strip().lower()
+    gh_id = await _identity_for_login(db, norm)
     cand = await db.get(GitHubCandidate, norm)
     if cand is None and settings.enable_network_sync:
         latest_synced = (await db.execute(select(func.max(GitHubCandidate.synced_at)))).scalar_one_or_none()
@@ -399,7 +655,15 @@ async def auto_grant_repo_developer_if_eligible(
     if not suggested:
         return False, "not_in_allowlist"
 
-    db.add(AccessRoster(login=norm, tier=suggested, note=note, added_by="github_auto"))
+    db.add(
+        AccessRoster(
+            login=norm,
+            github_id=gh_id if gh_id is not None else cand.github_id,
+            tier=suggested,
+            note=note,
+            added_by="github_auto",
+        )
+    )
     try:
         await db.flush()
     except IntegrityError:
@@ -455,7 +719,15 @@ async def import_candidates_recommended(
         )
         if not suggested:
             continue
-        db.add(AccessRoster(login=c.login, tier=suggested, note=note, added_by=actor))
+        db.add(
+            AccessRoster(
+                login=c.login,
+                github_id=c.github_id,
+                tier=suggested,
+                note=note,
+                added_by=actor,
+            )
+        )
         by_tier[suggested] = by_tier.get(suggested, 0) + 1
         imported_logins.append(c.login)
 
@@ -647,6 +919,8 @@ def _token_dict(t: McpToken, *, raw_secret: str | None = None, now=None) -> dict
         "scopes": list(t.scopes or ["telemetry:read"]),
         "allowed_datasets": list(t.allowed_datasets or []),
         "is_disabled": bool(t.is_disabled),
+        "disabled_by_admin": bool(getattr(t, "disabled_by_admin", False)),
+        "admin_locked": bool(getattr(t, "admin_locked", False)),
         "call_count": int(t.call_count or 0),
         "last_tool": str(t.last_tool or ""),
         "created_at": int(t.created_at.timestamp()),
@@ -685,12 +959,16 @@ async def create_mcp_token(
     norm = str(login or "").strip().lower()
     if not norm:
         return False, "invalid_login", {}
+    gh_id = await _identity_for_login(db, norm)
 
     policy = await get_mcp_policy(db)
     now = utcnow()
     existing = (
         await db.execute(
-            select(McpToken).where(McpToken.login == norm, McpToken.revoked_at.is_(None))
+            select(McpToken).where(
+                _token_owner_filter(norm, gh_id),
+                McpToken.revoked_at.is_(None),
+            )
         )
     ).scalars().all()
     active = [t for t in existing if _token_status(t, now=now) != "expired"]
@@ -729,6 +1007,7 @@ async def create_mcp_token(
         token_hash=h,
         prefix=prefix,
         login=norm,
+        github_id=gh_id,
         label=clean_label,
         scopes=norm_scopes,
         allowed_datasets=clean_datasets,
@@ -772,10 +1051,17 @@ async def update_mcp_token(
     rec = await db.get(McpToken, str(token_id or "").strip())
     if rec is None:
         return False, "token_not_found", {}
-    if not is_owner and rec.login != actor.strip().lower():
+    actor_gh_id = await _identity_for_login(db, actor)
+    if not is_owner and not _identity_owned_by(rec, actor, actor_gh_id):
         return False, "forbidden", {}
     if rec.revoked_at is not None:
         return False, "already_revoked", {}
+
+    # A token owner must not be able to undo an administrator's lock: re-enabling a
+    # token an Owner disabled, or widening scopes/datasets back up past what the
+    # Owner left them at.
+    if not is_owner and is_disabled is False and rec.disabled_by_admin:
+        return False, "disabled_by_admin", {}
 
     changes: dict[str, Any] = {}
     if label is not None:
@@ -790,17 +1076,34 @@ async def update_mcp_token(
         norm_scopes = normalize_requested_scopes(scopes, rank=owner_rank)
         if not norm_scopes:
             return False, "no_valid_scopes_for_tier", {}
+        if not is_owner and rec.admin_locked and not set(norm_scopes) <= set(rec.scopes or []):
+            # Scopes are always re-normalized against the member's live tier, so a
+            # demotion cannot keep elevated scopes. An Owner-set ceiling is enforced
+            # by `admin_locked`: the member may narrow further but never widen.
+            return False, "admin_locked", {}
         rec.scopes = norm_scopes
         changes["scopes"] = norm_scopes
 
     if allowed_datasets is not None:
         clean_datasets = _clean_allowed_datasets(allowed_datasets)
+        if not is_owner and not clean_datasets and (rec.allowed_datasets or []):
+            # `[]` means "unrestricted", so clearing a restriction is a widening.
+            return False, "dataset_escalation_not_allowed", {}
+        if not is_owner and rec.admin_locked and not set(clean_datasets) <= set(rec.allowed_datasets or []):
+            return False, "admin_locked", {}
         rec.allowed_datasets = clean_datasets
         changes["allowed_datasets"] = clean_datasets
 
     if is_disabled is not None:
         rec.is_disabled = bool(is_disabled)
         changes["is_disabled"] = rec.is_disabled
+        if is_owner:
+            rec.disabled_by_admin = bool(is_disabled)
+            changes["disabled_by_admin"] = rec.disabled_by_admin
+
+    if is_owner and changes and ("scopes" in changes or "allowed_datasets" in changes):
+        rec.admin_locked = True
+        changes["admin_locked"] = True
 
     await record_audit(
         db,
@@ -827,10 +1130,19 @@ async def rotate_mcp_token(
     old_rec = await db.get(McpToken, str(token_id or "").strip())
     if old_rec is None:
         return False, "token_not_found", {}
-    if not is_owner and old_rec.login != actor.strip().lower():
+    actor_gh_id = await _identity_for_login(db, actor)
+    if not is_owner and not _identity_owned_by(old_rec, actor, actor_gh_id):
         return False, "forbidden", {}
     if old_rec.revoked_at is not None:
         return False, "already_revoked", {}
+
+    # Rotating must not be a way to launder an admin disable/expiry into a fresh,
+    # fully-privileged token. Non-owners may only rotate tokens that are healthy.
+    if not is_owner:
+        if old_rec.is_disabled or old_rec.disabled_by_admin:
+            return False, "token_disabled", {}
+        if _token_status(old_rec) == "expired":
+            return False, "token_expired", {}
 
     now = utcnow()
     ok_owner, owner_tier = await resolve_user_access(db, settings, old_rec.login)
@@ -851,10 +1163,13 @@ async def rotate_mcp_token(
         token_hash=h,
         prefix=prefix,
         login=old_rec.login,
+        github_id=old_rec.github_id,
         label=old_rec.label,
         scopes=norm_scopes,
         allowed_datasets=list(old_rec.allowed_datasets or []),
         is_disabled=False,
+        disabled_by_admin=False,
+        admin_locked=bool(old_rec.admin_locked),
         call_count=0,
         last_tool="",
         created_at=now,
@@ -883,9 +1198,13 @@ async def revoke_user_mcp_tokens(
     norm = str(target_login or "").strip().lstrip("@").lower()
     if not norm:
         return False, 0
+    gh_id = await _identity_for_login(db, norm)
     rows = (
         await db.execute(
-            select(McpToken).where(McpToken.login == norm, McpToken.revoked_at.is_(None))
+            select(McpToken).where(
+                _token_owner_filter(norm, gh_id),
+                McpToken.revoked_at.is_(None),
+            )
         )
     ).scalars().all()
     now = utcnow()
@@ -904,7 +1223,9 @@ async def revoke_user_mcp_tokens(
     return True, len(rows)
 
 
-async def verify_mcp_bearer_token(db: AsyncSession, raw_token: str) -> tuple[str, list[str], str, list[str]] | None:
+async def verify_mcp_bearer_token(
+    db: AsyncSession, raw_token: str
+) -> tuple[str, list[str], str, list[str], int | None] | None:
     tok = str(raw_token or "").strip()
     if not tok.startswith("mpt_"):
         return None
@@ -923,7 +1244,23 @@ async def verify_mcp_bearer_token(db: AsyncSession, raw_token: str) -> tuple[str
             return None
     rec.last_used_at = now
     await db.commit()
-    return rec.login, list(rec.scopes or ["telemetry:read"]), rec.id, list(rec.allowed_datasets or [])
+
+    # Prefer the current login of the bound GitHub identity so a rename neither
+    # breaks the token nor lets a recycled login inherit it.
+    login = rec.login
+    if rec.github_id is not None:
+        user_row = (
+            await db.execute(select(User).where(User.github_id == int(rec.github_id)))
+        ).scalar_one_or_none()
+        if user_row is not None and user_row.login:
+            login = user_row.login
+    return (
+        login,
+        list(rec.scopes or ["telemetry:read"]),
+        rec.id,
+        list(rec.allowed_datasets or []),
+        int(rec.github_id) if rec.github_id is not None else None,
+    )
 
 
 async def list_mcp_tokens(
@@ -934,7 +1271,9 @@ async def list_mcp_tokens(
 ) -> list[dict[str, Any]]:
     stmt = select(McpToken).order_by(desc(McpToken.created_at))
     if login:
-        stmt = stmt.where(McpToken.login == login.strip().lower())
+        norm = login.strip().lower()
+        gh_id = await _identity_for_login(db, norm)
+        stmt = stmt.where(_token_owner_filter(norm, gh_id))
     if not include_revoked:
         stmt = stmt.where(McpToken.revoked_at.is_(None))
     rows = (await db.execute(stmt)).scalars().all()
@@ -952,7 +1291,8 @@ async def revoke_mcp_token(
     rec = await db.get(McpToken, str(token_id or "").strip())
     if rec is None:
         return False, "token_not_found"
-    if not is_owner and rec.login != actor.strip().lower():
+    actor_gh_id = await _identity_for_login(db, actor)
+    if not is_owner and not _identity_owned_by(rec, actor, actor_gh_id):
         return False, "forbidden"
     if rec.revoked_at is not None:
         return False, "already_revoked"
@@ -987,16 +1327,20 @@ async def create_access_request(
     clean_reason = str(reason or "").strip()[:500]
     if len(clean_reason) < 4:
         return False, "reason_too_short", {}
+    gh_id = await _identity_for_login(db, norm)
 
-    existing = (
+    pending = (
         await db.execute(
             select(AccessRequest).where(
-                AccessRequest.login == norm,
                 AccessRequest.requested_tier == req_tier,
                 AccessRequest.status == "pending",
             )
         )
-    ).scalar_one_or_none()
+    ).scalars().all()
+    existing = next(
+        (r for r in pending if _identity_owned_by(r, norm, gh_id) or (gh_id is None and r.login == norm)),
+        None,
+    )
     if existing is not None:
         return False, "duplicate_pending_request", _req_dict(existing)
 
@@ -1004,6 +1348,7 @@ async def create_access_request(
     row = AccessRequest(
         id=rid,
         login=norm,
+        github_id=gh_id,
         current_tier=current_tier,
         requested_tier=req_tier,
         reason=clean_reason,
@@ -1070,6 +1415,8 @@ async def review_access_request(
     row.review_note = str(note or "").strip()[:300]
     row.reviewed_at = utcnow()
     if decision == "approved":
+        # Single transaction: the roster change, the request status and the audit
+        # log entry all commit together or roll back together.
         ok, err = await mutate_roster(
             db,
             settings,
@@ -1078,8 +1425,11 @@ async def review_access_request(
             login=row.login,
             tier=row.requested_tier,
             note=f"Approved request {row.id}: {row.review_note}"[:200],
+            github_id=row.github_id,
+            commit=False,
         )
         if not ok:
+            await db.rollback()
             return False, err, {}
     await record_audit(
         db,
@@ -1090,7 +1440,11 @@ async def review_access_request(
         target=row.id,
         detail={"login": row.login, "requested_tier": row.requested_tier, "note": row.review_note},
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     return True, "ok", _req_dict(row)
 
 
@@ -1113,11 +1467,11 @@ def issue_download_sig(
         payload["e"] = entry
     if token_id:
         payload["tid"] = token_id
-    return sign_token(settings.session_secret, payload)
+    return sign_token(settings.session_secret, payload, purpose=PURPOSE_DOWNLOAD)
 
 
 def verify_download_sig(settings: Settings, sig: str) -> dict[str, Any] | None:
-    data = verify_token(settings.session_secret, sig)
+    data = verify_token(settings.session_secret, sig, purpose=PURPOSE_DOWNLOAD)
     if not data or not data.get("k") or not data.get("t"):
         return None
     return data
@@ -1126,6 +1480,25 @@ def verify_download_sig(settings: Settings, sig: str) -> dict[str, Any] | None:
 # ------------------------------------------------------------------ #
 # FastAPI dependencies
 # ------------------------------------------------------------------ #
+def _dev_bypass_login(settings: Settings) -> str:
+    """Return the configured dev-bypass login, or "" when the bypass must stay off.
+
+    The bypass authenticates without GitHub, so it is only honoured for a
+    loopback/public-origin deployment. Exposing it behind a real https domain
+    would let anyone impersonate the configured account.
+    """
+    login = settings.dev_bypass_login.strip().lower()
+    if not login:
+        return ""
+    if not settings.is_local_origin:
+        logger.warning(
+            "dev_bypass_login is configured but public_origin=%r is not local; bypass disabled.",
+            settings.normalized_origin,
+        )
+        return ""
+    return login
+
+
 async def get_optional_user(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -1133,7 +1506,7 @@ async def get_optional_user(
 ) -> dict[str, Any] | None:
     cookie_tok = request.cookies.get(SESSION_COOKIE, "")
     if cookie_tok:
-        payload = verify_token(settings.session_secret, cookie_tok)
+        payload = verify_token(settings.session_secret, cookie_tok, purpose=PURPOSE_SESSION)
         if payload and payload.get("login"):
             ctx = await build_user_context(
                 db,
@@ -1141,18 +1514,25 @@ async def get_optional_user(
                 login=str(payload["login"]),
                 name=str(payload.get("name") or ""),
                 avatar_url=str(payload.get("avatar_url") or ""),
+                github_id=payload.get("ghid"),
             )
             if ctx is not None:
                 return ctx
 
-    bypass_login = settings.dev_bypass_login.strip().lower()
+    bypass_login = _dev_bypass_login(settings)
     if bypass_login:
-        tier = settings.dev_bypass_tier.strip().lower() or "owner"
+        tier = settings.dev_bypass_tier.strip().lower()
         if tier not in TIERS:
-            tier = "owner"
+            # Fail closed: an unrecognized tier must never silently become Owner.
+            logger.warning(
+                "dev_bypass_tier=%r is not a valid tier; disabling dev_bypass_login.",
+                settings.dev_bypass_tier,
+            )
+            return None
         meta = tier_meta(tier)
         return {
             "login": bypass_login,
+            "github_id": None,
             "name": bypass_login,
             "avatar_url": "",
             "role": tier,
@@ -1203,7 +1583,7 @@ async def get_mcp_user(
     verified = await verify_mcp_bearer_token(db, raw_tok)
     if verified is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_or_revoked_mcp_token")
-    login, scopes, token_id, allowed_datasets = verified
+    login, scopes, token_id, allowed_datasets, token_gh_id = verified
     ctx = await build_user_context(
         db,
         settings,
@@ -1211,7 +1591,14 @@ async def get_mcp_user(
         token_scopes=scopes,
         token_id=token_id,
         allowed_datasets=allowed_datasets,
+        github_id=token_gh_id,
     )
     if ctx is None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="access_revoked_or_blocked")
+    # Re-check the token's scopes against the member's *live* tier on every call:
+    # a downgrade must immediately pare back scopes that the new rank cannot hold.
+    live_rank = int(ctx["tier_rank"])
+    narrowed = normalize_requested_scopes(list(scopes or []), rank=live_rank)
+    ctx["token_scopes"] = narrowed or ["telemetry:read"]
+    ctx["scopes_narrowed"] = set(narrowed) != set(scopes or [])
     return ctx

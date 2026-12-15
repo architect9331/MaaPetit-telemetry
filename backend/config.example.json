@@ -30,8 +30,10 @@
     "project_id": 1,
     "token": ""
   },
+  "cors_origins": [],
   "dev_bypass_login": "",
-  "dev_bypass_tier": "owner",
+  "dev_bypass_tier": "contributor",
   "enable_network_sync": true,
+  "auto_grant_repo_developers": false,
   "annotation_lock_ttl_seconds": 180
 }

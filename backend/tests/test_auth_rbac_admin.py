@@ -191,7 +191,7 @@ async def test_repo_developer_auto_grant_policy_and_import(test_env):
             if "page=1" in url:
                 return httpx.Response(
                     200,
-                    json=[{"user": {"id": 2003, "login": "pr_only"}}],
+                    json=[{"user": {"id": 2003, "login": "pr_only"}, "merged_at": "2026-01-01T00:00:00Z"}],
                 )
             return httpx.Response(200, json=[])
         if "/collaborators/" in url and url.endswith("/permission"):
@@ -224,6 +224,15 @@ async def test_repo_developer_auto_grant_policy_and_import(test_env):
             cookies=owner_cookies,
         )
         assert r_blk.status_code == 200
+
+        # Auto-grant is opt-in (default False); enable it explicitly for this scenario.
+        r_pol_on = await client.post(
+            "/api/admin/access",
+            json={"action": "update_repo_policy", "auto_grant_repo_developers": True},
+            cookies=owner_cookies,
+        )
+        assert r_pol_on.status_code == 200
+        assert r_pol_on.json()["repo_policy"]["auto_grant_repo_developers"] is True
 
         async def _oauth_cb(code: str, accept: str = "text/html") -> httpx.Response:
             r_start = await client.get("/auth/github/login", follow_redirects=False)

@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.rbac import REPO_ROLE_RANK, normalize_repo_role
-from app.core.security import sign_token, verify_token
+from app.core.security import PURPOSE_OAUTH_STATE, sign_token, verify_token
 from app.db.base import utcnow
 from app.db.models import GitHubCandidate, OfficialRelease
 
@@ -72,6 +72,10 @@ SEED_OFFICIAL_RELEASES: tuple[str, ...] = (
 )
 
 STATE_TTL_SECONDS = 600
+# Ceiling for one full candidate sweep (primary + every fallback IP). Individual
+# attempts still use their own `timeout`, but the sweep as a whole may not exceed
+# this budget, so 6 fallback IPs cannot turn one request into a 70s stall.
+TOTAL_FAILOVER_BUDGET_SECONDS = 20.0
 
 
 def normalize_version(version: str) -> str:
@@ -98,6 +102,7 @@ class GitHubService:
         state_tok = sign_token(
             self.settings.session_secret,
             {"nonce": nonce, "exp": int(time.time()) + STATE_TTL_SECONDS},
+            purpose=PURPOSE_OAUTH_STATE,
         )
         qs = urlencode({
             "client_id": self.settings.github_client_id.strip(),
@@ -114,7 +119,9 @@ class GitHubService:
 
         if not hmac.compare_digest(cookie_state, state_param):
             return False
-        return verify_token(self.settings.session_secret, state_param) is not None
+        return verify_token(
+            self.settings.session_secret, state_param, purpose=PURPOSE_OAUTH_STATE
+        ) is not None
 
     def _fallback_candidates(self, url: str) -> list[tuple[str, bool]]:
         parts = urlsplit(url)
@@ -164,7 +171,14 @@ class GitHubService:
         candidates = self._fallback_candidates(target_url)
         original_host = (urlsplit(target_url).hostname or "").lower()
         last_exc: Exception | None = None
+        # Bound the whole failover sweep so a pathological gateway outage cannot
+        # multiply a single request into len(candidates) * timeout seconds.
+        deadline = time.monotonic() + max(float(timeout), TOTAL_FAILOVER_BUDGET_SECONDS)
         for candidate_url, is_fallback in candidates:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempt_timeout = min(float(timeout), remaining)
             attempt_headers = dict(req_headers)
             extensions: dict[str, Any] | None = None
             if is_fallback:
@@ -177,11 +191,11 @@ class GitHubService:
                         candidate_url,
                         headers=attempt_headers,
                         data=data,
-                        timeout=timeout,
+                        timeout=attempt_timeout,
                         extensions=extensions,
                     )
                 else:
-                    async with httpx.AsyncClient(timeout=timeout) as client:
+                    async with httpx.AsyncClient(timeout=attempt_timeout) as client:
                         resp = await client.request(
                             method,
                             candidate_url,
@@ -192,7 +206,9 @@ class GitHubService:
             except httpx.TransportError as exc:
                 last_exc = exc
                 continue
-            if resp.status_code in (502, 503, 504) and is_fallback is False and len(candidates) > 1:
+            # A gateway 5xx on ANY candidate (primary or fallback IP) is a transport
+            # level failure: keep sweeping the remaining candidates before giving up.
+            if resp.status_code in (502, 503, 504) and len(candidates) > 1:
                 last_exc = httpx.HTTPStatusError(
                     f"github_gateway_error:{resp.status_code}",
                     request=resp.request,
@@ -344,10 +360,13 @@ class GitHubService:
         return {"ok": err == "", "added": added, "updated": updated, "total": total, "error": err}
 
     async def sync_repo_candidates(self, db: AsyncSession, *, user_token: str = "") -> dict[str, Any]:
-        """Fetch repo contributors, collaborators, and PR authors into `github_candidates`."""
+        """Fetch repo contributors, collaborators, and merged-PR authors into `github_candidates`."""
         merged: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
         public_tok = "" if self.settings.github_api_token.strip() else user_token.strip()
+        # Only a *complete* fetch may overwrite existing rows. A partial fetch (any
+        # endpoint failed) must not wipe roles/collaborator flags we know are real.
+        sources_complete = True
 
         def _ensure(login: str, github_id: int | None = None, avatar_url: str = "") -> dict[str, Any]:
             slot = merged.setdefault(
@@ -386,6 +405,7 @@ class GitHubService:
                 if len(contribs) < 100:
                     break
         except Exception as exc:
+            sources_complete = False
             errors.append(f"contributors:{type(exc).__name__}")
 
         try:
@@ -397,18 +417,27 @@ class GitHubService:
                 if not isinstance(prs, list) or not prs:
                     break
                 for pr in prs:
-                    user = (pr or {}).get("user") or {}
+                    if not isinstance(pr, dict):
+                        continue
+                    user = pr.get("user") or {}
                     login = str(user.get("login") or "").strip().lower()
                     if not login or login.endswith("[bot]"):
                         continue
+                    # `state=all` also returns closed and rejected PRs. Only a *merged*
+                    # PR makes its author an eligible contributor -- an unmerged or
+                    # abandoned PR must never be auto-granted L1 access. The author is
+                    # still recorded so the Owner can see who opened PRs.
                     slot = _ensure(login, user.get("id"), str(user.get("avatar_url") or ""))
-                    slot["is_pr_author"] = True
+                    if pr.get("merged_at"):
+                        slot["is_pr_author"] = True
                 if len(prs) < 100:
                     break
         except Exception as exc:
+            sources_complete = False
             errors.append(f"pulls:{type(exc).__name__}")
 
-        if self.settings.github_api_token.strip():
+        has_api_token = bool(self.settings.github_api_token.strip())
+        if has_api_token:
             try:
                 for page in range(1, 3):
                     collabs = await self._gh_api_get(
@@ -429,6 +458,7 @@ class GitHubService:
                     if len(collabs) < 100:
                         break
             except Exception as exc:
+                sources_complete = False
                 errors.append(f"collaborators:{type(exc).__name__}")
 
         now = utcnow()
@@ -451,12 +481,45 @@ class GitHubService:
             else:
                 row.github_id = info["github_id"] or row.github_id
                 row.avatar_url = info["avatar_url"] or row.avatar_url
-                row.is_contributor = row.is_contributor or info["is_contributor"]
-                row.is_collaborator = row.is_collaborator or info["is_collaborator"]
-                if info["repo_role"] and REPO_ROLE_RANK.get(info["repo_role"], 0) >= REPO_ROLE_RANK.get(row.repo_role, 0):
+                if sources_complete:
+                    # Authoritative overwrite: a removed collaborator / demoted role /
+                    # reverted contribution count must actually be revoked here.
+                    row.is_contributor = info["is_contributor"]
+                    row.is_collaborator = info["is_collaborator"]
                     row.repo_role = info["repo_role"]
-                row.is_pr_author = row.is_pr_author or info["is_pr_author"]
-                row.contributions = max(row.contributions, info["contributions"])
+                    row.is_pr_author = info["is_pr_author"]
+                    row.contributions = info["contributions"]
+                else:
+                    row.is_contributor = row.is_contributor or info["is_contributor"]
+                    row.is_collaborator = row.is_collaborator or info["is_collaborator"]
+                    if info["repo_role"] and REPO_ROLE_RANK.get(info["repo_role"], 0) >= REPO_ROLE_RANK.get(row.repo_role, 0):
+                        row.repo_role = info["repo_role"]
+                    row.is_pr_author = row.is_pr_author or info["is_pr_author"]
+                    row.contributions = max(row.contributions, info["contributions"])
                 row.synced_at = now
+
+        stale_cleared = 0
+        if sources_complete:
+            # Anyone who dropped out of every source entirely must lose their stale
+            # collaborator/role flags instead of keeping them forever.
+            all_rows = (await db.execute(select(GitHubCandidate))).scalars().all()
+            for row in all_rows:
+                if row.login in merged:
+                    continue
+                if not (row.is_collaborator or row.repo_role or row.is_contributor or row.is_pr_author):
+                    continue
+                row.is_collaborator = False
+                row.repo_role = ""
+                row.is_contributor = False
+                row.is_pr_author = False
+                row.contributions = 0
+                row.synced_at = now
+                stale_cleared += 1
         await db.commit()
-        return {"ok": len(errors) == 0, "synced": len(merged), "errors": errors}
+        return {
+            "ok": len(errors) == 0,
+            "synced": len(merged),
+            "errors": errors,
+            "authoritative": sources_complete,
+            "stale_cleared": stale_cleared,
+        }

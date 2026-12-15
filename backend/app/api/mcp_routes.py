@@ -12,12 +12,13 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.core.rbac import tier_rank
 from app.core.security import safe_resolve_under
 from app.db.base import utcnow
-from app.db.models import AuditLog, DatasetRelease, McpToken, RawSample
+from app.db.models import AuditLog, DatasetRelease, McpToken, RawSample, User
 from app.db.session import get_db
 from app.mcp.handler import handle_mcp_jsonrpc
-from app.mcp.tools import MCP_SCOPE_BY_ID, MCP_SCOPES, TOOL_DEFS
+from app.mcp.tools import MCP_SCOPE_BY_ID, MCP_SCOPES, TOOL_DEFS, expand_effective_scopes
 from app.services.auth_service import (
     create_access_request,
     create_mcp_token,
@@ -37,6 +38,35 @@ from app.services.bundles_service import BundlesService
 from app.services.dataset_service import list_datasets, resolve_dataset_file_info
 
 router = APIRouter(tags=["mcp"])
+
+# Scope that must still be present on the issuing token when a signed URL is
+# redeemed. Re-checked server-side so narrowing a token invalidates live links.
+_DOWNLOAD_REQUIRED_SCOPE: dict[str, str] = {
+    "dataset": "dataset:read",
+    "dataset_release": "dataset:read",
+    "dataset_item_image": "dataset:read",
+    "dataset_item_mask": "dataset:read",
+    "sample": "dataset:read",
+    "bundle": "diagnostics:read",
+    "bundle_entry": "diagnostics:read",
+}
+
+
+def _token_belongs_to(tok_row: McpToken, login: str, github_id: int | None) -> bool:
+    """Bind a signed URL to the identity that owns the issuing token, not just a login string."""
+    tok_gh_id = tok_row.github_id
+    if github_id is not None and tok_gh_id is not None:
+        return int(tok_gh_id) == int(github_id)
+    return str(tok_row.login or "").strip().lower() == login.strip().lower()
+
+
+# Errors that mean "the caller may not perform this action" rather than a bad request.
+_FORBIDDEN_TOKEN_ERRORS = frozenset({
+    "forbidden",
+    "disabled_by_admin",
+    "admin_locked",
+    "dataset_escalation_not_allowed",
+})
 
 
 class CreateTokenBody(BaseModel):
@@ -105,15 +135,19 @@ async def mcp_signed_download(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="l3_required")
 
     # Signed URLs issued to MCP callers are bound to the issuing token: revoking,
-    # disabling, expiring, or narrowing allowed_datasets takes effect immediately.
+    # disabling, expiring, narrowing scopes, or narrowing allowed_datasets all
+    # take effect immediately -- even for links handed out before the change.
     tid = str(data.get("tid") or "").strip()
     allowed_datasets: set[str] | None = None
     if tid:
         tok_row = await db.get(McpToken, tid)
         now = utcnow()
+        owner_gh_id = await db.scalar(
+            select(User.github_id).where(User.login == login.strip().lower())
+        )
         tok_valid = bool(
             tok_row is not None
-            and str(tok_row.login or "").strip().lower() == login.strip().lower()
+            and _token_belongs_to(tok_row, login, owner_gh_id)
             and tok_row.revoked_at is None
             and not tok_row.is_disabled
         )
@@ -125,6 +159,13 @@ async def mcp_signed_download(
                 tok_valid = False
         if not tok_valid or tok_row is None:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="mcp_token_invalid")
+        # Re-validate the token's scopes against the member's live tier: a demotion
+        # must revoke download rights the new rank can no longer exercise, and a
+        # scope narrowed by the Owner must invalidate links issued before it.
+        eff_scopes = expand_effective_scopes(tok_row.scopes or [], tier_rank(live_tier))
+        required_scope = _DOWNLOAD_REQUIRED_SCOPE.get(kind)
+        if required_scope and required_scope not in eff_scopes:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="insufficient_token_scope")
         allowed = {str(d).strip() for d in (tok_row.allowed_datasets or []) if str(d).strip()}
         if allowed:
             allowed_datasets = allowed
@@ -188,7 +229,7 @@ async def mcp_signed_download(
 
     if kind == "bundle_entry":
         bundles = BundlesService(settings.bundles_dir)
-        code, raw, ctype = bundles.read_entry_image(target, str(data.get("e") or ""))
+        code, raw, ctype = await bundles.aread_entry_image(target, str(data.get("e") or ""))
         if code != 200:
             raise HTTPException(status_code=code, detail="bundle_entry_error")
         return Response(content=raw, media_type=ctype)
@@ -285,7 +326,7 @@ async def api_update_my_token(
         is_disabled=body.is_disabled,
     )
     if not ok:
-        code = 403 if err == "forbidden" else 404 if err == "token_not_found" else 400
+        code = 403 if err in _FORBIDDEN_TOKEN_ERRORS else 404 if err == "token_not_found" else 400
         return JSONResponse(status_code=code, content={"ok": False, "error": err})
     return JSONResponse(status_code=200, content={"ok": True, "token": rec})
 
@@ -305,7 +346,7 @@ async def api_rotate_my_token(
         is_owner=bool(user["is_admin"]),
     )
     if not ok:
-        code = 403 if err == "forbidden" else 404 if err == "token_not_found" else 400
+        code = 403 if err in ("forbidden", "token_disabled", "token_expired") else 404 if err == "token_not_found" else 400
         return JSONResponse(status_code=code, content={"ok": False, "error": err})
     return JSONResponse(status_code=201, content={"ok": True, "token": rec})
 
