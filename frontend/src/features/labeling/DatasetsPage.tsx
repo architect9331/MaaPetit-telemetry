@@ -52,6 +52,9 @@ export function DatasetsPage() {
   const [newName, setNewName] = useState('');
   const [newType, setNewType] = useState<'yolo' | 'seg'>('yolo');
   const [newClassesText, setNewClassesText] = useState('0:fish:鱼影');
+  const [createError, setCreateError] = useState('');
+  const YOLO_DEFAULT_CLASSES = '0:fish:鱼影';
+  const SEG_DEFAULT_CLASSES = '1:fish:鱼影';
 
   // Unified Export & Release center state
   const [exportSource, setExportSource] = useState<string>(params.get('dataset') || '');
@@ -150,27 +153,49 @@ export function DatasetsPage() {
 
   const createMut = useMutation({
     mutationFn: () => {
-      const classes = newClassesText
+      const lines = newClassesText
         .split('\n')
         .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line, i) => {
-          const [idStr, name, label] = line.split(':');
-          return {
-            id: Number(idStr ?? i),
-            name: (name || `cls_${i}`).trim(),
-            label: (label || name || `cls_${i}`).trim(),
-            color: [0, 113, 227, 160],
-          };
-        });
+        .filter(Boolean);
+      if (lines.length === 0) throw new Error('至少填写一个类别');
+      const minClassId = newType === 'seg' ? 1 : 0;
+      const seenIds = new Set<number>();
+      const classes = lines.map((line, i) => {
+        const [idStr, name, label] = line.split(':');
+        const rawId = (idStr ?? '').trim();
+        if (!/^\d+$/.test(rawId)) {
+          throw new Error(`第 ${i + 1} 行类别 id 必须是非负整数（每行格式 id:name:label）`);
+        }
+        const clsId = Number(rawId);
+        if (!Number.isInteger(clsId) || clsId < minClassId || clsId > 255) {
+          throw new Error(
+            newType === 'seg'
+              ? `第 ${i + 1} 行类别 id 必须在 1–255 之间（分割任务的 0 保留给背景）`
+              : `第 ${i + 1} 行类别 id 必须在 0–255 之间`,
+          );
+        }
+        if (seenIds.has(clsId)) throw new Error(`类别 id ${clsId} 重复`);
+        seenIds.add(clsId);
+        const cleanName = (name || `cls_${i}`).trim();
+        const cleanLabel = (label || name || `cls_${i}`).trim();
+        return {
+          id: clsId,
+          name: cleanName,
+          label: cleanLabel,
+          color: [0, 113, 227, 160],
+        };
+      });
       return api.createDataset({ id: newId.trim(), name: newName.trim(), task_type: newType, classes });
     },
     onSuccess: () => {
       setCreateOpen(false);
+      setCreateError('');
       setNewId('');
       setNewName('');
       qc.invalidateQueries({ queryKey: ['datasets'] });
     },
+    onError: (err: any) =>
+      setCreateError(friendlyApiError(err?.data?.error || err?.message || '创建数据集失败')),
   });
 
   const releaseMut = useMutation({
@@ -199,6 +224,8 @@ export function DatasetsPage() {
       qc.invalidateQueries({ queryKey: ['datasets'] });
       qc.invalidateQueries({ queryKey: ['all-dataset-releases'] });
     },
+    onError: (err: any) =>
+      setReleaseError(friendlyApiError(err?.data?.error || err?.message || '删除快照失败')),
   });
 
   const stats = useMemo(() => {
@@ -293,7 +320,14 @@ export function DatasetsPage() {
           </div>
 
           {activeTab === 'overview' && (
-            <button type="button" className="mp-btn mp-btn-primary" onClick={() => setCreateOpen(true)}>
+            <button
+              type="button"
+              className="mp-btn mp-btn-primary"
+              onClick={() => {
+                setCreateError('');
+                setCreateOpen(true);
+              }}
+            >
               <AppIcon name="add" color="#FFFFFF" />
               <span>新建数据集</span>
             </button>
@@ -798,9 +832,10 @@ export function DatasetsPage() {
                         <button
                           type="button"
                           className="mp-btn mp-btn-danger h-8 px-2.5 text-[12px]"
+                          disabled={delReleaseMut.isPending}
                           onClick={() => delReleaseMut.mutate({ dsId: r.dataset_id, relId: r.id })}
                         >
-                          确认删除
+                          {delReleaseMut.isPending ? '删除中...' : '确认删除'}
                         </button>
                       ) : (
                         <button
@@ -821,7 +856,15 @@ export function DatasetsPage() {
       )}
 
       {/* Create Dataset Modal */}
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="新建数据集" maxWidth={520}>
+      <Modal
+        open={createOpen}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreateError('');
+        }}
+        title="新建数据集"
+        maxWidth={520}
+      >
         <form
           className="space-y-6"
           onSubmit={(e) => {
@@ -856,7 +899,17 @@ export function DatasetsPage() {
             <Select
               className="w-full"
               value={newType}
-              onChange={(v) => setNewType(v as 'yolo' | 'seg')}
+              onChange={(v) => {
+                const next = v as 'yolo' | 'seg';
+                setNewType(next);
+                setNewClassesText((prev) =>
+                  prev === YOLO_DEFAULT_CLASSES && next === 'seg'
+                    ? SEG_DEFAULT_CLASSES
+                    : prev === SEG_DEFAULT_CLASSES && next === 'yolo'
+                      ? YOLO_DEFAULT_CLASSES
+                      : prev,
+                );
+              }}
               ariaLabel="任务类型"
               options={[
                 { value: 'yolo', label: 'YOLO 目标检测' },
@@ -865,7 +918,9 @@ export function DatasetsPage() {
             />
           </div>
           <div className="space-y-2">
-            <label className="text-[14px] text-[var(--ink-muted)] block">类别（每行 id:name:label）</label>
+            <label className="text-[14px] text-[var(--ink-muted)] block">
+              类别（每行 id:name:label{newType === 'seg' ? '，seg 类别 id 从 1 开始' : ''}）
+            </label>
             <textarea
               className="w-full p-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] mono text-[13px] outline-none focus:border-[var(--accent)]"
               rows={3}
@@ -873,12 +928,25 @@ export function DatasetsPage() {
               onChange={(e) => setNewClassesText(e.target.value)}
             />
           </div>
+          {createError && (
+            <div className="px-4 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+              {createError}
+            </div>
+          )}
           <div className="flex justify-end gap-3">
-            <button type="button" className="mp-btn" onClick={() => setCreateOpen(false)}>
+            <button
+              type="button"
+              className="mp-btn"
+              disabled={createMut.isPending}
+              onClick={() => {
+                setCreateOpen(false);
+                setCreateError('');
+              }}
+            >
               取消
             </button>
             <button type="submit" className="mp-btn mp-btn-primary" disabled={createMut.isPending}>
-              创建
+              {createMut.isPending ? '创建中...' : '创建'}
             </button>
           </div>
         </form>

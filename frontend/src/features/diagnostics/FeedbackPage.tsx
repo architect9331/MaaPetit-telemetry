@@ -16,6 +16,7 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
   const [nextStatus, setNextStatus] = useState('triaging');
   // Deletion is permanent, so it needs an explicit second click.
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState('');
   const qc = useQueryClient();
 
   const debouncedQ = useDebouncedValue(q, 300);
@@ -33,20 +34,24 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
 
   const patchMut = useMutation({
     mutationFn: ({ id, body }: { id: string; body: Record<string, any> }) => api.feedbackPatch(id, body),
+    onMutate: () => setActionError(''),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['feedback-list'] });
       qc.invalidateQueries({ queryKey: ['feedback-detail', selectedId] });
       setReplyText('');
     },
+    onError: (err: any) => setActionError(err?.data?.error || err?.message || '更新工单失败'),
   });
 
   const delMut = useMutation({
     mutationFn: api.feedbackDelete,
+    onMutate: () => setActionError(''),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['feedback-list'] });
       setConfirmDeleteId(null);
       setSelectedId(null);
     },
+    onError: (err: any) => setActionError(err?.data?.error || err?.message || '删除反馈失败'),
   });
 
   const items = (listQ.data?.items || []) as Array<Record<string, any>>;
@@ -78,6 +83,12 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
           />
         </div>
       </div>
+
+      {actionError && !selectedId && (
+        <div className="px-4 py-3 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+          {actionError}
+        </div>
+      )}
 
       <DataTable
         caption="用户反馈"
@@ -159,6 +170,11 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
                   });
                 }}
               >
+                {actionError && (
+                  <div className="px-4 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+                    {actionError}
+                  </div>
+                )}
                 <div className="flex items-center gap-3">
                   <Select
                     value={nextStatus}
@@ -173,8 +189,8 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
                       { value: 'ignored', label: '已忽略' },
                     ]}
                   />
-                  <button type="submit" className="mp-btn mp-btn-primary">
-                    更新工单
+                  <button type="submit" className="mp-btn mp-btn-primary" disabled={patchMut.isPending}>
+                    {patchMut.isPending ? '更新中...' : '更新工单'}
                   </button>
                 </div>
                 <input

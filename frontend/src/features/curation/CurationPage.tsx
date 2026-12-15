@@ -24,6 +24,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const [targetDataset, setTargetDataset] = useState('');
   const [targetSplit, setTargetSplit] = useState('train');
   const [exportMsg, setExportMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [downloadingFmt, setDownloadingFmt] = useState('');
 
   const qc = useQueryClient();
@@ -66,29 +67,35 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
 
   const triageMut = useMutation({
     mutationFn: ({ token, status }: { token: string; status: string }) => api.sampleTriage(token, status),
+    onMutate: () => setActionMsg(null),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['samples'] });
       qc.invalidateQueries({ queryKey: ['sample-duplicates'] });
     },
+    onError: (err: any) => setActionMsg({ ok: false, text: err?.data?.error || err?.message || '标注清洗状态失败' }),
   });
 
   const batchTriageMut = useMutation({
     mutationFn: ({ tokens, status }: { tokens: string[]; status: string }) => api.samplesBatchTriage(tokens, status),
+    onMutate: () => setActionMsg(null),
     onSuccess: () => {
       setSelectedTokens([]);
       qc.invalidateQueries({ queryKey: ['samples'] });
       qc.invalidateQueries({ queryKey: ['sample-duplicates'] });
     },
+    onError: (err: any) => setActionMsg({ ok: false, text: err?.data?.error || err?.message || '批量清洗失败' }),
   });
 
   const promoteMut = useMutation({
     mutationFn: () => api.samplesPromote(targetDataset, selectedTokens, targetSplit),
+    onMutate: () => setActionMsg(null),
     onSuccess: () => {
       setPromoteOpen(false);
       setSelectedTokens([]);
       qc.invalidateQueries({ queryKey: ['samples'] });
       qc.invalidateQueries({ queryKey: ['datasets'] });
     },
+    onError: (err: any) => setActionMsg({ ok: false, text: err?.data?.error || err?.message || '加入数据集失败' }),
   });
 
   const items: SampleItem[] = samplesQ.data?.items || [];
@@ -347,14 +354,19 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
               <button
                 type="button"
                 className="mp-btn"
+                disabled={batchTriageMut.isPending}
                 onClick={() => batchTriageMut.mutate({ tokens: selectedTokens, status: 'discard' })}
               >
-                批量丢弃 ({selectedTokens.length})
+                {batchTriageMut.isPending ? '处理中...' : `批量丢弃 (${selectedTokens.length})`}
               </button>
               <button
                 type="button"
                 className="mp-btn mp-btn-primary"
-                onClick={() => setPromoteOpen(true)}
+                disabled={batchTriageMut.isPending}
+                onClick={() => {
+                  setActionMsg(null);
+                  setPromoteOpen(true);
+                }}
               >
                 入集 ({selectedTokens.length})
               </button>
@@ -395,6 +407,18 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
           }`}
         >
           {exportMsg.text}
+        </div>
+      )}
+
+      {actionMsg && !focusItem && !promoteOpen && (
+        <div
+          className={`px-4 py-3 rounded-[8px] text-[13px] ${
+            actionMsg.ok
+              ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+              : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
+          }`}
+        >
+          {actionMsg.text}
         </div>
       )}
 
@@ -542,6 +566,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                           type="button"
                           className="mp-btn px-2 h-8"
                           title="保留 (K)"
+                          disabled={triageMut.isPending}
                           onClick={() => triageMut.mutate({ token: item.id, status: 'keep' })}
                         >
                           <AppIcon name="check" color="var(--accent-text)" />
@@ -550,6 +575,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                           type="button"
                           className="mp-btn px-2 h-8"
                           title="丢弃 (D)"
+                          disabled={triageMut.isPending}
                           onClick={() => triageMut.mutate({ token: item.id, status: 'discard' })}
                         >
                           <AppIcon name="x" />
@@ -558,6 +584,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                           type="button"
                           className="mp-btn mp-btn-danger px-2 h-8"
                           title="隔离 (X)"
+                          disabled={triageMut.isPending}
                           onClick={() => triageMut.mutate({ token: item.id, status: 'quarantine' })}
                         >
                           <AppIcon name="alert" color="var(--danger)" />
@@ -584,12 +611,13 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                   <button
                     type="button"
                     className="mp-btn"
+                    disabled={batchTriageMut.isPending}
                     onClick={() => {
                       const rest = grp.samples.slice(1).map((s) => s.id);
                       if (rest.length > 0) batchTriageMut.mutate({ tokens: rest, status: 'discard' });
                     }}
                   >
-                    保留首张并丢弃其余
+                    {batchTriageMut.isPending ? '处理中...' : '保留首张并丢弃其余'}
                   </button>
                 </div>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
@@ -622,6 +650,11 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
       >
         {focusItem && (
           <div className="space-y-6">
+            {actionMsg && !actionMsg.ok && (
+              <div className="px-4 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+                {actionMsg.text}
+              </div>
+            )}
             <img
               src={`/api/samples/${encodeURIComponent(focusItem.id)}/image`}
               alt={focusItem.id}
@@ -635,6 +668,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                 <button
                   type="button"
                   className="mp-btn"
+                  disabled={triageMut.isPending}
                   onClick={() => triageFocused('discard')}
                 >
                   丢弃 (D)
@@ -642,6 +676,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                 <button
                   type="button"
                   className="mp-btn mp-btn-danger"
+                  disabled={triageMut.isPending}
                   onClick={() => triageFocused('quarantine')}
                 >
                   隔离 (X)
@@ -649,6 +684,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                 <button
                   type="button"
                   className="mp-btn mp-btn-primary"
+                  disabled={triageMut.isPending}
                   onClick={() => triageFocused('keep')}
                 >
                   保留 (K)
@@ -692,12 +728,22 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
               ]}
             />
           </div>
+          {actionMsg && !actionMsg.ok && (
+            <div className="px-4 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+              {actionMsg.text}
+            </div>
+          )}
           <div className="flex justify-end gap-3">
-            <button type="button" className="mp-btn" onClick={() => setPromoteOpen(false)}>
+            <button
+              type="button"
+              className="mp-btn"
+              disabled={promoteMut.isPending}
+              onClick={() => setPromoteOpen(false)}
+            >
               取消
             </button>
             <button type="submit" className="mp-btn mp-btn-primary" disabled={!targetDataset || promoteMut.isPending}>
-              确认入集
+              {promoteMut.isPending ? '提交中...' : '确认入集'}
             </button>
           </div>
         </form>

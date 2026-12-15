@@ -41,6 +41,8 @@ export function AdminPage() {
   const [newNote, setNewNote] = useState('');
   const [repoCoreMinCommits, setRepoCoreMinCommits] = useState(15);
   const [accessFeedback, setAccessFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [adminMsg, setAdminMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmBlockLogin, setConfirmBlockLogin] = useState<string | null>(null);
 
   // Unified MCP governance state inside `access`
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
@@ -89,8 +91,15 @@ export function AdminPage() {
     setPolicyMaxTtl(Number(pol.max_token_ttl_days ?? 0));
   }, [mcpQ.data?.policy]);
 
+  // A confirmation is only valid for the current member list snapshot: any refetch
+  // (e.g. after another action or a background refresh) clears a stale confirm.
+  useEffect(() => {
+    setConfirmBlockLogin(null);
+  }, [accessQ.dataUpdatedAt]);
+
   const accessMut = useMutation({
     mutationFn: api.adminAccessMutate,
+    onMutate: () => setConfirmBlockLogin(null),
     onSuccess: (res: any) => {
       if (res?.sync_result) {
         const sr = res.sync_result;
@@ -119,34 +128,53 @@ export function AdminPage() {
   });
   const mcpMut = useMutation({
     mutationFn: api.adminMcpMutate,
+    onMutate: () => {
+      setAdminMsg(null);
+      setConfirmBlockLogin(null);
+    },
     onSuccess: () => {
       setConfirmRevokeId(null);
       setEditingToken(null);
       setEditError('');
+      setAdminMsg(null);
       qc.invalidateQueries({ queryKey: ['admin-mcp'] });
       qc.invalidateQueries({ queryKey: ['admin-access'] });
     },
     onError: (err: any) => {
-      setEditError(err?.data?.error || err?.message || '操作失败');
+      const text = err?.data?.error || err?.message || '操作失败';
+      setEditError(text);
+      setAdminMsg({ tone: 'err', text });
     },
   });
   const syncMut = useMutation({
     mutationFn: api.adminTriggerSync,
-    onSuccess: () => {
+    onMutate: () => setAdminMsg(null),
+    onSuccess: (res: any) => {
+      setAdminMsg({
+        tone: 'ok',
+        text: res?.ok === false ? `同步未完成：${res?.error || '存在失败项'}` : '同步任务已触发，列表将自动刷新',
+      });
       qc.invalidateQueries({ queryKey: ['admin-sync'] });
       qc.invalidateQueries({ queryKey: ['admin-health'] });
     },
+    onError: (err: any) => setAdminMsg({ tone: 'err', text: err?.data?.error || err?.message || '同步失败' }),
   });
   const quarMut = useMutation({
     mutationFn: api.adminQuarantineAction,
+    onMutate: () => setAdminMsg(null),
     onSuccess: () => {
       setConfirmPurgeToken(null);
       qc.invalidateQueries({ queryKey: ['admin-quar'] });
     },
+    onError: (err: any) =>
+      setAdminMsg({ tone: 'err', text: err?.data?.error || err?.message || '隔离区操作失败' }),
   });
   const unlockMut = useMutation({
     mutationFn: api.adminForceUnlock,
+    onMutate: () => setAdminMsg(null),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['admin-locks'] }),
+    onError: (err: any) =>
+      setAdminMsg({ tone: 'err', text: err?.data?.error || err?.message || '强制解锁失败' }),
   });
 
   const tabs = [
@@ -218,6 +246,18 @@ export function AdminPage() {
           ))}
         </div>
       </div>
+
+      {adminMsg && (
+        <div
+          className={`rounded-[8px] px-4 py-2.5 text-[13px] ${
+            adminMsg.tone === 'ok'
+              ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+              : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
+          }`}
+        >
+          {adminMsg.text}
+        </div>
+      )}
 
       {isAccess && (accessQ.data || mcpQ.data) && (
         <div className="mp-dashboard">
@@ -574,9 +614,10 @@ export function AdminPage() {
                       <Select
                         className="h-8 text-[13px] w-40"
                         value={m.tier}
-                        onChange={(nextTier) =>
-                          accessMut.mutate({ action: 'set_tier', login: m.login, tier: nextTier, note: m.note || '' })
-                        }
+                        onChange={(nextTier) => {
+                          setConfirmBlockLogin(null);
+                          accessMut.mutate({ action: 'set_tier', login: m.login, tier: nextTier, note: m.note || '' });
+                        }}
                         ariaLabel={`修改 @${m.login} 等级`}
                         options={[
                           { value: 'contributor', label: 'L1 · 贡献者' },
@@ -606,6 +647,7 @@ export function AdminPage() {
                           <button
                             type="button"
                             className="mp-btn h-8 px-2.5 text-[12px]"
+                            disabled={mcpMut.isPending || accessMut.isPending}
                             onClick={() => mcpMut.mutate({ action: 'revoke_user_tokens', login: m.login })}
                           >
                             清空 Token
@@ -614,22 +656,77 @@ export function AdminPage() {
                         <button
                           type="button"
                           className="mp-btn h-8 px-2.5 text-[12px]"
-                          onClick={() => accessMut.mutate({ action: 'remove', login: m.login })}
+                          disabled={accessMut.isPending}
+                          onClick={() => {
+                            setConfirmBlockLogin(null);
+                            accessMut.mutate({ action: 'remove', login: m.login });
+                          }}
                         >
                           移除
                         </button>
-                        <button
-                          type="button"
-                          className="mp-btn mp-btn-danger h-8 px-2.5 text-[12px]"
-                          onClick={() => accessMut.mutate({ action: 'block', login: m.login })}
-                        >
-                          拉黑
-                        </button>
+                        {confirmBlockLogin === m.login ? (
+                          <>
+                            <button
+                              type="button"
+                              className="mp-btn mp-btn-danger h-8 px-2.5 text-[12px]"
+                              disabled={accessMut.isPending}
+                              onClick={() => {
+                                setConfirmBlockLogin(null);
+                                accessMut.mutate({ action: 'block', login: m.login });
+                              }}
+                            >
+                              确认拉黑
+                            </button>
+                            <button
+                              type="button"
+                              className="mp-btn h-8 px-2.5 text-[12px]"
+                              disabled={accessMut.isPending}
+                              onClick={() => setConfirmBlockLogin(null)}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mp-btn mp-btn-danger h-8 px-2.5 text-[12px]"
+                            disabled={accessMut.isPending}
+                            onClick={() => setConfirmBlockLogin(m.login)}
+                          >
+                            拉黑
+                          </button>
+                        )}
                       </div>
                     ),
                   },
                 ]}
               />
+
+              {(accessQ.data.blocked || []).length > 0 && (
+                <div className="space-y-3">
+                  <h3 className="text-[16px] font-semibold">
+                    已拉黑成员 ({accessQ.data.blocked.length})
+                  </h3>
+                  <div className="flex flex-wrap gap-2">
+                    {(accessQ.data.blocked as string[]).map((login) => (
+                      <div
+                        key={login}
+                        className="inline-flex items-center gap-2 pl-3 pr-2 py-1.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]"
+                      >
+                        <span className="font-medium">@{login}</span>
+                        <button
+                          type="button"
+                          className="mp-btn h-7 px-2 text-[12px]"
+                          disabled={accessMut.isPending}
+                          onClick={() => accessMut.mutate({ action: 'unblock', login })}
+                        >
+                          解封
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {(accessQ.data.candidates || []).length > 0 && (
                 <div className="space-y-4">
@@ -901,8 +998,14 @@ export function AdminPage() {
               ['candidates', '同步贡献者'],
               ['legacy_datasets', '导入历史数据集'],
             ].map(([t, lbl]) => (
-              <button key={t} type="button" className="mp-btn" onClick={() => syncMut.mutate(t)}>
-                <AppIcon name="refresh" /> {lbl}
+              <button
+                key={t}
+                type="button"
+                className="mp-btn"
+                disabled={syncMut.isPending}
+                onClick={() => syncMut.mutate(t)}
+              >
+                <AppIcon name="refresh" /> {syncMut.isPending ? '同步中...' : lbl}
               </button>
             ))}
           </div>
@@ -969,8 +1072,13 @@ export function AdminPage() {
                   align: 'right',
                   render: (l: any) => (
                     <div className="intent-actions inline-flex">
-                      <button type="button" className="mp-btn h-8" onClick={() => unlockMut.mutate(l.item_id)}>
-                        强制解锁
+                      <button
+                        type="button"
+                        className="mp-btn h-8"
+                        disabled={unlockMut.isPending}
+                        onClick={() => unlockMut.mutate(l.item_id)}
+                      >
+                        {unlockMut.isPending ? '解锁中...' : '强制解锁'}
                       </button>
                     </div>
                   ),
@@ -999,6 +1107,7 @@ export function AdminPage() {
                       <button
                         type="button"
                         className="mp-btn h-8"
+                        disabled={quarMut.isPending}
                         onClick={() => {
                           setConfirmPurgeToken(null);
                           quarMut.mutate({ action: 'restore', token: q.token });
@@ -1019,6 +1128,7 @@ export function AdminPage() {
                         <button
                           type="button"
                           className="mp-btn mp-btn-danger h-8"
+                          disabled={quarMut.isPending}
                           onClick={() => setConfirmPurgeToken(q.token)}
                         >
                           彻底删除

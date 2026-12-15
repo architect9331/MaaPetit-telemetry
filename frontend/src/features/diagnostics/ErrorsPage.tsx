@@ -24,6 +24,7 @@ export function ErrorsPage({
   const [logQ, setLogQ] = useState('');
   const [traceFilter, setTraceFilter] = useState('');
   const [noteText, setNoteText] = useState('');
+  const [actionError, setActionError] = useState('');
   const qc = useQueryClient();
 
   const issuesQ = useQuery({
@@ -54,11 +55,13 @@ export function ErrorsPage({
 
   const actionMut = useMutation({
     mutationFn: api.errorAction,
+    onMutate: () => setActionError(''),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['errors'] });
       qc.invalidateQueries({ queryKey: ['error-detail', selectedIssueId] });
       setNoteText('');
     },
+    onError: (err: any) => setActionError(err?.data?.error || err?.message || '操作失败'),
   });
 
   const issues = (issuesQ.data?.issues || []) as Array<Record<string, any>>;
@@ -210,11 +213,18 @@ export function ErrorsPage({
           <div className="space-y-6">
             <div className="text-[16px] font-semibold">{detail.issue.title}</div>
 
+            {actionError && (
+              <div className="px-4 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+                {actionError}
+              </div>
+            )}
+
             {me.permissions.errors_triage && (
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   className="mp-btn"
+                  disabled={actionMut.isPending}
                   onClick={() => actionMut.mutate({ issue_id: detail.issue.id, action: 'status', status: 'resolved' })}
                 >
                   <AppIcon name="check" /> 标记已解决
@@ -222,6 +232,7 @@ export function ErrorsPage({
                 <button
                   type="button"
                   className="mp-btn"
+                  disabled={actionMut.isPending}
                   onClick={() => actionMut.mutate({ issue_id: detail.issue.id, action: 'status', status: 'ignored' })}
                 >
                   忽略
@@ -257,6 +268,20 @@ export function ErrorsPage({
               </div>
             )}
 
+            {Array.isArray(detail.comments) && detail.comments.length > 0 && (
+              <div className="space-y-3">
+                <h2 className="mp-title">排查备注 ({detail.comments.length})</h2>
+                <div className="space-y-2">
+                  {detail.comments.map((cm: any, i: number) => (
+                    <div key={cm.id || i} className="p-3 rounded-[8px] bg-[var(--surface)] text-[13px]">
+                      <div className="mp-meta mb-1">{cm.date_created || ''}</div>
+                      <div className="whitespace-pre-wrap">{cm.text || '—'}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {me.permissions.errors_triage && (
               <form
                 className="flex gap-2"
@@ -273,8 +298,8 @@ export function ErrorsPage({
                   value={noteText}
                   onChange={(e) => setNoteText(e.target.value)}
                 />
-                <button type="submit" className="mp-btn mp-btn-primary">
-                  保存
+                <button type="submit" className="mp-btn mp-btn-primary" disabled={actionMut.isPending}>
+                  {actionMut.isPending ? '保存中...' : '保存'}
                 </button>
               </form>
             )}

@@ -36,6 +36,7 @@ export function McpPage({ me }: { me: MeResponse }) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [editingToken, setEditingToken] = useState<McpTokenInfo | null>(null);
   const [editError, setEditError] = useState('');
+  const [actionMsg, setActionMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   // Client config & call logs filters
   const [clientFormat, setClientFormat] = useState<ClientFormat>('json');
@@ -98,6 +99,7 @@ export function McpPage({ me }: { me: MeResponse }) {
   }, [expiresInDays, ttlOptions]);
 
   const createMut = useMutation({
+    onMutate: () => setActionMsg(null),
     mutationFn: () =>
       api.createMcpToken({
         label: label.trim() || 'Coding Agent',
@@ -117,37 +119,52 @@ export function McpPage({ me }: { me: MeResponse }) {
   const updateMut = useMutation({
     mutationFn: ({ id, body }: { id: string; body: Parameters<typeof api.updateMcpToken>[1] }) =>
       api.updateMcpToken(id, body),
+    onMutate: () => setActionMsg(null),
     onSuccess: () => {
       setEditError('');
+      setActionMsg(null);
       setEditingToken(null);
       qc.invalidateQueries({ queryKey: ['mcp-tokens'] });
     },
-    onError: (err: any) => setEditError(err?.data?.error || err?.message || '更新失败'),
+    onError: (err: any) => {
+      const text = err?.data?.error || err?.message || '更新失败';
+      setEditError(text);
+      setActionMsg({ tone: 'err', text });
+    },
   });
 
   const rotateMut = useMutation({
     mutationFn: api.rotateMcpToken,
+    onMutate: () => setActionMsg(null),
     onSuccess: (res) => {
+      setActionMsg(null);
       setCreatedSecret(res.token.token);
       setSecretNote(`已轮换「${res.token.label}」密钥，旧密钥已失效`);
       qc.invalidateQueries({ queryKey: ['mcp-tokens'] });
     },
+    onError: (err: any) => setActionMsg({ tone: 'err', text: err?.data?.error || err?.message || '轮换失败' }),
   });
 
   const revokeMut = useMutation({
     mutationFn: api.revokeMcpToken,
+    onMutate: () => setActionMsg(null),
     onSuccess: () => {
       setConfirmRevokeId(null);
+      setActionMsg(null);
       qc.invalidateQueries({ queryKey: ['mcp-tokens'] });
     },
+    onError: (err: any) => setActionMsg({ tone: 'err', text: err?.data?.error || err?.message || '吊销失败' }),
   });
 
   const reqMut = useMutation({
     mutationFn: () => api.submitAccessRequest(reqTier, reqReason),
+    onMutate: () => setActionMsg(null),
     onSuccess: () => {
+      setActionMsg({ tone: 'ok', text: '提权申请已提交，等待所有者审批' });
       setReqReason('');
       qc.invalidateQueries({ queryKey: ['access-requests'] });
     },
+    onError: (err: any) => setActionMsg({ tone: 'err', text: err?.data?.error || err?.message || '提交申请失败' }),
   });
 
   const hasDatasetScope = selectedScopes.some(
@@ -243,6 +260,18 @@ export function McpPage({ me }: { me: MeResponse }) {
           ))}
         </div>
       </div>
+
+      {actionMsg && (
+        <div
+          className={`px-4 py-3 rounded-[8px] text-[13px] ${
+            actionMsg.tone === 'ok'
+              ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
+              : 'bg-[var(--danger-soft)] text-[var(--danger-text)]'
+          }`}
+        >
+          {actionMsg.text}
+        </div>
+      )}
 
       {/* Global write fuse banner */}
       {policy && !policy.global_write_enabled && (
@@ -568,9 +597,10 @@ export function McpPage({ me }: { me: MeResponse }) {
                         <button
                           type="button"
                           className="mp-btn mp-btn-danger h-8 px-2.5 text-[12px]"
+                          disabled={revokeMut.isPending}
                           onClick={() => revokeMut.mutate(t.id)}
                         >
-                          确认吊销
+                          {revokeMut.isPending ? '吊销中...' : '确认吊销'}
                         </button>
                       ) : (
                         <button

@@ -35,6 +35,7 @@ export function DatasetOrganizePage() {
   const [splitSeed, setSplitSeed] = useState(42);
   const [splitStatusScope, setSplitStatusScope] = useState('');
   const [toastMsg, setToastMsg] = useState('');
+  const [actionError, setActionError] = useState('');
 
   const debouncedSearchQ = useDebouncedValue(searchQ, 300);
 
@@ -46,6 +47,7 @@ export function DatasetOrganizePage() {
   });
 
   const notify = (msg: string) => {
+    setActionError('');
     setToastMsg(msg);
     window.setTimeout(() => setToastMsg(''), 2400);
   };
@@ -53,14 +55,17 @@ export function DatasetOrganizePage() {
   const batchMut = useMutation({
     mutationFn: (body: Parameters<typeof api.batchDatasetItems>[1]) =>
       api.batchDatasetItems(datasetId, body),
+    onMutate: () => setActionError(''),
     onSuccess: (res) => {
       setSelectedIds([]);
       setConfirmDelete(false);
+      setActionError('');
       qc.invalidateQueries({ queryKey: ['dataset-organize-items', datasetId] });
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       qc.invalidateQueries({ queryKey: ['datasets'] });
       notify(`已批量处理 ${res.updated} 项${res.skipped > 0 ? `（跳过 ${res.skipped} 项）` : ''}`);
     },
+    onError: (err: any) => setActionError(err?.data?.error || err?.message || '批量操作失败'),
   });
 
   const autoSplitMut = useMutation({
@@ -72,13 +77,16 @@ export function DatasetOrganizePage() {
         seed: splitSeed,
         status_filter: splitStatusScope,
       }),
+    onMutate: () => setActionError(''),
     onSuccess: (res) => {
       setAutoSplitOpen(false);
+      setActionError('');
       qc.invalidateQueries({ queryKey: ['dataset-organize-items', datasetId] });
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       qc.invalidateQueries({ queryKey: ['datasets'] });
       notify(`已按比例重新分配 ${res.updated} 个样本的 Split`);
     },
+    onError: (err: any) => setActionError(err?.data?.error || err?.message || '自动划分 Split 失败'),
   });
 
   // Changing a filter swaps out the visible rows; a stale selection could otherwise apply a batch
@@ -147,8 +155,11 @@ export function DatasetOrganizePage() {
           <button
             type="button"
             className="mp-btn"
-            onClick={() => setAutoSplitOpen(true)}
-            disabled={totalAll === 0}
+            onClick={() => {
+              setActionError('');
+              setAutoSplitOpen(true);
+            }}
+            disabled={totalAll === 0 || autoSplitMut.isPending}
           >
             <AppIcon name="sliders" />
             <span>自动划分 Split</span>
@@ -171,6 +182,12 @@ export function DatasetOrganizePage() {
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="px-4 py-3 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+          {actionError}
+        </div>
+      )}
 
       {/* Unified Split & Status Overview */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -536,6 +553,12 @@ export function DatasetOrganizePage() {
 
           {!ratioValid && (
             <div className="text-[13px] text-[var(--danger)]">train + val + test 比例之和必须等于 100%</div>
+          )}
+
+          {actionError && (
+            <div className="px-4 py-2.5 rounded-[8px] bg-[var(--danger-soft)] text-[var(--danger-text)] text-[13px]">
+              {actionError}
+            </div>
           )}
 
           <div className="flex justify-end gap-3 pt-2">
