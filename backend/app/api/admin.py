@@ -372,6 +372,9 @@ async def admin_trigger_sync(
     )
     db.add(job)
     await db.flush()
+    # Capture the PK now: a service that rolls back (or an expired instance after
+    # rollback) must not force a lazy load of `job.id` in the error path.
+    job_id = int(job.id)
 
     client = getattr(request.app.state, "http_client", None)
     try:
@@ -417,7 +420,7 @@ async def admin_trigger_sync(
             status_code=200,
             content={
                 "ok": sync_ok,
-                "job_id": job.id,
+                "job_id": job_id,
                 "result": res,
                 "error": sync_error,
             },
@@ -430,7 +433,6 @@ async def admin_trigger_sync(
         ref = uuid4().hex[:12]
         logger.exception("admin_sync_failed target=%s ref=%s", body.target, ref)
         error_text = f"sync_failed: {type(exc).__name__} (ref {ref})"
-        job_id = job.id
         with suppress(Exception):
             await db.rollback()
         with suppress(Exception):

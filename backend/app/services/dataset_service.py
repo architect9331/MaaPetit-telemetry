@@ -1953,10 +1953,12 @@ async def _collect_dataset_archive(
         split_stems = used_stems.setdefault(it.split, set())
         arc_name_p = Path(it.filename)
         arc_name = it.filename
-        if arc_name in split_used or arc_name_p.stem in split_stems:
+        # Compare case-insensitively: `Img.png` and `img.jpg` are distinct members
+        # on a case-sensitive filesystem but collide once unzipped on Windows/macOS.
+        if arc_name.lower() in split_used or arc_name_p.stem.lower() in split_stems:
             arc_name = f"{arc_name_p.stem}__{it.token or it.id}{arc_name_p.suffix}"
-        split_used.add(arc_name)
-        split_stems.add(Path(arc_name).stem)
+        split_used.add(arc_name.lower())
+        split_stems.add(Path(arc_name).stem.lower())
         entries.append(
             {
                 "id": it.id,

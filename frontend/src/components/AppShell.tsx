@@ -270,6 +270,8 @@ export function AppShell({
                     // A failing /auth/logout must never trap the user in the console.
                     try {
                       await api.logout();
+                    } catch {
+                      // Best effort: still leave the console below.
                     } finally {
                       window.location.href = '/login';
                     }

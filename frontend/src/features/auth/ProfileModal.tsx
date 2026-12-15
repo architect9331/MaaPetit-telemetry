@@ -185,6 +185,8 @@ export function ProfileModal({
                 // Always leave the console, even when /auth/logout fails.
                 try {
                   await api.logout();
+                } catch {
+                  // Best effort: still leave the console below.
                 } finally {
                   window.location.href = '/login';
                 }
