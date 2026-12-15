@@ -1,3 +1,15 @@
+x-backend-build: &backend-build
+  context: .
+  dockerfile: backend/Dockerfile
+
+x-database-url: &database-url postgresql+asyncpg://${POSTGRES_USER:-maapetit}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-maapetit_telemetry}
+
+# NOTE on POSTGRES_PASSWORD: Compose substitutes ${...} verbatim and cannot
+# URL-encode a value, so the password is spliced into MP_DATABASE_URL as-is.
+# Use a URL-safe password. If it must contain reserved characters
+# (@ : / ? # % &), percent-encode them and override MP_DATABASE_URL from a
+# docker-compose.override.yml for both the `migrate` and `backend` services.
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -16,25 +28,51 @@ services:
       timeout: 3s
       retries: 10
 
-  backend:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
-    restart: unless-stopped
+  # One-shot migration runner. `alembic upgrade head` is kept out of the API
+  # entrypoint (MP_RUN_MIGRATIONS=0) so that scaling the API to several replicas
+  # cannot race two migrations against each other: only this service migrates,
+  # and the API waits for it to exit successfully.
+  migrate:
+    image: maapetit-telemetry-backend:local
+    build: *backend-build
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
     depends_on:
       postgres:
         condition: service_healthy
     environment:
+      MP_DATABASE_URL: *database-url
+
+  backend:
+    image: maapetit-telemetry-backend:local
+    build: *backend-build
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
       MP_HOST: 0.0.0.0
       MP_PORT: 19426
+      MP_RUN_MIGRATIONS: "0"
       MP_SESSION_SECRET: ${MP_SESSION_SECRET:?set MP_SESSION_SECRET in .env}
-      MP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-maapetit}:${POSTGRES_PASSWORD:-maapetit}@postgres:5432/${POSTGRES_DB:-maapetit_telemetry}
+      MP_DATABASE_URL: *database-url
       CONFIG_PATH: ${CONFIG_PATH:-/app/config.json}
       MP_STATIC_DIR: /app/static
     ports:
       - "127.0.0.1:19426:19426"
     volumes:
-      - ./backend/config.example.json:/app/config.json:ro
+      # JSON config is opt-in via CONFIG_FILE (defaults to ./config.json).
+      # backend/config.example.json is deliberately NOT mounted by default: its
+      # github_client_id / github_client_secret are placeholders, and with them
+      # /auth/github/login redirects to GitHub using a bogus client id. Create
+      # your own config.json BEFORE the first `up` (`cp backend/config.example.json
+      # config.json`, then fill in real values) — otherwise Compose creates an
+      # empty *directory* at the missing source path, the app then skips the
+      # non-file path, and MP_* env vars alone drive the settings (MP_* env vars
+      # take precedence over JSON values).
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
       - telemetry_storage:/var/lib/maapetit-telemetry
 
 volumes:

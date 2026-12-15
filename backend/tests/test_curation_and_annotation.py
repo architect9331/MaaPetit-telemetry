@@ -514,22 +514,55 @@ async def test_unified_organization_and_multi_format_export(test_env):
 @pytest.mark.asyncio
 async def test_streaming_export_cleanup_and_spa_fallback(tmp_path, monkeypatch):
     import glob
+    import tempfile
+
     from fastapi.testclient import TestClient
+
+    from app.api import curation as curation_api
+    from app.api import datasets as datasets_api
     from app.core.config import Settings
     from app.main import create_app
 
     export_tmp = tmp_path / "export_tmp"
     export_tmp.mkdir()
     monkeypatch.setenv("TMPDIR", str(export_tmp))
+    # `tempfile.gettempdir()` caches its result in `tempfile.tempdir`, which may
+    # already be populated by earlier tests in this session.
+    monkeypatch.setattr(tempfile, "tempdir", str(export_tmp))
+
+    # record every temp archive the streaming exports hand to their BackgroundTask
+    cleaned: list[Path] = []
+
+    def _recording_cleanup(path: Path) -> None:
+        cleaned.append(Path(path))
+        path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(datasets_api, "_cleanup_temp_file", _recording_cleanup)
+    monkeypatch.setattr(curation_api, "_cleanup_temp_file", _recording_cleanup)
 
     static_dir = tmp_path / "dist"
     (static_dir / "assets").mkdir(parents=True)
     (static_dir / "index.html").write_text("<html><body>SPA_INDEX</body></html>", encoding="utf-8")
     (static_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
 
+    samples_dir = tmp_path / "samples"
+    datasets_dir = tmp_path / "datasets"
+    data_dir = tmp_path / "state"
+    for d in (samples_dir, datasets_dir, data_dir):
+        d.mkdir(parents=True)
+
+    sdir = samples_dir / "startup_ocean" / "day_bright"
+    sdir.mkdir(parents=True)
+    (sdir / "20261214-090000_v0.2.6-beta.5_aabbccddeeff_00112233440a.png").write_bytes(
+        _make_png_bytes((30, 130, 210), stripe=True)
+    )
+
     cfg = Settings(
         database_url="sqlite+aiosqlite:///:memory:",
         static_dir=static_dir,
+        samples_dir=samples_dir,
+        datasets_dir=datasets_dir,
+        data_dir=data_dir,
         enable_network_sync=False,
         dev_bypass_login="architect9331",
         dev_bypass_tier="owner",
@@ -545,6 +578,64 @@ async def test_streaming_export_cleanup_and_spa_fallback(tmp_path, monkeypatch):
         r_asset = tc.get("/assets/app.js")
         assert r_asset.status_code == 200 and "console.log" in r_asset.text
         assert tc.get("/api/notfound").status_code == 404
+
+        # Seed one sample -> dataset item -> approved annotation so the ad-hoc
+        # dataset export actually streams a ZIP out of the temp dir.
+        assert tc.post("/api/admin/sync", json={"target": "samples"}).status_code == 200
+        samples = tc.get("/api/samples").json()["items"]
+        assert len(samples) == 1
+
+        r_ds = tc.post(
+            "/api/datasets",
+            json={
+                "id": "stream_det_v1",
+                "name": "Stream Det",
+                "task_type": "yolo",
+                "classes": [{"id": 0, "name": "fish", "label": "鱼影"}],
+            },
+        )
+        assert r_ds.status_code == 201
+        r_prom = tc.post(
+            "/api/samples/promote",
+            json={"dataset_id": "stream_det_v1", "sample_tokens": [samples[0]["id"]], "split": "train"},
+        )
+        assert r_prom.status_code == 200 and r_prom.json()["promoted"] == 1
+        items = tc.get("/api/datasets/stream_det_v1/items").json()["items"]
+        assert len(items) == 1
+        r_ann = tc.post(
+            f"/api/datasets/items/{items[0]['id']}/annotations",
+            json={"boxes": [{"cls": 0, "cx": 0.5, "cy": 0.5, "w": 0.4, "h": 0.4}], "auto_approve": True},
+        )
+        assert r_ann.status_code == 200
+
+        # Streaming dataset export: consume the whole response, then the
+        # background cleanup task must have removed the temp archive.
+        r_export = tc.get("/api/datasets/stream_det_v1/export?format=standard&statuses=approved")
+        assert r_export.status_code == 200
+        assert r_export.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(r_export.content)) as zf:
+            export_names = set(zf.namelist())
+        assert "manifest.json" in export_names
+        assert any(n.startswith("images/") for n in export_names)
+        assert len(cleaned) == 1, "dataset export never produced a temp archive"
+        ds_tmp = cleaned[0]
+        assert ds_tmp.parent == export_tmp, f"temp archive escaped TMPDIR: {ds_tmp}"
+        assert ds_tmp.name.startswith("mp_ds_export_") and ds_tmp.name.endswith(".zip")
+        assert not ds_tmp.exists()
+
+        # Streaming samples archive export cleans up the same way.
+        r_szip = tc.get("/api/samples/export?format=zip")
+        assert r_szip.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(r_szip.content)) as zf:
+            assert "samples_manifest.csv" in set(zf.namelist())
+        assert len(cleaned) == 2, "samples export never produced a temp archive"
+        samples_tmp = cleaned[1]
+        assert samples_tmp.parent == export_tmp
+        assert samples_tmp.name.startswith("mp_samples_export_")
+        assert not samples_tmp.exists()
+
+        # Nothing leaked into TMPDIR after both streams were consumed.
         assert glob.glob(str(export_tmp / "mp_*_export_*.zip")) == []
+        assert list(export_tmp.iterdir()) == []
 
 
