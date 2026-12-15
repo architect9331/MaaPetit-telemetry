@@ -350,7 +350,7 @@ async def test_granular_mcp_scopes_datasets_lifecycle_and_policy(test_env):
     )
     await client.post(
         "/api/datasets",
-        json={"id": "ai_seg_v1", "name": "Seg", "task_type": "seg", "classes": [{"id": 0, "name": "water", "label": "海面"}]},
+        json={"id": "ai_seg_v1", "name": "Seg", "task_type": "seg", "classes": [{"id": 1, "name": "water", "label": "海面"}]},
         cookies=l3_cookies,
     )
 

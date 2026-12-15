@@ -210,11 +210,11 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "name": "curation_next_batch",
         "min_rank": 3,
         "required_scope": "dataset:read",
-        "description": "Fetch a batch of UID-masked raw samples for cleaning/triage with 10-minute signed image URLs, pHash metadata, and optional near-duplicate hints (L3+).",
+        "description": "Fetch a batch of UID-masked raw samples for cleaning/triage with 10-minute signed image URLs, pHash metadata, and optional near-duplicate hints (L3+). Quarantined samples are always excluded.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "triage_status": {"type": "string", "enum": ["pending", "keep", "discard", "quarantine", ""], "description": "Default 'pending'."},
+                "triage_status": {"type": "string", "enum": ["pending", "keep", "discard", ""], "description": "Default 'pending'. Quarantined samples are always excluded."},
                 "scene": {"type": "string"},
                 "lighting": {"type": "string"},
                 "limit": {"type": "integer", "description": "Max items (1-36, default 12)."},
@@ -226,7 +226,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
         "name": "curation_triage",
         "min_rank": 3,
         "required_scope": "curation:write",
-        "description": "Submit single or batch AI triage decisions ('keep', 'discard', 'quarantine') for raw samples. Requires 'curation:write' token scope (L3+).",
+        "description": "Submit single or batch AI triage decisions ('keep', 'discard', 'quarantine') for raw samples. AI agents cannot overwrite human triage decisions, and only the Owner can restore quarantined samples. Requires 'curation:write' token scope (L3+).",
         "inputSchema": {
             "type": "object",
             "required": ["items"],

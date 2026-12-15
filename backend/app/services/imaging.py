@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -52,19 +54,72 @@ def hamming_distance_hex(h1: str, h2: str) -> int:
         return 64
 
 
+# Hard upper bounds so a single annotation payload cannot exhaust CPU/memory or
+# make a dataset unreadable/unexportable. Enforced before anything is persisted.
+MAX_BOXES = 1000
+MAX_POLYGONS = 500
+MAX_POINTS_PER_POLYGON = 2000
+MAX_TOTAL_POLYGON_POINTS = 10000
+
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _parse_class_id(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} invalid class id")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{label} invalid class id")
+        return int(value)
+    if isinstance(value, str) and _INT_RE.match(value.strip()):
+        return int(value.strip())
+    raise ValueError(f"{label} invalid class id")
+
+
+def _finite_float(value: Any, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be numeric")
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be numeric") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"{label} must be finite")
+    return v
+
+
+def _parse_conf(raw: Any, label: str) -> float | None:
+    if raw is None:
+        return None
+    conf = _finite_float(raw, f"{label} conf")
+    if not (0.0 <= conf <= 1.0):
+        raise ValueError(f"{label} conf must be in [0,1]")
+    return round(conf, 4)
+
+
 def validate_yolo_boxes(boxes: list[dict[str, Any]], valid_class_ids: set[int]) -> list[dict[str, Any]]:
+    if not isinstance(boxes, list):
+        raise ValueError("boxes must be a list")
+    if len(boxes) > MAX_BOXES:
+        raise ValueError(f"too many boxes (max {MAX_BOXES})")
     cleaned: list[dict[str, Any]] = []
     for i, b in enumerate(boxes):
         if not isinstance(b, dict):
             raise ValueError(f"box[{i}] must be an object")
+        label = f"box[{i}]"
         try:
-            cls_id = int(b["cls"])
-            cx = float(b["cx"])
-            cy = float(b["cy"])
-            w = float(b["w"])
-            h = float(b["h"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"box[{i}] missing or invalid numeric fields") from exc
+            cls_id = _parse_class_id(b["cls"], label)
+        except KeyError as exc:
+            raise ValueError(f"{label} missing class id") from exc
+        try:
+            cx = _finite_float(b["cx"], f"{label} cx")
+            cy = _finite_float(b["cy"], f"{label} cy")
+            w = _finite_float(b["w"], f"{label} w")
+            h = _finite_float(b["h"], f"{label} h")
+        except KeyError as exc:
+            raise ValueError(f"{label} missing or invalid numeric fields") from exc
         if cls_id not in valid_class_ids:
             raise ValueError(f"box[{i}] unknown class id {cls_id}")
         if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
@@ -78,37 +133,51 @@ def validate_yolo_boxes(boxes: list[dict[str, Any]], valid_class_ids: set[int]) 
             "w": round(w, 6),
             "h": round(h, 6),
         }
-        if b.get("conf") is not None:
-            item["conf"] = round(float(b["conf"]), 4)
+        conf = _parse_conf(b.get("conf"), f"box[{i}]")
+        if conf is not None:
+            item["conf"] = conf
         cleaned.append(item)
     return cleaned
 
 
 def validate_polygons(polygons: list[dict[str, Any]], valid_class_ids: set[int]) -> list[dict[str, Any]]:
+    if not isinstance(polygons, list):
+        raise ValueError("polygons must be a list")
+    if len(polygons) > MAX_POLYGONS:
+        raise ValueError(f"too many polygons (max {MAX_POLYGONS})")
     cleaned: list[dict[str, Any]] = []
+    total_points = 0
     for i, p in enumerate(polygons):
         if not isinstance(p, dict):
             raise ValueError(f"polygon[{i}] must be an object")
+        label = f"polygon[{i}]"
         try:
-            cls_id = int(p["cls"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"polygon[{i}] invalid class id") from exc
+            cls_id = _parse_class_id(p["cls"], label)
+        except KeyError as exc:
+            raise ValueError(f"{label} invalid class id") from exc
         if cls_id not in valid_class_ids:
             raise ValueError(f"polygon[{i}] unknown class id {cls_id}")
         pts = p.get("points")
         if not isinstance(pts, list) or len(pts) < 3:
             raise ValueError(f"polygon[{i}] needs at least 3 points")
+        if len(pts) > MAX_POINTS_PER_POLYGON:
+            raise ValueError(f"polygon[{i}] too many points (max {MAX_POINTS_PER_POLYGON})")
+        total_points += len(pts)
+        if total_points > MAX_TOTAL_POLYGON_POINTS:
+            raise ValueError(f"too many total polygon points (max {MAX_TOTAL_POLYGON_POINTS})")
         norm_pts: list[list[float]] = []
         for pt in pts:
             if not isinstance(pt, (list, tuple)) or len(pt) != 2:
                 raise ValueError(f"polygon[{i}] point must be [x, y]")
-            x, y = float(pt[0]), float(pt[1])
+            x = _finite_float(pt[0], f"polygon[{i}] point x")
+            y = _finite_float(pt[1], f"polygon[{i}] point y")
             if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
                 raise ValueError(f"polygon[{i}] point ({x}, {y}) out of [0,1] bounds")
             norm_pts.append([round(x, 6), round(y, 6)])
         item: dict[str, Any] = {"cls": cls_id, "points": norm_pts}
-        if p.get("conf") is not None:
-            item["conf"] = round(float(p["conf"]), 4)
+        conf = _parse_conf(p.get("conf"), f"polygon[{i}]")
+        if conf is not None:
+            item["conf"] = conf
         cleaned.append(item)
     return cleaned
 

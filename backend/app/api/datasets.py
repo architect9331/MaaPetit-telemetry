@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,7 @@ class ClaimBody(BaseModel):
 
 class ReleaseBody2(BaseModel):
     client_session_id: str = ""
+    force: bool = False
 
 
 class ClaimNextBody(BaseModel):
@@ -377,12 +379,14 @@ async def api_item_release(
     user: dict[str, Any] = Depends(require_permission("annotate")),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
+    force_requested = bool(body.force) if body else False
+    can_force = bool(user.get("permissions", {}).get("force_unlock"))
     code, payload = await release_dataset_item(
         db,
         item_id=item_id,
         actor=user["login"],
         session_id=body.client_session_id if body else "",
-        force=bool(user.get("permissions", {}).get("force_unlock")),
+        force=force_requested and can_force,
     )
     return JSONResponse(status_code=code, content=payload)
 
@@ -561,7 +565,9 @@ async def api_dataset_releases(
                 "zip_size_bytes": r.zip_size_bytes,
                 "status": r.status,
                 "created_by": r.created_by,
-                "created_at": int(r.created_at.timestamp()),
+                "created_at": int(
+                    (r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=timezone.utc)).timestamp()
+                ),
             }
             for r in rows
         ],

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -342,10 +343,13 @@ async def query_samples(
     version: str = "",
     triage_status: str = "",
     include_unreleased: bool = False,
+    exclude_quarantine: bool = False,
     offset: int = 0,
     limit: int = 36,
 ) -> dict[str, Any]:
     base_conds: list[Any] = []
+    if exclude_quarantine:
+        base_conds.append(RawSample.triage_status != "quarantine")
     if not include_unreleased:
         official = {
             normalize_version(str(v or "")).lower()
@@ -556,6 +560,43 @@ async def find_sample_duplicates(
     }
 
 
+def _clean_unit_confidence(value: Any, *, label: str = "confidence") -> float | None:
+    """Validate an optional machine confidence: finite, non-bool, within [0, 1]."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be numeric")
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be numeric") from exc
+    if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+        raise ValueError(f"{label} must be a finite number in [0,1]")
+    return v
+
+
+def _triage_guard(
+    sample: RawSample,
+    *,
+    status: str,
+    source: str,
+    actor_tier: str,
+    allow_quarantine_restore: bool,
+) -> tuple[int, dict[str, Any]] | None:
+    """Human-in-the-loop guardrails for sample triage.
+
+    - AI agents may never overwrite a decision a human already made.
+    - Quarantined samples (potentially containing PII/UIDs) may only be changed
+      by the Owner or by an explicit restore path.
+    """
+    is_owner = str(actor_tier or "").strip().lower() == "owner"
+    if source == "ai_mcp" and sample.triage_source == "human":
+        return 409, {"ok": False, "error": "human_triage_protected"}
+    if sample.triage_status == "quarantine" and not (allow_quarantine_restore or is_owner):
+        return 403, {"ok": False, "error": "quarantine_owner_only"}
+    return None
+
+
 async def triage_sample(
     db: AsyncSession,
     *,
@@ -566,18 +607,33 @@ async def triage_sample(
     source: str = "human",
     note: str = "",
     confidence: float | None = None,
+    allow_quarantine_restore: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     if status not in ("pending", "keep", "discard", "quarantine"):
         return 400, {"ok": False, "error": "invalid_triage_status"}
+    clean_source = str(source or "human").strip() or "human"
+    try:
+        clean_confidence = _clean_unit_confidence(confidence)
+    except ValueError:
+        return 400, {"ok": False, "error": "invalid_confidence"}
     sample = (await db.execute(select(RawSample).where(RawSample.token == token.strip()))).scalar_one_or_none()
     if sample is None:
         return 404, {"ok": False, "error": "sample_not_found"}
+    blocked = _triage_guard(
+        sample,
+        status=status,
+        source=clean_source,
+        actor_tier=actor_tier,
+        allow_quarantine_restore=allow_quarantine_restore,
+    )
+    if blocked is not None:
+        return blocked
 
     sample.triage_status = status
-    sample.triage_source = source
+    sample.triage_source = clean_source
     sample.triage_by = actor
     sample.triage_note = str(note or "").strip()[:400]
-    sample.triage_confidence = float(confidence) if confidence is not None else None
+    sample.triage_confidence = clean_confidence
     sample.triaged_at = utcnow()
     await record_audit(
         db,
@@ -586,7 +642,7 @@ async def triage_sample(
         category="curation",
         action="triage_sample",
         target=sample.token,
-        detail={"status": status, "source": source, "note": sample.triage_note},
+        detail={"status": status, "source": clean_source, "note": sample.triage_note},
     )
     await db.commit()
     return 200, {"ok": True, "sample": _sample_dict(sample)}
@@ -601,17 +657,32 @@ async def batch_triage_samples(
     actor_tier: str,
     source: str = "human",
     note: str = "",
+    allow_quarantine_restore: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     if status not in ("pending", "keep", "discard", "quarantine"):
         return 400, {"ok": False, "error": "invalid_triage_status"}
+    clean_source = str(source or "human").strip() or "human"
     clean_tokens = [str(t).strip() for t in tokens if str(t).strip()][:200]
     if not clean_tokens:
         return 400, {"ok": False, "error": "empty_tokens"}
     rows = (await db.execute(select(RawSample).where(RawSample.token.in_(clean_tokens)))).scalars().all()
+    # Validate the whole batch before mutating anything: a batch that touches a
+    # protected/quarantined sample must fail closed instead of partially writing.
+    for s in rows:
+        blocked = _triage_guard(
+            s,
+            status=status,
+            source=clean_source,
+            actor_tier=actor_tier,
+            allow_quarantine_restore=allow_quarantine_restore,
+        )
+        if blocked is not None:
+            code, payload = blocked
+            return code, {**payload, "token": s.token}
     now = utcnow()
     for s in rows:
         s.triage_status = status
-        s.triage_source = source
+        s.triage_source = clean_source
         s.triage_by = actor
         s.triage_note = str(note or "").strip()[:400]
         s.triaged_at = now
@@ -622,7 +693,7 @@ async def batch_triage_samples(
         category="curation",
         action="batch_triage",
         target=f"{len(rows)} samples",
-        detail={"status": status, "source": source, "tokens": clean_tokens[:20]},
+        detail={"status": status, "source": clean_source, "tokens": clean_tokens[:20]},
     )
     await db.commit()
     return 200, {"ok": True, "updated": len(rows), "status": status}
@@ -786,8 +857,8 @@ def _dataset_dict(
         "classes_version": int(getattr(ds, "classes_version", 1) or 1),
         "default_split_ratios": ds.default_split_ratios,
         "created_by": ds.created_by,
-        "created_at": int(ds.created_at.timestamp()),
-        "updated_at": int(ds.updated_at.timestamp()),
+        "created_at": int(_as_utc(ds.created_at).timestamp()),
+        "updated_at": int(_as_utc(ds.updated_at).timestamp()),
         "status_counts": counts or {},
         "split_counts": split_counts or {},
         "total_items": sum((counts or {}).values()),
@@ -796,6 +867,56 @@ def _dataset_dict(
         "zip_sha256": latest_release.zip_sha256 if latest_release else "",
         "latest_release_id": latest_release.id if latest_release else None,
     }
+
+
+def _validate_and_normalize_classes(
+    classes: Any,
+    task_type: str,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    if not isinstance(classes, list) or not (1 <= len(classes) <= 255):
+        return None, "invalid_classes_count"
+    min_id = 1 if task_type == "seg" else 0
+    seen_ids: set[int] = set()
+    cleaned: list[dict[str, Any]] = []
+    for raw in classes:
+        if not isinstance(raw, dict):
+            return None, "invalid_class_entry"
+        raw_id = raw.get("id")
+        if isinstance(raw_id, bool):
+            return None, "invalid_class_id"
+        if isinstance(raw_id, float) and not raw_id.is_integer():
+            return None, "invalid_class_id"
+        try:
+            cls_id = int(raw_id)
+        except (KeyError, TypeError, ValueError):
+            return None, "invalid_class_id"
+        if cls_id < min_id or cls_id > 255:
+            return None, f"class_id_out_of_range:{cls_id}"
+        if cls_id in seen_ids:
+            return None, f"duplicate_class_id:{cls_id}"
+        seen_ids.add(cls_id)
+
+        clean_label = str(raw.get("label") or raw.get("name") or "").strip()[:60]
+        clean_name = str(raw.get("name") or clean_label).strip()[:60]
+        if not clean_label or not clean_name:
+            return None, "class_label_required"
+
+        raw_col = raw.get("color")
+        if isinstance(raw_col, (list, tuple)) and len(raw_col) == 4:
+            try:
+                norm_col = [max(0, min(255, int(v))) for v in raw_col]
+            except (TypeError, ValueError):
+                norm_col = [0, 113, 227, 160]
+        else:
+            norm_col = [0, 113, 227, 160]
+
+        cleaned.append({
+            "id": cls_id,
+            "name": clean_name,
+            "label": clean_label,
+            "color": norm_col,
+        })
+    return cleaned, ""
 
 
 async def create_dataset(
@@ -818,13 +939,16 @@ async def create_dataset(
         return 409, {"ok": False, "error": "dataset_already_exists"}
     if not classes:
         return 400, {"ok": False, "error": "classes_required"}
+    cleaned_classes, class_err = _validate_and_normalize_classes(classes, task_type)
+    if class_err or cleaned_classes is None:
+        return 400, {"ok": False, "error": class_err or "invalid_classes_count"}
 
     ds = Dataset(
         id=ds_id,
         name=str(name or ds_id).strip()[:120],
         description=str(description or "").strip(),
         task_type=task_type,
-        classes=classes,
+        classes=cleaned_classes,
         created_by=actor,
     )
     db.add(ds)
@@ -861,45 +985,10 @@ async def update_dataset_classes(
             "classes_version": current_cls_ver,
             "dataset": _dataset_dict(ds),
         }
-    if not isinstance(classes, list) or not (1 <= len(classes) <= 255):
-        return 400, {"ok": False, "error": "invalid_classes_count"}
-
-    min_id = 1 if ds.task_type == "seg" else 0
-    seen_ids: set[int] = set()
-    cleaned: list[dict[str, Any]] = []
-    for raw in classes:
-        if not isinstance(raw, dict):
-            return 400, {"ok": False, "error": "invalid_class_entry"}
-        try:
-            cls_id = int(raw["id"])
-        except (KeyError, TypeError, ValueError):
-            return 400, {"ok": False, "error": "invalid_class_id"}
-        if cls_id < min_id or cls_id > 255:
-            return 400, {"ok": False, "error": f"class_id_out_of_range:{cls_id}"}
-        if cls_id in seen_ids:
-            return 400, {"ok": False, "error": f"duplicate_class_id:{cls_id}"}
-        seen_ids.add(cls_id)
-
-        clean_label = str(raw.get("label") or raw.get("name") or "").strip()[:60]
-        clean_name = str(raw.get("name") or clean_label).strip()[:60]
-        if not clean_label or not clean_name:
-            return 400, {"ok": False, "error": "class_label_required"}
-
-        raw_col = raw.get("color")
-        if isinstance(raw_col, (list, tuple)) and len(raw_col) == 4:
-            try:
-                norm_col = [max(0, min(255, int(v))) for v in raw_col]
-            except (TypeError, ValueError):
-                norm_col = [0, 113, 227, 160]
-        else:
-            norm_col = [0, 113, 227, 160]
-
-        cleaned.append({
-            "id": cls_id,
-            "name": clean_name,
-            "label": clean_label,
-            "color": norm_col,
-        })
+    cleaned_opt, class_err = _validate_and_normalize_classes(classes, ds.task_type)
+    if class_err or cleaned_opt is None:
+        return 400, {"ok": False, "error": class_err or "invalid_classes_count"}
+    cleaned = cleaned_opt
 
     used_rows = (
         await db.execute(
@@ -1157,12 +1246,23 @@ async def resolve_dataset_file(
 
 
 async def _lock_item_row(db: AsyncSession, item_id: int) -> DatasetItem | None:
+    """Lock and freshly reload a DatasetItem, bypassing any stale identity-map state.
+
+    The session uses `expire_on_commit=False`; without `populate_existing` a
+    `SELECT ... FOR UPDATE` would return the already-loaded (stale) ORM object
+    and silently ignore concurrent human approvals/lock changes.
+    """
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         return (
-            await db.execute(select(DatasetItem).where(DatasetItem.id == item_id).with_for_update())
+            await db.execute(
+                select(DatasetItem)
+                .where(DatasetItem.id == item_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
         ).scalar_one_or_none()
-    return await db.get(DatasetItem, item_id)
+    return await db.get(DatasetItem, item_id, populate_existing=True)
 
 
 # Sources that are machine-generated. They share the human-in-the-loop guardrails
@@ -1285,6 +1385,7 @@ async def claim_next_dataset_item(
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         stmt = stmt.with_for_update(skip_locked=True)
+    stmt = stmt.execution_options(populate_existing=True)
 
     item = (await db.execute(stmt)).scalar_one_or_none()
     if item is None:
@@ -1325,7 +1426,10 @@ async def release_dataset_item(
     item.lock_expires_at = None
     if item.status == "annotating" and item.current_annotation_id is None:
         item.status = "pending"
-    if force and prev_owner:
+    # Only an explicit force that actually overrode a lock conflict is a
+    # force-unlock: an Owner releasing a free item or their own lock must not
+    # leave a misleading `force_unlock` audit entry.
+    if force and conflict and prev_owner:
         await record_audit(
             db,
             actor=actor,
@@ -1368,6 +1472,16 @@ async def submit_annotation(
 
     now = utcnow()
     clean_sid = str(session_id or "").strip()[:64]
+    # Machine submissions must always report the human-protection guardrail before
+    # lock state: an approved / in-review item is protected regardless of who holds
+    # its annotation lease, and MCP callers rely on this specific error code.
+    if source in MACHINE_ANNOTATION_SOURCES and item.status in ("approved", "in_review") and not force_overwrite:
+        return 409, {
+            "ok": False,
+            "error": "human_annotation_protected",
+            "item": await _serialize_item(db, item),
+        }
+
     conflict, same_user_other_tab = _check_lock_conflict(item, now, actor, clean_sid)
     if conflict:
         return 409, {
@@ -1376,13 +1490,6 @@ async def submit_annotation(
             "lock_owner": item.lock_owner,
             "same_user_other_tab": same_user_other_tab,
             "lock_expires_at": int(_as_utc(item.lock_expires_at).timestamp()) if item.lock_expires_at else 0,
-            "item": await _serialize_item(db, item),
-        }
-
-    if source in MACHINE_ANNOTATION_SOURCES and item.status in ("approved", "in_review") and not force_overwrite:
-        return 409, {
-            "ok": False,
-            "error": "human_annotation_protected",
             "item": await _serialize_item(db, item),
         }
 
@@ -1401,11 +1508,16 @@ async def submit_annotation(
                 "item": await _serialize_item(db, item),
             }
 
+    try:
+        clean_confidence = _clean_unit_confidence(confidence)
+    except ValueError as exc:
+        return 400, {"ok": False, "error": f"invalid_annotation: {exc}"}
+
     valid_cls = {int(c["id"]) for c in (ds.classes or []) if isinstance(c, dict) and "id" in c}
     try:
         clean_boxes = validate_yolo_boxes(boxes or [], valid_cls) if ds.task_type == "yolo" else []
         clean_polys = validate_polygons(polygons or [], valid_cls) if ds.task_type == "seg" else []
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         return 400, {"ok": False, "error": f"invalid_annotation: {exc}"}
 
     max_ver = (
@@ -1442,7 +1554,7 @@ async def submit_annotation(
         version=next_ver,
         source=source,
         model_hint=str(model_hint or "").strip()[:120],
-        confidence=float(confidence) if confidence is not None else None,
+        confidence=clean_confidence,
         author=actor.lower(),
         boxes=clean_boxes,
         polygons=clean_polys,
@@ -1566,7 +1678,7 @@ async def get_annotation_history(db: AsyncSession, item_id: int) -> tuple[int, d
                 "box_count": len(a.boxes),
                 "polygon_count": len(a.polygons),
                 "note": a.note,
-                "created_at": int(a.created_at.timestamp()),
+                "created_at": int(_as_utc(a.created_at).timestamp()),
             }
             for a in anns
         ],
@@ -1685,7 +1797,7 @@ def _release_dict(rel_row: DatasetRelease, ds: Dataset | None = None) -> dict[st
         "zip_size_bytes": rel_row.zip_size_bytes,
         "status": rel_row.status,
         "created_by": rel_row.created_by,
-        "created_at": int(rel_row.created_at.timestamp()),
+        "created_at": int(_as_utc(rel_row.created_at).timestamp()),
     }
     if ds is not None:
         out["dataset_name"] = ds.name
@@ -2174,40 +2286,53 @@ _RELEASE_BUILD_STALE_SECONDS = 30 * 60
 
 
 async def _release_reservation_is_stale(db: AsyncSession, dup: DatasetRelease) -> bool:
-    """Delete an abandoned `building` placeholder and report that its tag is free."""
+    """Delete an abandoned `building` placeholder and report that its tag is free.
+
+    Deletion is conditional on the row STILL being a stale `building` row: if a
+    concurrent build already promoted it to `ready` after we read `dup`, we must
+    not delete the live release (or free its tag for a second writer).
+    """
     if dup.status != "building" or dup.created_at is None:
         return False
     if (_as_utc(dup.created_at) + timedelta(seconds=_RELEASE_BUILD_STALE_SECONDS)) > utcnow():
         return False
-    await db.delete(dup)
+    res = await db.execute(
+        delete(DatasetRelease).where(
+            DatasetRelease.id == dup.id,
+            DatasetRelease.status == "building",
+        )
+    )
     await db.commit()
-    return True
+    return int(res.rowcount or 0) > 0
 
 
-async def _discard_release_reservation(db: AsyncSession, rel_id: int) -> None:
+async def _discard_release_reservation(db: AsyncSession, rel_id: int) -> bool:
     """Best-effort removal of a `building` placeholder; never raises.
 
     Called on every failure path so a rejected build never leaves a tag blocked
     (or a phantom release row) behind. Takes the row id (not the ORM object) so a
     poisoned session can be rolled back first without depending on expired state.
+    Returns True only when THIS call actually removed the reservation row.
     """
     rid = int(rel_id or 0)
     if not rid:
-        return
+        return False
     try:
         await db.rollback()
     except Exception:
         pass
     try:
-        row = await db.get(DatasetRelease, rid)
+        row = await db.get(DatasetRelease, rid, populate_existing=True)
         if row is not None and row.status == "building":
             await db.delete(row)
             await db.commit()
+            return True
     except Exception:
         try:
             await db.rollback()
         except Exception:
             pass
+    return False
 
 
 async def build_dataset_release(
@@ -2292,6 +2417,26 @@ async def build_dataset_release(
             return 400, {"ok": False, "error": "no_matching_items_for_export"}
 
         zsha, zsize = await asyncio.to_thread(_sha256_file_and_size, tmp_path)
+
+        # Re-verify — under a row lock on PostgreSQL — that our reservation is
+        # still the live `building` owner of this tag. End the read transaction
+        # first so a concurrent stale-reclaim is visible on SQLite too.
+        # A stale build that was reclaimed by a newer build must abort HERE,
+        # before touching the shared archive path, so it can never overwrite
+        # the newer ready ZIP.
+        await db.commit()
+        verify_stmt = select(DatasetRelease).where(DatasetRelease.id == rel_id)
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            verify_stmt = verify_stmt.with_for_update()
+        live_row = (
+            await db.execute(verify_stmt.execution_options(populate_existing=True))
+        ).scalar_one_or_none()
+        if live_row is None or live_row.status != "building":
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+            return 409, {"ok": False, "error": "release_build_superseded"}
+        rel_row = live_row
+
         await asyncio.to_thread(os.replace, tmp_path, zip_path)
         published = True
     except BaseException:
@@ -2316,9 +2461,10 @@ async def build_dataset_release(
         )
         await db.commit()
     except BaseException:
-        await _discard_release_reservation(db, rel_id)
-        if published:
-            # The reservation is gone, so nothing references the published ZIP.
+        # Only clean the published ZIP when this call still owned the
+        # reservation; never delete a ZIP another build has since published.
+        removed = await _discard_release_reservation(db, rel_id)
+        if published and removed:
             await asyncio.to_thread(zip_path.unlink, missing_ok=True)
         raise
     await db.refresh(rel_row)
@@ -2369,9 +2515,10 @@ async def export_dataset_adhoc(
             commit=True,
         )
         return 200, tmp_path, f"{ds.id}-{fmt}.zip"
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
         raise
+
 
 async def delete_dataset_release(
     db: AsyncSession,
@@ -2492,16 +2639,16 @@ async def export_samples_archive(
     try:
         await asyncio.to_thread(_build_samples_zip)
         return 200, tmp_path, "maapetit_samples.zip"
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
         raise
 
 
 async def import_legacy_datasets(db: AsyncSession, settings: Settings, *, actor: str = "system") -> dict[str, Any]:
     """Import legacy `datasets_dir/manifest.json` datasets, items, labels/masks, and archives into PG."""
     root = Path(settings.datasets_dir)
-    manifest_path = root / "manifest.json"
-    if not manifest_path.is_file():
+    manifest_path = safe_resolve_under(root, "manifest.json")
+    if manifest_path is None or not manifest_path.is_file():
         return {"ok": True, "available": False, "datasets": 0, "items": 0}
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     ds_list = raw.get("datasets") if isinstance(raw, dict) else []
@@ -2516,8 +2663,8 @@ async def import_legacy_datasets(db: AsyncSession, settings: Settings, *, actor:
         ds_id = str(entry.get("id") or "").strip()
         if not DATASET_ID_RE.match(ds_id):
             continue
-        ds_root = root / ds_id
-        if not ds_root.is_dir():
+        ds_root = safe_resolve_under(root, ds_id)
+        if ds_root is None or not ds_root.is_dir():
             continue
         task_type = str(entry.get("task_type") or "seg")
         if task_type not in ("yolo", "seg"):
@@ -2536,15 +2683,18 @@ async def import_legacy_datasets(db: AsyncSession, settings: Settings, *, actor:
             imported_ds += 1
             await db.flush()
 
-        img_root = ds_root / "images"
-        if img_root.is_dir():
+        img_root = safe_resolve_under(root, f"{ds_id}/images")
+        if img_root is not None and img_root.is_dir():
             for split_dir in sorted(img_root.iterdir()):
-                if not split_dir.is_dir():
+                split_checked = safe_resolve_under(root, f"{ds_id}/images/{split_dir.name}")
+                if split_checked is None or not split_checked.is_dir():
                     continue
                 split = split_dir.name
-                for img_f in sorted(split_dir.iterdir()):
-                    if not img_f.is_file() or img_f.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                for img_f in sorted(split_checked.iterdir()):
+                    img_checked = safe_resolve_under(root, f"{ds_id}/images/{split}/{img_f.name}")
+                    if img_checked is None or not img_checked.is_file() or img_checked.suffix.lower() not in (".jpg", ".jpeg", ".png"):
                         continue
+                    img_f = img_checked
                     rel_img = f"{ds_id}/images/{split}/{img_f.name}"
                     tok = hashlib.sha256(rel_img.encode("utf-8")).hexdigest()[:22]
                     exists = (
@@ -2572,12 +2722,12 @@ async def import_legacy_datasets(db: AsyncSession, settings: Settings, *, actor:
                     boxes: list[dict[str, Any]] = []
                     mask_rel = ""
                     if task_type == "yolo":
-                        lbl_f = ds_root / "labels" / split / f"{img_f.stem}.txt"
-                        if lbl_f.is_file():
+                        lbl_f = safe_resolve_under(root, f"{ds_id}/labels/{split}/{img_f.stem}.txt")
+                        if lbl_f is not None and lbl_f.is_file():
                             boxes = parse_yolo_txt(lbl_f.read_text(encoding="utf-8", errors="replace"))
                     else:
-                        m_f = ds_root / "masks" / split / f"{img_f.stem}.png"
-                        if m_f.is_file():
+                        m_f = safe_resolve_under(root, f"{ds_id}/masks/{split}/{img_f.stem}.png")
+                        if m_f is not None and m_f.is_file():
                             mask_rel = f"{ds_id}/masks/{split}/{m_f.name}"
 
                     ann = Annotation(
@@ -2593,11 +2743,14 @@ async def import_legacy_datasets(db: AsyncSession, settings: Settings, *, actor:
                     db.add(ann)
                     await db.flush()
                     item.current_annotation_id = ann.id
+                    item.annotation_version = 1
                     imported_items += 1
 
         zname = str(entry.get("zip_filename") or f"{ds_id}.zip")
-        zpath = root / "archives" / zname
-        if zpath.is_file():
+        if zname != Path(zname).name or zname in (".", ".."):
+            zname = f"{ds_id}.zip"
+        zpath = safe_resolve_under(root, f"archives/{zname}")
+        if zpath is not None and zpath.is_file():
             existing_rel = (
                 await db.execute(
                     select(DatasetRelease).where(DatasetRelease.dataset_id == ds_id, DatasetRelease.version_tag == "legacy-v1")
