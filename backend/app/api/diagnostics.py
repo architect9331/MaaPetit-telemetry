@@ -5,15 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.services.auth_service import record_audit, require_permission, require_tier
 from app.services.bundles_service import BundlesService
-from app.services.feedback_service import FeedbackService
+from app.services.feedback_service import AttachmentTooLargeError, FeedbackService
 from app.services.glitchtip_service import GlitchTipService
 
 router = APIRouter(prefix="/api", tags=["diagnostics"])
@@ -115,7 +116,7 @@ async def api_bundles(
     user: dict[str, Any] = Depends(require_permission("bundles")),
     bundles: BundlesService = Depends(_bundles),
 ) -> dict[str, Any]:
-    return bundles.list_recent(limit=limit)
+    return await bundles.alist_recent(limit=limit)
 
 
 @router.get("/bundles/inspect")
@@ -124,7 +125,7 @@ async def api_bundles_inspect(
     user: dict[str, Any] = Depends(require_permission("bundles")),
     bundles: BundlesService = Depends(_bundles),
 ) -> JSONResponse:
-    code, payload = bundles.inspect_bundle(name)
+    code, payload = await bundles.ainspect_bundle(name)
     return JSONResponse(status_code=code, content=payload)
 
 
@@ -135,7 +136,7 @@ async def api_bundles_entry(
     user: dict[str, Any] = Depends(require_permission("bundles")),
     bundles: BundlesService = Depends(_bundles),
 ) -> Response:
-    code, raw, ctype = bundles.read_entry_image(name, entry)
+    code, raw, ctype = await bundles.aread_entry_image(name, entry)
     if code != 200:
         raise HTTPException(status_code=code, detail="bundle_entry_error")
     return Response(content=raw, media_type=ctype)
@@ -263,8 +264,23 @@ async def api_feedback_attachment(
     user: dict[str, Any] = Depends(require_permission("feedback_triage")),
     fb: FeedbackService = Depends(_feedback),
 ) -> Response:
-    code, raw, ctype, cdisp = await fb.fetch_attachment(att_id)
-    if code != 200:
-        raise HTTPException(status_code=code, detail="attachment_error")
-    headers = {"Content-Disposition": cdisp} if cdisp else {}
-    return Response(content=raw, media_type=ctype, headers=headers)
+    code, stream, payload = await fb.fetch_attachment(ticket_id, att_id)
+    if stream is None:
+        raise HTTPException(status_code=code, detail=str(payload.get("error") or "attachment_error"))
+
+    async def _body():
+        try:
+            async for chunk in stream.aiter_bytes():
+                yield chunk
+        except AttachmentTooLargeError:
+            # Response headers are already sent; aborting the body makes the client
+            # observe a truncated transfer instead of a plausible-looking corrupt file.
+            yield b""
+
+    return StreamingResponse(
+        _body(),
+        status_code=200,
+        media_type=stream.headers.get("Content-Type", "application/octet-stream"),
+        headers=stream.headers,
+        background=BackgroundTask(stream.aclose),
+    )

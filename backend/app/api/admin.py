@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
 from typing import Any
@@ -54,10 +54,34 @@ from app.services.dataset_service import (
 from app.services.feedback_service import FeedbackService
 from app.services.github_service import GitHubService
 from app.services.glitchtip_service import GlitchTipService
-from app.services.panel_service import load_effective_catalog
+from app.services.panel_service import load_base_catalog, load_effective_catalog
 from app.services.telemetry_service import ingest_telemetry_dir
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+# Catalog sections that back real security policy. They have dedicated, validated
+# admin flows (POST /api/admin/mcp, POST /api/admin/access) and must never be writable
+# through the generic catalog override endpoint, which would bypass every check.
+RESERVED_CATALOG_SECTIONS = frozenset({"rbac_policy", "mcp_policy"})
+
+# A CSV cell starting with one of these is interpreted as a formula by spreadsheet apps.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """Normalize a possibly-naive / possibly-non-UTC timestamp to aware UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 class AccessMutateBody(BaseModel):
@@ -441,12 +465,44 @@ async def admin_put_catalog_override(
     body: CatalogOverrideBody,
     user: dict[str, Any] = Depends(require_permission("system_admin")),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    row = await db.get(CatalogOverride, (body.section.strip(), body.key.strip()))
+) -> JSONResponse:
+    section = body.section.strip()
+    key = body.key.strip()
+    if not section or not key:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_catalog_key"})
+    if section in RESERVED_CATALOG_SECTIONS:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "reserved_catalog_section", "section": section},
+        )
+    base = load_base_catalog()
+    base_section = base.get(section)
+    if base_section is not None and not isinstance(base_section, dict):
+        return JSONResponse(
+            status_code=400, content={"ok": False, "error": "invalid_catalog_section"}
+        )
+    # Keep the override type consistent with the base catalog so downstream readers
+    # (e.g. panel/catalog label lookups) can never blow up on an unexpected type.
+    if isinstance(base_section, dict) and key in base_section:
+        expected = type(base_section[key])
+        if expected is dict and not isinstance(body.value, dict):
+            return JSONResponse(
+                status_code=400, content={"ok": False, "error": "invalid_catalog_value_type"}
+            )
+        if expected is str and not isinstance(body.value, str):
+            return JSONResponse(
+                status_code=400, content={"ok": False, "error": "invalid_catalog_value_type"}
+            )
+    if body.value is None:
+        return JSONResponse(
+            status_code=400, content={"ok": False, "error": "invalid_catalog_value_type"}
+        )
+
+    row = await db.get(CatalogOverride, (section, key))
     if row is None:
         row = CatalogOverride(
-            section=body.section.strip(),
-            key=body.key.strip(),
+            section=section,
+            key=key,
             value=body.value,
             updated_by=user["login"],
         )
@@ -460,11 +516,11 @@ async def admin_put_catalog_override(
         actor_tier="owner",
         category="system",
         action="catalog_override",
-        target=f"{body.section}:{body.key}",
+        target=f"{section}:{key}",
         detail={"value": body.value},
     )
     await db.commit()
-    return {"ok": True, "catalog": await load_effective_catalog(db)}
+    return JSONResponse(status_code=200, content={"ok": True, "catalog": await load_effective_catalog(db)})
 
 
 @router.delete("/catalog")
@@ -473,12 +529,27 @@ async def admin_delete_catalog_override(
     key: str = Query(...),
     user: dict[str, Any] = Depends(require_permission("system_admin")),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    row = await db.get(CatalogOverride, (section.strip(), key.strip()))
+) -> JSONResponse:
+    sec = section.strip()
+    k = key.strip()
+    if sec in RESERVED_CATALOG_SECTIONS:
+        return JSONResponse(
+            status_code=400, content={"ok": False, "error": "reserved_catalog_section", "section": sec}
+        )
+    row = await db.get(CatalogOverride, (sec, k))
     if row is not None:
         await db.delete(row)
-        await db.commit()
-    return {"ok": True}
+    await record_audit(
+        db,
+        actor=user["login"],
+        actor_tier="owner",
+        category="system",
+        action="catalog_override_delete",
+        target=f"{sec}:{k}",
+        detail={"deleted": row is not None},
+    )
+    await db.commit()
+    return JSONResponse(status_code=200, content={"ok": True})
 
 
 @router.get("/curation/quarantine")
@@ -550,8 +621,8 @@ async def admin_annotation_locks(
             "dataset_id": it.dataset_id,
             "filename": it.filename,
             "lock_owner": it.lock_owner,
-            "lock_expires_at": int(it.lock_expires_at.timestamp()) if it.lock_expires_at else 0,
-            "expired": bool(not it.lock_expires_at or it.lock_expires_at.replace(tzinfo=now.tzinfo) <= now),
+            "lock_expires_at": int(_as_utc(it.lock_expires_at).timestamp()) if it.lock_expires_at else 0,
+            "expired": bool(not it.lock_expires_at or _as_utc(it.lock_expires_at) <= now),
         }
         for it in locked_items
     ]
@@ -608,12 +679,12 @@ async def admin_audit_logs(
             writer.writerow([
                 r.id,
                 r.ts.isoformat(),
-                r.actor,
-                r.actor_tier,
-                r.category,
-                r.action,
-                r.target,
-                str(r.detail),
+                _csv_safe(r.actor),
+                _csv_safe(r.actor_tier),
+                _csv_safe(r.category),
+                _csv_safe(r.action),
+                _csv_safe(r.target),
+                _csv_safe(r.detail),
             ])
         return Response(
             content=buf.getvalue(),

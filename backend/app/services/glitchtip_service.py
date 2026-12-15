@@ -229,6 +229,25 @@ class GlitchTipService:
             "by_action": by_action,
         }
 
+    def _issue_in_project(self, issue: dict[str, Any] | None) -> bool:
+        """Reject issues that belong to another GlitchTip project (cross-project IDOR)."""
+        if not isinstance(issue, dict):
+            return False
+        raw = issue.get("project")
+        if isinstance(raw, dict):
+            pid: Any = raw.get("id")
+        else:
+            pid = raw if raw is not None else issue.get("projectId")
+        if pid in (None, ""):
+            # GlitchTip/Sentry-compatible APIs do not always echo the project on the
+            # issue detail; the endpoint is authenticated with a project-scoped token,
+            # so the issue can only be reachable if the token can see it.
+            return True
+        try:
+            return int(pid) == int(self.cfg.project_id)
+        except (TypeError, ValueError):
+            return False
+
     async def get_issue_detail(self, issue_id: str, *, tier_rank: int = 2) -> tuple[int, dict[str, Any]]:
         if not self.configured:
             return 503, {"available": False, "error": "glitchtip_not_configured"}
@@ -238,9 +257,17 @@ class GlitchTipService:
 
         try:
             issue = await self._request_json("GET", f"/api/0/issues/{iid}/")
+        except Exception as exc:
+            return 502, {"ok": False, "error": sanitize_error_text(str(exc), 100)}
+        if not self._issue_in_project(issue):
+            return 404, {"ok": False, "error": "issue_not_found"}
+
+        try:
             latest = await self._request_json("GET", f"/api/0/issues/{iid}/events/latest/")
         except Exception as exc:
             return 502, {"ok": False, "error": sanitize_error_text(str(exc), 100)}
+        if not isinstance(latest, dict):
+            latest = {}
 
         recent_events: list[dict[str, Any]] = []
         try:
@@ -413,6 +440,16 @@ class GlitchTipService:
             })
         return 200, {"available": True, "count": len(logs_out), "hours": hours, "logs": logs_out}
 
+    async def _load_project_issue(self, issue_id: str) -> tuple[int, dict[str, Any] | None]:
+        """Fetch an issue and confirm it belongs to the configured project."""
+        try:
+            issue = await self._request_json("GET", f"/api/0/issues/{int(issue_id)}/")
+        except Exception:
+            return 502, None
+        if not self._issue_in_project(issue):
+            return 404, None
+        return 200, issue if isinstance(issue, dict) else {}
+
     async def update_issue_status(self, issue_id: str, status: str) -> tuple[int, dict[str, Any]]:
         if not self.configured:
             return 503, {"ok": False, "error": "glitchtip_not_configured"}
@@ -421,10 +458,15 @@ class GlitchTipService:
         st = str(status or "").strip().lower()
         if st not in ("resolved", "unresolved", "ignored"):
             return 400, {"ok": False, "error": "invalid_status"}
+        code, issue = await self._load_project_issue(issue_id)
+        if issue is None:
+            return code, {"ok": False, "error": "issue_not_found" if code == 404 else "issue_lookup_failed"}
         try:
             res = await self._request_json("PUT", f"/api/0/issues/{int(issue_id)}/", json_body={"status": st})
         except Exception as exc:
             return 502, {"ok": False, "error": sanitize_error_text(str(exc), 90)}
+        if not isinstance(res, dict):
+            res = {}
         return 200, {"ok": True, "id": str(res.get("id") or issue_id), "status": str(res.get("status") or st)}
 
     async def add_issue_note(self, issue_id: str, text: str) -> tuple[int, dict[str, Any]]:
@@ -435,6 +477,9 @@ class GlitchTipService:
         clean = str(text or "").strip()[:1000]
         if not clean:
             return 400, {"ok": False, "error": "empty_note"}
+        code, issue = await self._load_project_issue(issue_id)
+        if issue is None:
+            return code, {"ok": False, "error": "issue_not_found" if code == 404 else "issue_lookup_failed"}
         try:
             res = await self._request_json(
                 "POST",
@@ -443,4 +488,17 @@ class GlitchTipService:
             )
         except Exception as exc:
             return 502, {"ok": False, "error": sanitize_error_text(str(exc), 90)}
-        return 200, {"ok": True, "comment": res}
+        # Normalize instead of echoing the raw upstream comment object.
+        raw_comment = res if isinstance(res, dict) else {}
+        raw_data = raw_comment.get("data") if isinstance(raw_comment.get("data"), dict) else {}
+        comment_text = sanitize_multiline_text(
+            str(raw_data.get("text") or raw_comment.get("text") or clean), 1000
+        )
+        return 200, {
+            "ok": True,
+            "comment": {
+                "id": str(raw_comment.get("id") or "")[:64],
+                "date_created": str(raw_comment.get("dateCreated") or ""),
+                "text": comment_text,
+            },
+        }

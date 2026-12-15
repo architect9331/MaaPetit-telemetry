@@ -145,8 +145,8 @@ async def auth_github_callback(
 
 
 @router.post("/auth/logout")
-@router.get("/auth/logout")
 async def auth_logout(settings: Settings = Depends(get_settings)) -> JSONResponse:
+    """POST-only: a GET endpoint could be triggered cross-site to force-logout a user."""
     secure = settings.normalized_origin.startswith("https://")
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(SESSION_COOKIE, path="/", secure=secure, samesite="lax")

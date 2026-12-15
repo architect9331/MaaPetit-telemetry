@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import time
 from typing import Any
@@ -16,6 +16,110 @@ from app.core.security import sanitize_ticket_for_tier
 
 TICKET_ID_RE = re.compile(r"^FB-\d{8}-[A-Z0-9]{4,8}$")
 ATT_ID_RE = re.compile(r"^[a-f0-9]{24,32}$")
+
+# Upper bound for a proxied attachment. Anything larger is rejected with 413 instead of
+# being silently truncated into a corrupt file.
+MAX_ATTACHMENT_BYTES = 28 * 1024 * 1024
+ATTACHMENT_CHUNK_BYTES = 64 * 1024
+
+# Only bitmap images may be rendered inline in the dashboard origin. Everything else
+# (notably .html / .svg uploads from the public portal) is forced to a download.
+INLINE_SAFE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+
+_EXT_BY_MEDIA_TYPE = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
+_FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_CDISP_FILENAME_RE = re.compile(r'filename\*?=(?:"([^"]*)"|([^;]+))', re.IGNORECASE)
+# Keys upstream may use to expose an attachment id inside a ticket payload.
+_ATTACHMENT_ID_KEYS = ("id", "att_id", "attachment_id", "file_id", "token", "sha256", "url", "path")
+
+
+def base_media_type(raw: str) -> str:
+    return str(raw or "").split(";", 1)[0].strip().lower()
+
+
+def safe_attachment_filename(content_disposition: str, att_id: str, media_type: str) -> str:
+    """Derive a header-safe filename from the upstream Content-Disposition."""
+    candidate = ""
+    m = _CDISP_FILENAME_RE.search(str(content_disposition or ""))
+    if m:
+        candidate = (m.group(1) or m.group(2) or "").strip()
+    if candidate:
+        candidate = PurePosixPath(candidate.replace("\\", "/")).name
+    candidate = _FILENAME_UNSAFE_RE.sub("_", candidate).strip("._")[:80]
+    base_type = base_media_type(media_type)
+    if candidate:
+        if "." not in candidate:
+            candidate += _EXT_BY_MEDIA_TYPE.get(base_type, "")
+        return candidate
+    return f"attachment-{att_id[:8]}{_EXT_BY_MEDIA_TYPE.get(base_type, '')}"
+
+
+def attachment_response_headers(content_disposition: str, att_id: str, media_type: str) -> dict[str, str]:
+    """Lock down how an upstream attachment is served in the dashboard origin."""
+    base_type = base_media_type(media_type)
+    filename = safe_attachment_filename(content_disposition, att_id, base_type)
+    headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+    if base_type in INLINE_SAFE_MEDIA_TYPES:
+        headers["Content-Type"] = base_type
+        headers["Content-Disposition"] = f'inline; filename="{filename}"'
+    else:
+        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    headers["Cache-Control"] = "private, no-store"
+    return headers
+
+
+class AttachmentStream:
+    """Lazily-streamed upstream attachment with a hard byte ceiling."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        content_type: str,
+        headers: dict[str, str],
+        byte_iter: Any = None,
+        closer: Any = None,
+        max_bytes: int = MAX_ATTACHMENT_BYTES,
+    ) -> None:
+        self.status_code = status_code
+        self.content_type = content_type
+        self.headers = headers
+        self._byte_iter = byte_iter
+        self._closer = closer
+        self._max_bytes = max_bytes
+        self._sent = 0
+
+    async def aiter_bytes(self):
+        if self._byte_iter is None:
+            return
+        async for chunk in self._byte_iter:
+            if not chunk:
+                continue
+            self._sent += len(chunk)
+            if self._sent > self._max_bytes:
+                # Abort instead of returning a silently truncated (corrupt) 200 payload.
+                raise AttachmentTooLargeError(self._max_bytes)
+            yield chunk
+
+    async def aclose(self) -> None:
+        closer, self._closer = self._closer, None
+        if closer is not None:
+            try:
+                await closer()
+            except Exception:
+                pass
+
+
+class AttachmentTooLargeError(RuntimeError):
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"attachment exceeds {limit} bytes")
+        self.limit = limit
 
 ALLOWED_STATUSES = {
     "pending": "待处理",
@@ -258,25 +362,158 @@ class FeedbackService:
             return 200, {"ok": True, "deleted": tid}
         return await self._request_json("DELETE", f"/api/v1/admin/feedbacks/{quote(tid)}")
 
-    async def fetch_attachment(self, att_id: str) -> tuple[int, bytes, str, str]:
+    async def attachment_belongs_to_ticket(self, ticket_id: str, att_id: str) -> tuple[bool, int]:
+        """Confirm `att_id` is really listed on `ticket_id` (blocks cross-ticket IDOR)."""
+        tid = ticket_id.strip()
         aid = att_id.strip()
-        if not ATT_ID_RE.match(aid):
-            return 400, b"", "application/octet-stream", ""
         if self._mock_data is not None:
-            return 404, b"", "application/octet-stream", ""
+            for it in self._mock_data.get("items") or []:
+                if it.get("ticket_id") != tid:
+                    continue
+                if _attachment_ids(it):
+                    return aid in _attachment_ids(it), 200
+                return aid in json.dumps(it, ensure_ascii=False), 200
+            return False, 404
+        code, data = await self._request_json("GET", f"/api/v1/admin/feedbacks/{quote(tid)}")
+        if code != 200:
+            return False, code if code in (404, 503) else 502
+        ticket = data.get("ticket") if isinstance(data.get("ticket"), dict) else data
+        ids = _attachment_ids(ticket)
+        if ids:
+            return aid in ids, 200
+        # Detail payloads that omit the attachment list: fall back to a positive
+        # containment check over the whole ticket record (fail closed).
+        return aid in json.dumps(ticket, ensure_ascii=False), 200
+
+    async def fetch_attachment(
+        self, ticket_id: str, att_id: str
+    ) -> tuple[int, AttachmentStream | None, dict[str, Any]]:
+        """Open a streamed upstream attachment after validating ticket ownership."""
+        tid = ticket_id.strip()
+        aid = att_id.strip()
+        if not TICKET_ID_RE.match(tid):
+            return 400, None, {"ok": False, "error": "invalid_ticket_id"}
+        if not ATT_ID_RE.match(aid):
+            return 400, None, {"ok": False, "error": "invalid_attachment_id"}
+
+        owned, own_code = await self.attachment_belongs_to_ticket(tid, aid)
+        if not owned:
+            # 200 here means the ticket exists but does not list this attachment.
+            if own_code in (200, 404):
+                return 404, None, {"ok": False, "error": "attachment_not_found"}
+            return own_code, None, {"ok": False, "error": "attachment_lookup_failed"}
+
         base, tok = self._resolve_upstream()
         if not base or not tok:
-            return 503, b"", "application/octet-stream", ""
+            return 503, None, {"ok": False, "error": "feedback_not_configured"}
+
         url = f"{base}/api/v1/admin/attachments/{quote(aid)}"
         headers = {"Authorization": f"Bearer {tok}", "User-Agent": "MaaPetit-Telemetry-Dashboard/3.0"}
+        client = self._http_client
+        owns_client = client is None
+        if client is None:
+            client = httpx.AsyncClient(timeout=20.0)
         try:
-            if self._http_client is not None:
-                resp = await self._http_client.get(url, headers=headers, timeout=20.0)
-            else:
-                async with httpx.AsyncClient(timeout=20.0) as client:
-                    resp = await client.get(url, headers=headers)
-            ctype = resp.headers.get("Content-Type") or "application/octet-stream"
-            cdisp = resp.headers.get("Content-Disposition") or "inline"
-            return resp.status_code, resp.content[: 28 * 1024 * 1024], ctype, cdisp
-        except Exception:
-            return 502, b"", "application/octet-stream", ""
+            request = client.build_request("GET", url, headers=headers)
+            resp = await client.send(request, stream=True)
+        except Exception as exc:
+            if owns_client:
+                await client.aclose()
+            return 502, None, {"ok": False, "error": f"upstream_error: {type(exc).__name__}"}
+
+        async def _close() -> None:
+            try:
+                await resp.aclose()
+            finally:
+                if owns_client:
+                    await client.aclose()
+
+        if resp.status_code != 200:
+            await _close()
+            code = resp.status_code if resp.status_code in (404, 413) else 502
+            return code, None, {"ok": False, "error": "attachment_unavailable"}
+
+        ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+        cdisp = resp.headers.get("Content-Disposition") or ""
+        out_headers = attachment_response_headers(cdisp, aid, ctype)
+        declared = _content_length(resp.headers.get("Content-Length"))
+        if declared is not None and declared > MAX_ATTACHMENT_BYTES:
+            await _close()
+            return 413, None, {
+                "ok": False,
+                "error": "attachment_too_large",
+                "limit_bytes": MAX_ATTACHMENT_BYTES,
+            }
+
+        if declared is None:
+            # Unknown size (chunked upstream): buffer while streaming, but stop the
+            # moment the ceiling is crossed so we can still answer with a real 413.
+            buffered = bytearray()
+            try:
+                async for chunk in resp.aiter_bytes(ATTACHMENT_CHUNK_BYTES):
+                    buffered.extend(chunk)
+                    if len(buffered) > MAX_ATTACHMENT_BYTES:
+                        await _close()
+                        return 413, None, {
+                            "ok": False,
+                            "error": "attachment_too_large",
+                            "limit_bytes": MAX_ATTACHMENT_BYTES,
+                        }
+            except Exception as exc:
+                await _close()
+                return 502, None, {"ok": False, "error": f"upstream_error: {type(exc).__name__}"}
+            await _close()
+            payload = bytes(buffered)
+            return 200, _buffered_stream(payload, ctype, out_headers), {}
+
+        stream = AttachmentStream(
+            status_code=200,
+            content_type=base_media_type(ctype) or "application/octet-stream",
+            headers=out_headers,
+            byte_iter=resp.aiter_bytes(ATTACHMENT_CHUNK_BYTES),
+            closer=_close,
+        )
+        return 200, stream, {}
+
+
+def _buffered_stream(payload: bytes, ctype: str, headers: dict[str, str]) -> AttachmentStream:
+    async def _iter():
+        if payload:
+            yield payload
+
+    return AttachmentStream(
+        status_code=200,
+        content_type=base_media_type(ctype) or "application/octet-stream",
+        headers=headers,
+        byte_iter=_iter(),
+    )
+
+
+def _content_length(raw: Any) -> int | None:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def _attachment_ids(ticket: Any) -> set[str]:
+    """Collect every attachment identifier exposed by a ticket payload."""
+    found: set[str] = set()
+    if not isinstance(ticket, dict):
+        return found
+    attachments = ticket.get("attachments")
+    if not isinstance(attachments, list):
+        return found
+    for entry in attachments:
+        if isinstance(entry, str):
+            found.add(entry.strip())
+            continue
+        if not isinstance(entry, dict):
+            continue
+        for key in _ATTACHMENT_ID_KEYS:
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                found.add(val.strip())
+                found.add(PurePosixPath(val.strip()).name)
+    return found
