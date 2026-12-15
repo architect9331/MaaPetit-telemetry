@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.rbac import (
     ASSIGNABLE_TIERS,
-    REPO_ROLE_RANK,
     TIERS,
     permissions_for_tier,
     suggest_tier_for_repo_member,
@@ -52,6 +51,8 @@ STATE_COOKIE = "mp_telemetry_oauth_state"
 SESSION_TTL_SECONDS = 7 * 86400
 MAX_ACTIVE_TOKENS_PER_USER = 5
 DOWNLOAD_SIG_TTL_SECONDS = 600
+# How long a `github_candidates` snapshot stays trustworthy for auto-grant decisions.
+CANDIDATE_REFRESH_SECONDS = 900
 DEFAULT_MCP_POLICY: dict[str, Any] = {
     "global_write_enabled": True,
     "max_active_tokens_per_user": MAX_ACTIVE_TOKENS_PER_USER,
@@ -85,6 +86,16 @@ async def record_audit(
     return row
 
 
+async def _one_or_first(db: AsyncSession, stmt: Any) -> Any | None:
+    """Return the first row of `stmt`, never raising when the query matches several.
+
+    Identity lookups must degrade to "use the first match" instead of a
+    `MultipleResultsFound` 500: a pre-existing duplicate row in an RBAC ledger
+    must not lock every authenticated request out of the platform.
+    """
+    return (await db.execute(stmt)).scalars().first()
+
+
 async def _identity_for_login(db: AsyncSession, login: str, github_id: int | None = None) -> int | None:
     """Resolve the immutable GitHub numeric id for a login (or pass through an explicit id)."""
     if github_id is not None:
@@ -92,9 +103,7 @@ async def _identity_for_login(db: AsyncSession, login: str, github_id: int | Non
     norm = str(login or "").strip().lower()
     if not norm:
         return None
-    row = (
-        await db.execute(select(User.github_id).where(User.login == norm))
-    ).scalar_one_or_none()
+    row = await _one_or_first(db, select(User.github_id).where(User.login == norm))
     return int(row) if row is not None else None
 
 
@@ -112,9 +121,10 @@ async def _find_identity_row(
     """
     norm = str(login or "").strip().lower()
     if github_id is not None:
-        row = (
-            await db.execute(select(model).where(model.github_id == int(github_id)))
-        ).scalar_one_or_none()
+        row = await _one_or_first(
+            db,
+            select(model).where(model.github_id == int(github_id)),
+        )
         if row is not None:
             return row
         row = await db.get(model, norm)
@@ -139,21 +149,32 @@ async def _find_identity_row(
 def _identity_owned_by(row: Any, login: str, github_id: int | None) -> bool:
     """True when `row` (token/request/roster entry) belongs to this identity.
 
-    A row pinned to a *different* github_id never matches, so a recycled login
-    string cannot inherit another account's tokens or pending requests.
+    A row pinned to a github_id is only owned by that same github_id: whoever
+    lacks the numeric id (an unauthenticated/named-only caller) cannot claim it
+    by presenting the login string. That closes two holes at once -- a recycled
+    login cannot inherit another account's tokens, and a caller without an
+    identity cannot operate a bound account's tokens at all.
     """
     norm = str(login or "").strip().lower()
     row_gh_id = getattr(row, "github_id", None)
-    if github_id is not None and row_gh_id is not None:
-        return int(row_gh_id) == int(github_id)
+    if row_gh_id is not None:
+        # Row is bound to a real GitHub identity: only that exact identity owns it.
+        # A caller without a numeric id never does, even with the matching login.
+        return github_id is not None and int(row_gh_id) == int(github_id)
+    # Unbound (legacy) row: the login string is the only link available, and
+    # `sync_identity_columns` pins the identity once the caller proves one.
     return str(getattr(row, "login", "") or "").strip().lower() == norm
 
 
 def _token_owner_filter(login: str, github_id: int | None) -> Any:
-    """SQL filter selecting every token owned by an identity (legacy rows included)."""
+    """SQL filter selecting every token owned by an identity (legacy rows included).
+
+    Mirrors `_identity_owned_by`: a token bound to a github_id is only reachable
+    with that same github_id. Without an id, only unbound (legacy) rows match.
+    """
     norm = str(login or "").strip().lower()
     if github_id is None:
-        return McpToken.login == norm
+        return and_(McpToken.github_id.is_(None), McpToken.login == norm)
     return or_(
         McpToken.github_id == int(github_id),
         and_(McpToken.github_id.is_(None), McpToken.login == norm),
@@ -165,6 +186,10 @@ async def sync_identity_columns(db: AsyncSession, login: str, github_id: int | N
 
     Called right after a successful GitHub identity check so the identity gets
     pinned before any later rename can happen. Flushed, not committed.
+
+    A ledger table may hold only one row per github_id, so a legacy login-only
+    row is left untouched when that identity already owns another row there --
+    pinning it would collide with the partial unique index and abort the login.
     """
     if github_id is None:
         return
@@ -177,6 +202,20 @@ async def sync_identity_columns(db: AsyncSession, login: str, github_id: int | N
                 select(model).where(model.login == norm, model.github_id.is_(None))
             )
         ).scalars().all()
+        if not rows:
+            continue
+        if model in (AccessRoster, BlockedUser):
+            # These two ledgers hold one row per github_id (partial unique index), so
+            # pinning a legacy login-only row would collide when the identity already
+            # owns another row there. Leave the stale row alone instead of aborting
+            # the whole login.
+            occupied = (
+                (await db.execute(select(model.github_id).where(model.github_id == int(github_id))))
+                .scalars()
+                .all()
+            )
+            if occupied:
+                continue
         for row in rows:
             row.github_id = int(github_id)
 
@@ -221,9 +260,9 @@ async def upsert_github_user(db: AsyncSession, profile: dict[str, Any]) -> User:
 
     user: User | None = None
     if gh_id is not None:
-        user = (await db.execute(select(User).where(User.github_id == int(gh_id)))).scalar_one_or_none()
+        user = await _one_or_first(db, select(User).where(User.github_id == int(gh_id)))
     if user is None:
-        user = (await db.execute(select(User).where(User.login == login))).scalar_one_or_none()
+        user = await _one_or_first(db, select(User).where(User.login == login))
 
     if user is None:
         user = User(
@@ -330,9 +369,7 @@ async def build_user_context(
         return None
     norm = str(login).strip().lower()
     gh_id = await _identity_for_login(db, norm, github_id)
-    user_row = (
-        await db.execute(select(User).where(User.login == norm))
-    ).scalar_one_or_none()
+    user_row = await _one_or_first(db, select(User).where(User.login == norm))
     meta = tier_meta(live_tier)
     resolved_avatar = avatar_url or (user_row.avatar_url if user_row else "")
     resolved_name = name or (user_row.display_name if user_row else "") or norm
@@ -354,6 +391,20 @@ async def build_user_context(
     }
 
 
+def _revocation_filter(login: str, github_id: int | None) -> Any:
+    """SQL filter for *revoking* every token of an identity.
+
+    Deliberately broader than `_token_owner_filter`: an administrative takedown
+    must fail closed. When the target's github_id is known, both the id and the
+    login are revoked (the login covers rows written before the id was pinned);
+    when it is not known, the login alone is all we can go on.
+    """
+    norm = str(login or "").strip().lower()
+    if github_id is None:
+        return McpToken.login == norm
+    return or_(McpToken.github_id == int(github_id), McpToken.login == norm)
+
+
 async def _revoke_tokens_for_identity(
     db: AsyncSession,
     *,
@@ -364,7 +415,7 @@ async def _revoke_tokens_for_identity(
     rows = (
         await db.execute(
             select(McpToken).where(
-                _token_owner_filter(login, github_id),
+                _revocation_filter(login, github_id),
                 McpToken.revoked_at.is_(None),
             )
         )
@@ -598,6 +649,13 @@ def _as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _is_stale(ts: datetime | None, ttl_seconds: int) -> bool:
+    """True when `ts` is missing or older than `ttl_seconds`."""
+    if ts is None:
+        return True
+    return (_as_utc(utcnow()) - _as_utc(ts)).total_seconds() > ttl_seconds
+
+
 async def auto_grant_repo_developer_if_eligible(
     db: AsyncSession,
     settings: Settings,
@@ -618,33 +676,56 @@ async def auto_grant_repo_developer_if_eligible(
     norm = str(login or "").strip().lower()
     gh_id = await _identity_for_login(db, norm)
     cand = await db.get(GitHubCandidate, norm)
-    if cand is None and settings.enable_network_sync:
+
+    # A candidate row is a snapshot: refresh it once it is too old to trust, not
+    # only when it is missing. Otherwise a demoted collaborator keeps auto-granting
+    # at the tier their stale `repo_role` earned them. The table-wide sync age is
+    # still the rate limit, so one login cannot hammer the GitHub API.
+    cand_needs_refresh = cand is None or _is_stale(cand.synced_at, CANDIDATE_REFRESH_SECONDS)
+    if cand_needs_refresh and settings.enable_network_sync:
         latest_synced = (await db.execute(select(func.max(GitHubCandidate.synced_at)))).scalar_one_or_none()
-        is_stale = latest_synced is None or (_as_utc(utcnow()) - _as_utc(latest_synced)).total_seconds() > 900
-        if is_stale:
+        if latest_synced is None or _is_stale(latest_synced, CANDIDATE_REFRESH_SECONDS):
             await gh.sync_repo_candidates(db, user_token=user_token)
             cand = await db.get(GitHubCandidate, norm)
 
     if settings.github_api_token.strip() and settings.enable_network_sync:
         live_role = await gh.lookup_collaborator_role(norm)
-        if live_role:
+        # `None` = unknown (outage); leave the snapshot alone. Anything else is the
+        # authoritative current answer, *including* "" (not a collaborator), so a
+        # removed or demoted collaborator loses the old role here instead of keeping
+        # it behind a "only ever raise" comparison.
+        if live_role is not None:
             now = utcnow()
             if cand is None:
-                cand = GitHubCandidate(
-                    login=norm,
-                    is_collaborator=True,
-                    repo_role=live_role,
-                    synced_at=now,
-                )
-                db.add(cand)
+                if live_role:
+                    cand = GitHubCandidate(
+                        login=norm,
+                        github_id=gh_id,
+                        is_collaborator=True,
+                        repo_role=live_role,
+                        synced_at=now,
+                    )
+                    db.add(cand)
+                    await db.commit()
             else:
-                cand.is_collaborator = True
-                if REPO_ROLE_RANK.get(live_role, 0) >= REPO_ROLE_RANK.get(cand.repo_role, 0):
-                    cand.repo_role = live_role
+                cand.is_collaborator = bool(live_role)
+                cand.repo_role = live_role
                 cand.synced_at = now
-            await db.commit()
+                await db.commit()
 
     if cand is None:
+        return False, "not_in_allowlist"
+
+    cand_gh_id = int(cand.github_id) if cand.github_id is not None else None
+    if gh_id is not None and cand_gh_id is not None and cand_gh_id != int(gh_id):
+        # The login was recycled: this candidate row describes a different GitHub
+        # account. Auto-granting off it would hand out someone else's tier.
+        logger.warning(
+            "auto_grant_identity_mismatch login=%s resolved_gh_id=%s candidate_gh_id=%s",
+            norm,
+            gh_id,
+            cand_gh_id,
+        )
         return False, "not_in_allowlist"
 
     suggested, note = _candidate_tier_and_note(
@@ -702,15 +783,27 @@ async def import_candidates_recommended(
 ) -> dict[str, Any]:
     """Batch-import all eligible unapproved repo candidates into `AccessRoster` at recommended LV."""
     policy = await get_repo_access_policy(db, settings)
-    existing_logins = {r.login for r in (await db.execute(select(AccessRoster))).scalars().all()}
-    blocked_logins = {b.login for b in (await db.execute(select(BlockedUser))).scalars().all()}
+    roster_rows = (await db.execute(select(AccessRoster))).scalars().all()
+    blocked_rows = (await db.execute(select(BlockedUser))).scalars().all()
+    # Dedupe by identity as well as by login. A member who renamed keeps their
+    # `github_id` while the candidate list still carries the new login, so a
+    # login-only check would insert a *second* roster row for the same account --
+    # which later makes every github_id lookup ambiguous.
+    existing_logins = {r.login for r in roster_rows}
+    blocked_logins = {b.login for b in blocked_rows}
     excluded = existing_logins | blocked_logins | settings.normalized_owners
+    known_gh_ids = {int(r.github_id) for r in roster_rows if r.github_id is not None} | {
+        int(b.github_id) for b in blocked_rows if b.github_id is not None
+    }
 
     cands = (await db.execute(select(GitHubCandidate))).scalars().all()
     by_tier: dict[str, int] = {"contributor": 0, "core": 0, "maintainer": 0}
     imported_logins: list[str] = []
     for c in cands:
         if c.login in excluded:
+            continue
+        if c.github_id is not None and int(c.github_id) in known_gh_ids:
+            # Same GitHub account already has a roster/block row under another login.
             continue
         suggested, note = _candidate_tier_and_note(
             c,
@@ -730,6 +823,8 @@ async def import_candidates_recommended(
         )
         by_tier[suggested] = by_tier.get(suggested, 0) + 1
         imported_logins.append(c.login)
+        if c.github_id is not None:
+            known_gh_ids.add(int(c.github_id))
 
     if imported_logins:
         await record_audit(
@@ -1089,7 +1184,12 @@ async def update_mcp_token(
         if not is_owner and not clean_datasets and (rec.allowed_datasets or []):
             # `[]` means "unrestricted", so clearing a restriction is a widening.
             return False, "dataset_escalation_not_allowed", {}
-        if not is_owner and rec.admin_locked and not set(clean_datasets) <= set(rec.allowed_datasets or []):
+        # The Owner-set ceiling only restricts when the stored value *is* a
+        # restriction. `[]` is "unrestricted" -- the widest possible scope -- so
+        # picking datasets on a token that has no dataset restriction narrows it
+        # and must not be reported as widening.
+        current_datasets = [str(d) for d in (rec.allowed_datasets or [])]
+        if not is_owner and rec.admin_locked and current_datasets and not set(clean_datasets) <= set(current_datasets):
             return False, "admin_locked", {}
         rec.allowed_datasets = clean_datasets
         changes["allowed_datasets"] = clean_datasets
@@ -1202,7 +1302,7 @@ async def revoke_user_mcp_tokens(
     rows = (
         await db.execute(
             select(McpToken).where(
-                _token_owner_filter(norm, gh_id),
+                _revocation_filter(norm, gh_id),
                 McpToken.revoked_at.is_(None),
             )
         )
@@ -1249,9 +1349,7 @@ async def verify_mcp_bearer_token(
     # breaks the token nor lets a recycled login inherit it.
     login = rec.login
     if rec.github_id is not None:
-        user_row = (
-            await db.execute(select(User).where(User.github_id == int(rec.github_id)))
-        ).scalar_one_or_none()
+        user_row = await _one_or_first(db, select(User).where(User.github_id == int(rec.github_id)))
         if user_row is not None and user_row.login:
             login = user_row.login
     return (
@@ -1337,10 +1435,7 @@ async def create_access_request(
             )
         )
     ).scalars().all()
-    existing = next(
-        (r for r in pending if _identity_owned_by(r, norm, gh_id) or (gh_id is None and r.login == norm)),
-        None,
-    )
+    existing = next((r for r in pending if _identity_owned_by(r, norm, gh_id)), None)
     if existing is not None:
         return False, "duplicate_pending_request", _req_dict(existing)
 

@@ -53,10 +53,15 @@ _DOWNLOAD_REQUIRED_SCOPE: dict[str, str] = {
 
 
 def _token_belongs_to(tok_row: McpToken, login: str, github_id: int | None) -> bool:
-    """Bind a signed URL to the identity that owns the issuing token, not just a login string."""
+    """Bind a signed URL to the identity that owns the issuing token, not just a login string.
+
+    A token pinned to a `github_id` is only redeemable by that same identity: a
+    caller whose login resolves to no GitHub id must not be able to spend a link
+    issued by (or for) a bound account just because the login string matches.
+    """
     tok_gh_id = tok_row.github_id
-    if github_id is not None and tok_gh_id is not None:
-        return int(tok_gh_id) == int(github_id)
+    if tok_gh_id is not None:
+        return github_id is not None and int(tok_gh_id) == int(github_id)
     return str(tok_row.login or "").strip().lower() == login.strip().lower()
 
 

@@ -11,10 +11,12 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -63,6 +65,19 @@ class OfficialRelease(Base):
 
 class AccessRoster(Base):
     __tablename__ = "access_roster"
+    __table_args__ = (
+        # One ledger row per immutable GitHub identity. Legacy rows created before v3.1
+        # have github_id = NULL and are excluded from the constraint, so login-only rows
+        # still coexist during the migration window -- but a second row claiming the
+        # same github_id is rejected by the database itself, not just by application code.
+        Index(
+            "uq_access_roster_github_id",
+            "github_id",
+            unique=True,
+            sqlite_where=text("github_id IS NOT NULL"),
+            postgresql_where=text("github_id IS NOT NULL"),
+        ),
+    )
 
     login: Mapped[str] = mapped_column(String(80), primary_key=True)
     # Immutable GitHub identity. NULL only for historical rows created before v3.1;
@@ -77,6 +92,16 @@ class AccessRoster(Base):
 
 class BlockedUser(Base):
     __tablename__ = "blocked_users"
+    __table_args__ = (
+        # A block follows the github_id, so it must be unique per identity too.
+        Index(
+            "uq_blocked_users_github_id",
+            "github_id",
+            unique=True,
+            sqlite_where=text("github_id IS NOT NULL"),
+            postgresql_where=text("github_id IS NOT NULL"),
+        ),
+    )
 
     login: Mapped[str] = mapped_column(String(80), primary_key=True)
     # Immutable GitHub identity so a rename cannot bypass a block.

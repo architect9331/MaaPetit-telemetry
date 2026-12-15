@@ -264,17 +264,30 @@ class GitHubService:
         profile, _ = await self.exchange_code_for_user_with_token(code)
         return profile
 
-    async def lookup_collaborator_role(self, login: str) -> str:
-        """Query exact collaborator role for `login` when `github_api_token` is configured."""
+    async def lookup_collaborator_role(self, login: str) -> str | None:
+        """Query the exact collaborator role for `login` when `github_api_token` is configured.
+
+        Returns the canonical role, `""` when GitHub authoritatively says the user
+        is *not* a collaborator (404), and `None` when the answer could not be
+        determined at all (no API token, transport/gateway error, odd payload).
+        Callers must not read an unknown answer as a revocation -- but a known one
+        is the newest truth and has to be applied even when it is lower than what
+        is stored (a demoted collaborator must lose their old role).
+        """
         norm = str(login or "").strip().lower()
         if not norm or not self.settings.github_api_token.strip():
-            return ""
+            return None
         try:
             data = await self._gh_api_get(f"/repos/{self.settings.repo}/collaborators/{norm}/permission")
+        except httpx.HTTPStatusError as exc:
+            response = getattr(exc, "response", None)
+            if response is not None and response.status_code == 404:
+                return ""
+            return None
         except Exception:
-            return ""
+            return None
         if not isinstance(data, dict):
-            return ""
+            return None
         return normalize_repo_role(str(data.get("role_name") or data.get("permission") or ""))
 
     async def seed_official_releases(self, db: AsyncSession) -> int:
@@ -437,6 +450,12 @@ class GitHubService:
             errors.append(f"pulls:{type(exc).__name__}")
 
         has_api_token = bool(self.settings.github_api_token.strip())
+        if not has_api_token:
+            # Without an API token the collaborators endpoint is unreachable, so the
+            # sweep never sees collaborator flags. That makes the result *partial*:
+            # an authoritative overwrite here would wipe `is_collaborator` /
+            # `repo_role` for every member and silently demote them.
+            sources_complete = False
         if has_api_token:
             try:
                 for page in range(1, 3):
