@@ -136,7 +136,10 @@ export function AppShell({
 
   const path = location.pathname;
   const dataTab = new URLSearchParams(location.search).get('tab');
-  const isTelemetry = ['/overview', '/features', '/diff', '/env', '/'].includes(path);
+  // `/features/:action` is a telemetry page too — without this the nav highlight dropped off and
+  // the day/version controls disappeared on the feature detail view.
+  const isTelemetry =
+    ['/overview', '/features', '/diff', '/env', '/'].includes(path) || path.startsWith('/features/');
   const isDiagnostics = ['/errors', '/feedback', '/bundles'].includes(path);
   const isData = path.startsWith('/curation') || path.startsWith('/datasets');
   const isCurationMobile = path.startsWith('/curation') || (path === '/datasets' && dataTab === 'curation');

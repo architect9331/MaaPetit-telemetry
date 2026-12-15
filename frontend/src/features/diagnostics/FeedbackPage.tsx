@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api/client';
 import type { MeResponse } from '../../api/types';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { DataTable } from '../../components/DataTable';
 import { AppIcon } from '../../components/Icon';
 import { Select } from '../../components/Select';
@@ -13,11 +14,15 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [nextStatus, setNextStatus] = useState('triaging');
+  // Deletion is permanent, so it needs an explicit second click.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const qc = useQueryClient();
 
+  const debouncedQ = useDebouncedValue(q, 300);
+
   const listQ = useQuery({
-    queryKey: ['feedback-list', status, q],
-    queryFn: () => api.feedbackList(status, q),
+    queryKey: ['feedback-list', status, debouncedQ],
+    queryFn: () => api.feedbackList(status, debouncedQ),
   });
 
   const detailQ = useQuery({
@@ -39,6 +44,7 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
     mutationFn: api.feedbackDelete,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['feedback-list'] });
+      setConfirmDeleteId(null);
       setSelectedId(null);
     },
   });
@@ -94,17 +100,32 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
             render: (r) =>
               me.permissions.feedback_delete ? (
                 <div className="intent-actions inline-flex justify-end">
-                  <button
-                    type="button"
-                    className="mp-btn mp-btn-danger px-2.5"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      delMut.mutate(r.ticket_id);
-                    }}
-                    aria-label="删除"
-                  >
-                    <AppIcon name="trash" />
-                  </button>
+                  {confirmDeleteId === r.ticket_id ? (
+                    <button
+                      type="button"
+                      className="mp-btn mp-btn-danger px-2.5"
+                      disabled={delMut.isPending}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        delMut.mutate(r.ticket_id);
+                      }}
+                      aria-label="确认删除"
+                    >
+                      确认删除
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="mp-btn mp-btn-danger px-2.5"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConfirmDeleteId(r.ticket_id);
+                      }}
+                      aria-label="删除"
+                    >
+                      <AppIcon name="trash" />
+                    </button>
+                  )}
                 </div>
               ) : null,
           },

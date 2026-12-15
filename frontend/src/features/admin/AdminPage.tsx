@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, fmtEpoch } from '../../api/client';
 import type { McpScopeSpec, McpTokenInfo } from '../../api/types';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { DataTable } from '../../components/DataTable';
 import { AppIcon } from '../../components/Icon';
 import { Select } from '../../components/Select';
@@ -47,6 +48,8 @@ export function AdminPage() {
   const [tokenStatusFilter, setTokenStatusFilter] = useState('active_or_paused');
   const [tokenWriteOnly, setTokenWriteOnly] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  // Purging a quarantined sample deletes the file for good — require a second click.
+  const [confirmPurgeToken, setConfirmPurgeToken] = useState<string | null>(null);
   const [editingToken, setEditingToken] = useState<McpTokenInfo | null>(null);
   const [editError, setEditError] = useState('');
   const [policyMaxTokens, setPolicyMaxTokens] = useState(5);
@@ -65,9 +68,11 @@ export function AdminPage() {
   const healthQ = useQuery({ queryKey: ['admin-health'], queryFn: api.adminHealth, enabled: section === 'ops' });
   const quarQ = useQuery({ queryKey: ['admin-quar'], queryFn: api.adminQuarantine, enabled: section === 'curation' });
   const locksQ = useQuery({ queryKey: ['admin-locks'], queryFn: api.adminLocks, enabled: section === 'curation' });
+  const debouncedAuditActor = useDebouncedValue(auditActor, 300);
+
   const auditQ = useQuery({
-    queryKey: ['admin-audit', auditCat, auditActor, auditStatus],
-    queryFn: () => api.adminAudit(auditCat, 150, auditActor, auditStatus),
+    queryKey: ['admin-audit', auditCat, debouncedAuditActor, auditStatus],
+    queryFn: () => api.adminAudit(auditCat, 150, debouncedAuditActor, auditStatus),
     enabled: section === 'audit',
   });
 
@@ -134,7 +139,10 @@ export function AdminPage() {
   });
   const quarMut = useMutation({
     mutationFn: api.adminQuarantineAction,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['admin-quar'] }),
+    onSuccess: () => {
+      setConfirmPurgeToken(null);
+      qc.invalidateQueries({ queryKey: ['admin-quar'] });
+    },
   });
   const unlockMut = useMutation({
     mutationFn: api.adminForceUnlock,
@@ -991,17 +999,31 @@ export function AdminPage() {
                       <button
                         type="button"
                         className="mp-btn h-8"
-                        onClick={() => quarMut.mutate({ action: 'restore', token: q.token })}
+                        onClick={() => {
+                          setConfirmPurgeToken(null);
+                          quarMut.mutate({ action: 'restore', token: q.token });
+                        }}
                       >
                         恢复
                       </button>
-                      <button
-                        type="button"
-                        className="mp-btn mp-btn-danger h-8"
-                        onClick={() => quarMut.mutate({ action: 'purge', token: q.token })}
-                      >
-                        彻底删除
-                      </button>
+                      {confirmPurgeToken === q.token ? (
+                        <button
+                          type="button"
+                          className="mp-btn mp-btn-danger h-8"
+                          disabled={quarMut.isPending}
+                          onClick={() => quarMut.mutate({ action: 'purge', token: q.token })}
+                        >
+                          确认彻底删除
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="mp-btn mp-btn-danger h-8"
+                          onClick={() => setConfirmPurgeToken(q.token)}
+                        >
+                          彻底删除
+                        </button>
+                      )}
                     </div>
                   ),
                 },

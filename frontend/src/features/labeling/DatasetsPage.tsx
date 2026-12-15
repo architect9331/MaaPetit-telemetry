@@ -105,24 +105,29 @@ export function DatasetsPage() {
     setReleaseError('');
   }, [activeDs]);
 
-  // Auto-suggest next unused versionTag for current dataset
+  // Auto-suggest the next unused version tag for the current dataset.
+  // The suggestion runs once per dataset (after the release list has actually loaded) and is
+  // deliberately not keyed on `versionTag`, so editing — or clearing — the field is never
+  // overwritten a moment later.
+  const suggestedVersionForRef = useRef('');
+  const releasesLoaded = Boolean(releasesQ.data);
   useEffect(() => {
-    if (!exportSource || exportSource === '__raw__') return;
+    if (!exportSource || exportSource === '__raw__' || !releasesLoaded) return;
+    if (suggestedVersionForRef.current === exportSource) return;
+    suggestedVersionForRef.current = exportSource;
     const used = new Set(releases.filter((r) => r.dataset_id === exportSource).map((r) => r.version_tag));
     if (used.size === 0) {
-      if (used.has(versionTag)) setVersionTag('v1.0');
+      setVersionTag('v1.0');
       return;
     }
-    if (!versionTag || used.has(versionTag)) {
-      for (let i = 0; i < 50; i++) {
-        const cand = `v1.${i}`;
-        if (!used.has(cand)) {
-          setVersionTag(cand);
-          break;
-        }
+    for (let i = 0; i < 50; i++) {
+      const cand = `v1.${i}`;
+      if (!used.has(cand)) {
+        setVersionTag(cand);
+        break;
       }
     }
-  }, [exportSource, releases, versionTag]);
+  }, [exportSource, releases, releasesLoaded]);
 
   const setTab = (next: DataTab, dsId?: string) => {
     const n = new URLSearchParams();

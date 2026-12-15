@@ -25,18 +25,40 @@ export class ApiError extends Error {
   }
 }
 
+type UnauthorizedHandler = () => void;
+
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/**
+ * Registered by the app shell so an expired session on any request kicks the user back to /login.
+ */
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+function notifyUnauthorized(url: string): void {
+  // `/api/me` is how the app detects the login state; feeding it back into the handler would loop.
+  if (url.startsWith('/api/me')) return;
+  unauthorizedHandler?.();
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: 'include',
-    headers: {
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers || {}),
-    },
-    ...init,
-  });
+  const { headers: initHeaders, ...rest } = init ?? {};
+  const method = (rest.method || 'GET').toUpperCase();
+  // Merge instead of letting `...init` replace the whole header bag, so custom headers
+  // can no longer drop the defaults.
+  const headers = new Headers(initHeaders);
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+  if (rest.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  // Backend CSRF contract: every state-changing request carries this marker.
+  if (method !== 'GET' && method !== 'HEAD' && !headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'fetch');
+  }
+  const res = await fetch(url, { credentials: 'include', ...rest, method, headers });
   if (res.status === 401) {
-    throw new Error('unauthorized');
+    notifyUnauthorized(url);
+    const unauthorizedBody = await res.json().catch(() => ({}));
+    throw new ApiError('unauthorized', 401, unauthorizedBody);
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -50,9 +72,10 @@ export const api = {
   me: () => request<MeResponse>('/api/me'),
   logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
 
-  dashboard: (days: number, version: string, includeUnreleased = false) =>
+  dashboard: (days: number, version: string, includeUnreleased = false, signal?: AbortSignal) =>
     request<DashboardData>(
       `/api/dashboard?days=${days}${version ? `&version=${encodeURIComponent(version)}` : ''}${includeUnreleased ? '&include_unreleased=true' : ''}`,
+      { signal },
     ),
   diff: (days: number, base: string, target: string, includeUnreleased = false) =>
     request<DiffResponse>(
@@ -87,7 +110,7 @@ export const api = {
   bundles: () => request<Record<string, any>>('/api/bundles'),
   bundleInspect: (name: string) => request<Record<string, any>>(`/api/bundles/inspect?name=${encodeURIComponent(name)}`),
 
-  samples: (params: Record<string, string | number | undefined>) => {
+  samples: (params: Record<string, string | number | undefined>, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== '') qs.set(k, String(v));
@@ -97,7 +120,7 @@ export const api = {
       total_matched: number;
       facets: Record<string, Array<{ id: string; label?: string; count: number }>>;
       items: SampleItem[];
-    }>(`/api/samples?${qs.toString()}`);
+    }>(`/api/samples?${qs.toString()}`, { signal });
   },
   sampleDuplicates: () =>
     request<{
@@ -128,13 +151,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ classes, base_classes_version: baseClassesVersion }),
     }),
-  datasetItems: (datasetId: string, split = '', status = '', q = '', offset = 0, limit = 60) => {
+  datasetItems: (datasetId: string, split = '', status = '', q = '', offset = 0, limit = 60, signal?: AbortSignal) => {
     const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
     if (split) qs.set('split', split);
     if (status) qs.set('status', status);
     if (q) qs.set('q', q);
     return request<{ ok: boolean; dataset: DatasetInfo; total_all: number; total_matched: number; items: DatasetItem[] }>(
       `/api/datasets/${encodeURIComponent(datasetId)}/items?${qs.toString()}`,
+      { signal },
     );
   },
   claimItem: (itemId: number, clientSessionId = '', takeoverOwn = false) =>
@@ -382,6 +406,7 @@ export async function downloadFileFromApi(
 ): Promise<{ ok: boolean; filename?: string; error?: string }> {
   try {
     const res = await fetch(url, { credentials: 'include' });
+    if (res.status === 401) notifyUnauthorized(url);
     if (!res.ok) {
       let errCode = `HTTP ${res.status}`;
       try {

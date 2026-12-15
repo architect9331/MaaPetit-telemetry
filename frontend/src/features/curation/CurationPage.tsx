@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { api, downloadFileFromApi, fmtNum, samplesExportUrl } from '../../api/client';
@@ -6,6 +6,9 @@ import type { SampleItem } from '../../api/types';
 import { AppIcon } from '../../components/Icon';
 import { Modal } from '../../components/Modal';
 import { Select } from '../../components/Select';
+
+/** Samples per request in the curation review queue (the API caps `limit` at 72). */
+const PAGE_SIZE = 36;
 
 export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const [params, setParams] = useSearchParams();
@@ -15,7 +18,8 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const [lighting, setLighting] = useState('');
   const [triageStatus, setTriageStatus] = useState('pending');
   const [selectedTokens, setSelectedTokens] = useState<string[]>([]);
-  const [focusIdx, setFocusIdx] = useState<number | null>(null);
+  const [focusToken, setFocusToken] = useState<string | null>(null);
+  const [pageOffset, setPageOffset] = useState(0);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [targetDataset, setTargetDataset] = useState('');
   const [targetSplit, setTargetSplit] = useState('train');
@@ -23,16 +27,25 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const [downloadingFmt, setDownloadingFmt] = useState('');
 
   const qc = useQueryClient();
+  // Focus to pick up once a freshly requested page has loaded (after the cursor ran off a page).
+  const pendingFocusFirstRef = useRef(false);
+  const pendingFocusLastRef = useRef(false);
+  // Last slot the focused sample occupied, to recover if it disappears from the list.
+  const lastFocusIdxRef = useRef(0);
 
   const samplesQ = useQuery({
-    queryKey: ['samples', scene, lighting, triageStatus],
-    queryFn: () =>
-      api.samples({
-        scene: scene || undefined,
-        lighting: lighting || undefined,
-        triage_status: triageStatus || undefined,
-        limit: 36,
-      }),
+    queryKey: ['samples', scene, lighting, triageStatus, pageOffset],
+    queryFn: ({ signal }) =>
+      api.samples(
+        {
+          scene: scene || undefined,
+          lighting: lighting || undefined,
+          triage_status: triageStatus || undefined,
+          offset: pageOffset,
+          limit: PAGE_SIZE,
+        },
+        signal,
+      ),
     enabled: mode === 'queue',
   });
 
@@ -76,6 +89,23 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
 
   const items: SampleItem[] = samplesQ.data?.items || [];
   const datasets = datasetsQ.data?.datasets || [];
+  const totalMatched = samplesQ.data?.total_matched ?? 0;
+  const hasNextPage = pageOffset + items.length < totalMatched;
+  const hasPrevPage = pageOffset > 0;
+
+  // Filter changes invalidate the current page cursor and any queued page hand-off.
+  useEffect(() => {
+    setPageOffset(0);
+    setFocusToken(null);
+    pendingFocusFirstRef.current = false;
+    pendingFocusLastRef.current = false;
+  }, [scene, lighting, triageStatus]);
+
+  // A selection made under one filter must not leak into the next one (it could hide samples
+  // that were never visible to the user).
+  useEffect(() => {
+    setSelectedTokens([]);
+  }, [scene, lighting, triageStatus, pageOffset]);
 
   useEffect(() => {
     if (!targetDataset && datasets.length > 0) {
@@ -83,18 +113,55 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
     }
   }, [datasets, targetDataset]);
 
-  // Keyboard flow in focus mode: K = keep, D = discard, X = quarantine, S / ArrowRight = next
+  // Keyboard flow in focus mode: K = keep, D = discard, X = quarantine, S / ArrowRight = next.
+  //
+  // Focus is anchored to the sample *token*, not its index. Triaging under a status filter makes
+  // the sample drop out of the list on the next refetch, so an index-based cursor would land on
+  // the row after the one that just shifted into the freed slot, silently skipping half the queue.
+  const focusIdx = focusToken === null ? null : items.findIndex((it) => it.id === focusToken);
+  // Slot the focused sample last occupied, used to recover when it vanishes from the list.
+  if (focusIdx !== null && focusIdx >= 0) lastFocusIdxRef.current = focusIdx;
+
   useEffect(() => {
-    if (focusIdx === null || items.length === 0) return;
-    const current = items[focusIdx];
-    if (!current) return;
+    if (focusToken !== null && items.length > 0 && focusIdx === -1) {
+      // A queued page hand-off owns the next focus pick — do not fight it.
+      if (pendingFocusFirstRef.current || pendingFocusLastRef.current) return;
+      // The sample left the list without us advancing (filters, another tab, a triage landing).
+      // Land on whatever now occupies its slot so the flow does not stall.
+      const slot = Math.min(lastFocusIdxRef.current, items.length - 1);
+      setFocusToken(slot >= 0 ? items[slot].id : null);
+      return;
+    }
+    if (focusToken === null || items.length === 0 || focusIdx === null || focusIdx < 0) return;
+    const currentIdx = focusIdx;
+    const current = items[currentIdx];
+
+    const goToToken = (token: string | null) => setFocusToken(token);
 
     const advance = () => {
-      setFocusIdx((idx) => (idx === null ? null : idx + 1 < items.length ? idx + 1 : null));
+      const next = items[currentIdx + 1];
+      if (next) {
+        goToToken(next.id);
+        return;
+      }
+      if (hasNextPage) {
+        // Carry the walk onto the next page instead of dead-ending at the page boundary.
+        pendingFocusFirstRef.current = true;
+        setPageOffset(pageOffset + PAGE_SIZE);
+        return;
+      }
+      goToToken(null);
     };
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const k = e.key.toLowerCase();
       if (k === 'k') {
         e.preventDefault();
@@ -113,19 +180,52 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
         advance();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setFocusIdx((idx) => (idx !== null && idx > 0 ? idx - 1 : idx));
+        const prev = items[currentIdx - 1];
+        if (prev) goToToken(prev.id);
+        else if (pageOffset > 0) {
+          pendingFocusLastRef.current = true;
+          setPageOffset(Math.max(0, pageOffset - PAGE_SIZE));
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        goToToken(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [focusIdx, items, triageMut]);
+  }, [focusIdx, focusToken, hasNextPage, items, pageOffset, triageMut]);
+
+  // Picks focus back up on a freshly loaded page after the cursor ran off the previous one.
+  useEffect(() => {
+    if (items.length === 0) return;
+    if (pendingFocusFirstRef.current) {
+      pendingFocusFirstRef.current = false;
+      pendingFocusLastRef.current = false;
+      setFocusToken(items[0].id);
+    } else if (pendingFocusLastRef.current) {
+      pendingFocusLastRef.current = false;
+      setFocusToken(items[items.length - 1].id);
+    }
+  }, [items]);
 
   const toggleSelect = (tok: string) => {
     setSelectedTokens((prev) => (prev.includes(tok) ? prev.filter((t) => t !== tok) : [...prev, tok]));
   };
 
-  const focusItem = focusIdx !== null ? items[focusIdx] : null;
+  const focusItem = focusIdx !== null && focusIdx >= 0 ? items[focusIdx] : null;
   const allCurrentSelected = items.length > 0 && items.every((it) => selectedTokens.includes(it.id));
+
+  /** Triage the focused sample and move the cursor on (same semantics as the keyboard flow). */
+  const triageFocused = (status: string) => {
+    if (!focusItem || focusIdx === null) return;
+    triageMut.mutate({ token: focusItem.id, status });
+    const next = items[focusIdx + 1];
+    if (next) setFocusToken(next.id);
+    else if (hasNextPage) {
+      pendingFocusFirstRef.current = true;
+      setPageOffset(pageOffset + PAGE_SIZE);
+    } else setFocusToken(null);
+  };
 
   const switchMode = (nextMode: 'queue' | 'duplicates') => {
     const next = new URLSearchParams(params);
@@ -305,10 +405,36 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                 >
                   {allCurrentSelected ? '取消全选' : `全选本页 (${items.length})`}
                 </button>
-                <button type="button" className="mp-btn" onClick={() => setFocusIdx(0)}>
+                <button type="button" className="mp-btn" onClick={() => setFocusToken(items[0].id)}>
                   键盘速审
                 </button>
               </>
+            )}
+
+            {(hasPrevPage || hasNextPage) && (
+              <div className="flex items-center gap-2 ml-auto text-[12px] text-[var(--text-2)]">
+                <button
+                  type="button"
+                  className="mp-btn h-8 px-2.5 text-[12px]"
+                  disabled={!hasPrevPage}
+                  onClick={() => setPageOffset(Math.max(0, pageOffset - PAGE_SIZE))}
+                >
+                  上一页
+                </button>
+                <span className="mono num shrink-0">
+                  {totalMatched > 0
+                    ? `${Math.floor(pageOffset / PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil(totalMatched / PAGE_SIZE))}`
+                    : '1 / 1'}
+                </span>
+                <button
+                  type="button"
+                  className="mp-btn h-8 px-2.5 text-[12px]"
+                  disabled={!hasNextPage}
+                  onClick={() => setPageOffset(pageOffset + PAGE_SIZE)}
+                >
+                  下一页
+                </button>
+              </div>
             )}
           </div>
 
@@ -316,7 +442,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
             <div className="py-16 text-center text-[14px] text-[var(--ink-muted)]">暂无样本</div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-              {items.map((item, idx) => {
+              {items.map((item) => {
                 const selected = selectedTokens.includes(item.id);
                 return (
                   <div
@@ -328,7 +454,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                   >
                     <div
                       className="relative aspect-video bg-[var(--canvas-bg)] cursor-pointer"
-                      onClick={() => setFocusIdx(idx)}
+                      onClick={() => setFocusToken(item.id)}
                     >
                       <img
                         src={`/api/samples/${encodeURIComponent(item.id)}/image`}
@@ -439,7 +565,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
       {/* Keyboard focus review modal */}
       <Modal
         open={Boolean(focusItem)}
-        onClose={() => setFocusIdx(null)}
+        onClose={() => setFocusToken(null)}
         title={focusItem ? `${focusItem.scene_label} · ${focusItem.lighting_label}` : ''}
         maxWidth={920}
       >
@@ -458,30 +584,21 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
                 <button
                   type="button"
                   className="mp-btn"
-                  onClick={() => {
-                    triageMut.mutate({ token: focusItem.id, status: 'discard' });
-                    setFocusIdx((i) => (i !== null && i + 1 < items.length ? i + 1 : null));
-                  }}
+                  onClick={() => triageFocused('discard')}
                 >
                   丢弃 (D)
                 </button>
                 <button
                   type="button"
                   className="mp-btn mp-btn-danger"
-                  onClick={() => {
-                    triageMut.mutate({ token: focusItem.id, status: 'quarantine' });
-                    setFocusIdx((i) => (i !== null && i + 1 < items.length ? i + 1 : null));
-                  }}
+                  onClick={() => triageFocused('quarantine')}
                 >
                   隔离 (X)
                 </button>
                 <button
                   type="button"
                   className="mp-btn mp-btn-primary"
-                  onClick={() => {
-                    triageMut.mutate({ token: focusItem.id, status: 'keep' });
-                    setFocusIdx((i) => (i !== null && i + 1 < items.length ? i + 1 : null));
-                  }}
+                  onClick={() => triageFocused('keep')}
                 >
                   保留 (K)
                 </button>

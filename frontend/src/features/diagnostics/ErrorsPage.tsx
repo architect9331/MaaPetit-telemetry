@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { api, fmtNum } from '../../api/client';
 import type { MeResponse } from '../../api/types';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { AppIcon } from '../../components/Icon';
 import { DataTable } from '../../components/DataTable';
 import { SlideOver } from '../../components/SlideOver';
@@ -37,9 +38,11 @@ export function ErrorsPage({
     enabled: Boolean(selectedIssueId),
   });
 
+  const debouncedLogQ = useDebouncedValue(logQ, 300);
+
   const logsQ = useQuery({
-    queryKey: ['logs', logQ, traceFilter],
-    queryFn: () => api.logs(logQ, '', traceFilter, 48),
+    queryKey: ['logs', debouncedLogQ, traceFilter],
+    queryFn: () => api.logs(debouncedLogQ, '', traceFilter, 48),
     enabled: activeTab === 'logs',
   });
 
@@ -169,7 +172,7 @@ export function ErrorsPage({
                 <div key={l.id} className="py-4 border-b border-[var(--border)] space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-4 text-[13px]">
                     <span className="font-medium mono text-[var(--text)]">
-                      {l.level.toUpperCase()} · {l.task_name || 'telemetry'}
+                      {String(l.level || 'info').toUpperCase()} · {l.task_name || 'telemetry'}
                     </span>
                     <span className="mp-meta">{l.timestamp}</span>
                   </div>
@@ -189,10 +192,10 @@ export function ErrorsPage({
           rows={failures}
           rowKey={(_, i) => i}
           columns={[
-            { key: 'ts', label: '时间', render: (r) => <span className="mono text-[var(--ink-muted)]">{r.ts.slice(0, 19).replace('T', ' ')}</span> },
-            { key: 'action', label: '功能', render: (r) => <span className="font-medium">{r.action_label}</span> },
-            { key: 'version', label: '版本', render: (r) => <span className="mono">v{r.version}</span> },
-            { key: 'outcome', label: '结果', render: (r) => <span>{r.outcome}</span> },
+            { key: 'ts', label: '时间', render: (r) => <span className="mono text-[var(--ink-muted)]">{(r.ts || '').slice(0, 19).replace('T', ' ') || '—'}</span> },
+            { key: 'action', label: '功能', render: (r) => <span className="font-medium">{r.action_label || '—'}</span> },
+            { key: 'version', label: '版本', render: (r) => <span className="mono">{r.version ? `v${r.version}` : '—'}</span> },
+            { key: 'outcome', label: '结果', render: (r) => <span>{r.outcome || '—'}</span> },
             { key: 'stop', label: '原因', render: (r) => <span className="text-[var(--ink-muted)]">{r.stop_reason_label || r.stop_reason || '—'}</span> },
           ]}
         />

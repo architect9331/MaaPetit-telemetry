@@ -23,7 +23,14 @@ export default defineConfig({
     proxy: {
       '/api': 'http://127.0.0.1:19426',
       '/auth': 'http://127.0.0.1:19426',
-      '/mcp': 'http://127.0.0.1:19426',
+      // The real MCP endpoint is `POST /mcp` (JSON-RPC) and nothing else. Proxying the whole
+      // `/mcp` prefix unconditionally made a browser refresh of the frontend `/mcp` page (a GET
+      // with `Accept: text/html`) hit the backend and come back 405. Match only the exact path and
+      // let everything that is not a POST fall through to the SPA.
+      '^/mcp(\\?.*)?$': {
+        target: 'http://127.0.0.1:19426',
+        bypass: (req) => (req.method === 'POST' ? undefined : req.url),
+      },
       '/health': 'http://127.0.0.1:19426',
     },
   },

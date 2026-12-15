@@ -204,7 +204,15 @@ export function CascadeMenu({
     }
   }, [open, openSubId]);
 
-  useEffect(() => () => clearTimers(), [clearTimers]);
+  // Teardown: drop the bridge timer/attribute as well, otherwise the pending timer keeps a
+  // reference to a detached submenu element and its `data-bridge` attribute leaks.
+  useEffect(
+    () => () => {
+      clearTimers();
+      clearBridge();
+    },
+    [clearBridge, clearTimers],
+  );
 
   const activeSubParent = items.find((it) => it.id === openSubId && it.children && it.children.length > 0);
 

@@ -30,6 +30,15 @@ interface LabelState {
   polygons: SegPolygon[];
 }
 
+/**
+ * Browsers cap `fetch(..., { keepalive: true })` request bodies at 64KiB and drop anything larger
+ * silently. Complex segmentation polygons blow past that easily, so stay a little under the cap.
+ */
+const KEEPALIVE_BODY_LIMIT = 60 * 1024;
+
+/** Items fetched per request in the workbench list (the API caps `limit` at 120). */
+const PAGE_SIZE = 60;
+
 type ToolMode = 'draw' | 'edit';
 
 interface LabelPickerState {
@@ -119,7 +128,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
   // Filters & active item
   const [statusFilter, setStatusFilter] = useState('');
+  const [pageOffset, setPageOffset] = useState(0);
   const [selectedId, setSelectedId] = useState<number | null>(() => {
+    const raw = Number(searchParams.get('item'));
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  });
+  // Item that must be shown but may live on another page; drives the page-locate search below.
+  const [pendingLocateId, setPendingLocateId] = useState<number | null>(() => {
     const raw = Number(searchParams.get('item'));
     return Number.isFinite(raw) && raw > 0 ? raw : null;
   });
@@ -194,6 +209,15 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   const reclaimInFlightRef = useRef(false);
   const editSeqRef = useRef(0);
   const savedSeqRef = useRef(0);
+  // Highest edit sequence the server has confirmed (mutation or detached save).
+  const ackedSeqRef = useRef(0);
+  // Queued by background saves that finished while the tab was hidden; shown once it is visible.
+  const pendingNoticeRef = useRef<string | null>(null);
+  // Which row to select after a page change: the last one when stepping back, else the first.
+  const pendingPageSelectRef = useRef<'first' | 'last' | null>(null);
+  // Mirrors of the item page, read by the deep-link search without retriggering it on each poll.
+  const pageIdsRef = useRef<Set<number>>(new Set());
+  const totalMatchedRef = useRef(0);
   const latestSaveRef = useRef<{
     itemId: number | null;
     taskType: 'yolo' | 'seg' | undefined;
@@ -241,8 +265,8 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   }, [toastMsg]);
 
   const itemsQ = useQuery({
-    queryKey: ['dataset-items', datasetId, statusFilter],
-    queryFn: () => api.datasetItems(datasetId, '', statusFilter, '', 0, 60),
+    queryKey: ['dataset-items', datasetId, statusFilter, pageOffset],
+    queryFn: ({ signal }) => api.datasetItems(datasetId, '', statusFilter, '', pageOffset, PAGE_SIZE, signal),
     enabled: Boolean(datasetId),
     refetchInterval: 6000,
     refetchIntervalInBackground: false,
@@ -251,12 +275,78 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   const dataset = itemsQ.data?.dataset;
   const items = itemsQ.data?.items || [];
   const isSeg = dataset?.task_type === 'seg';
+  const totalMatched = itemsQ.data?.total_matched ?? 0;
+  const hasItemsPage = Boolean(itemsQ.data);
+
+  // Kept in refs so the page-locate search below does not restart on every 6s poll.
+  pageIdsRef.current = new Set(items.map((i) => i.id));
+  totalMatchedRef.current = totalMatched;
+
+  /**
+   * Target item that must be shown but is not on the current page (a `?item=<id>` deep link past
+   * page 1, or an item handed over by "claim next"). The API tops out at 120 items per request, so
+   * the page holding it is located with a binary search over the list positions (ordered by id) and
+   * we jump there, instead of silently falling back to the first row.
+   *
+   * While a locate is in flight, the auto-selection below holds off — otherwise it would bookmark
+   * the first row of whatever page happened to be loaded.
+   */
+  useEffect(() => {
+    if (pendingLocateId === null || !hasItemsPage) return;
+    if (pageIdsRef.current.has(pendingLocateId)) {
+      setSelectedId(pendingLocateId);
+      setPendingLocateId(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      let lo = 0;
+      let hi = Math.max(0, totalMatchedRef.current - 1);
+      let found = -1;
+      while (lo <= hi && !cancelled) {
+        const mid = Math.floor((lo + hi) / 2);
+        const res = await api.datasetItems(datasetId, '', statusFilter, '', mid, 1).catch(() => null);
+        if (cancelled) return;
+        if (!res || res.items.length === 0) break;
+        const probeId = res.items[0].id;
+        if (probeId === pendingLocateId) {
+          found = mid;
+          break;
+        }
+        if (probeId < pendingLocateId) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      if (cancelled) return;
+      const targetOffset = found >= 0 ? Math.floor(found / PAGE_SIZE) * PAGE_SIZE : -1;
+      if (targetOffset >= 0 && targetOffset !== pageOffset) {
+        setPageOffset(targetOffset);
+      } else {
+        // Not found, or already on the page that should hold it — give up and drop the target.
+        setPendingLocateId(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [datasetId, hasItemsPage, items.length, pageOffset, pendingLocateId, statusFilter]);
 
   useEffect(() => {
+    // Hold the selection while a target item is still being located.
+    if (pendingLocateId !== null) return;
     if (items.length > 0 && (selectedId === null || !items.some((i) => i.id === selectedId))) {
-      setSelectedId(items[0].id);
+      const want = pendingPageSelectRef.current;
+      pendingPageSelectRef.current = null;
+      setSelectedId(want === 'last' ? items[items.length - 1].id : items[0].id);
     }
-  }, [items, selectedId]);
+  }, [items, selectedId, pendingLocateId]);
+
+  // A page can shrink (items deleted / triaged elsewhere) while it is open.
+  useEffect(() => {
+    if (!hasItemsPage || pageOffset === 0) return;
+    if (items.length === 0 && totalMatched > 0) {
+      setPageOffset(Math.max(0, Math.floor((totalMatched - 1) / PAGE_SIZE) * PAGE_SIZE));
+    }
+  }, [hasItemsPage, items.length, pageOffset, totalMatched]);
 
   const currentIdx = useMemo(() => items.findIndex((i) => i.id === selectedId), [items, selectedId]);
   const activeItem: DatasetItem | undefined = currentIdx >= 0 ? items[currentIdx] : undefined;
@@ -317,6 +407,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       setRedoStack([]);
       editSeqRef.current = 0;
       savedSeqRef.current = 0;
+      ackedSeqRef.current = 0;
       setIsDirty(false);
       setSelectedIdx(null);
       setHoverIdx(null);
@@ -342,7 +433,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
   const patchItemInCache = useCallback(
     (item: DatasetItem) => {
-      qc.setQueryData(['dataset-items', datasetId, statusFilter], (old: any) =>
+      qc.setQueryData(['dataset-items', datasetId, statusFilter, pageOffset], (old: any) =>
         old
           ? {
               ...old,
@@ -351,7 +442,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           : old,
       );
     },
-    [datasetId, qc, statusFilter],
+    [datasetId, pageOffset, qc, statusFilter],
   );
 
   // Auto-claim lease on selecting an image & detect external locks
@@ -495,6 +586,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       }),
     onSuccess: (res, vars) => {
       savedSeqRef.current = Math.max(savedSeqRef.current, vars.seq ?? editSeqRef.current);
+      ackedSeqRef.current = Math.max(ackedSeqRef.current, savedSeqRef.current);
       if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
       loadedVersionRef.current = res.version;
       if (loadedItemRef.current && res.item) {
@@ -517,6 +609,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       api.reviewItem(opts.itemId ?? activeItem!.id, opts.decision, '', clientSessionId),
     onSuccess: () => {
       savedSeqRef.current = editSeqRef.current;
+      ackedSeqRef.current = editSeqRef.current;
       hasLeaseRef.current = false;
       claimedItemIdRef.current = null;
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
@@ -547,6 +640,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       setHistoryOpen(false);
       editSeqRef.current = 0;
       savedSeqRef.current = 0;
+      ackedSeqRef.current = 0;
       setIsDirty(false);
       hasLeaseRef.current = false;
       claimedItemIdRef.current = null;
@@ -564,7 +658,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       api.updateDatasetClasses(datasetId, opts.classes, opts.baseClassesVersion),
     onSuccess: (res) => {
       setClassError('');
-      qc.setQueryData(['dataset-items', datasetId, statusFilter], (old: any) =>
+      qc.setQueryData(['dataset-items', datasetId, statusFilter, pageOffset], (old: any) =>
         old ? { ...old, dataset: { ...old.dataset, classes: res.dataset.classes, classes_version: res.dataset.classes_version } } : old,
       );
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
@@ -1104,7 +1198,14 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
   const finishPolygon = useCallback(
     (pts?: Array<[number, number]>) => {
-      const polyPts = pts ?? drawingPoly;
+      // A double-click to close adds the click position twice; drop the duplicate vertex so the
+      // polygon does not carry a zero-length edge (which breaks mask rasterization and IoU).
+      const raw = pts ?? drawingPoly;
+      const polyPts = raw.filter((pt, i) => {
+        if (i === 0) return true;
+        const prev = raw[i - 1];
+        return Math.abs(pt[0] - prev[0]) > 1e-6 || Math.abs(pt[1] - prev[1]) > 1e-6;
+      });
       if (polyPts.length < 3) {
         setDrawingPoly([]);
         return;
@@ -1131,6 +1232,17 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       } else {
         commitDraft({ ...draft, boxes: draft.boxes.filter((_, i) => i !== idx) });
       }
+      // Deleting shifts every later shape down by one, so the visibility set has to follow —
+      // otherwise the wrong shape ends up hidden.
+      setHiddenSet((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set<number>();
+        prev.forEach((i) => {
+          if (i < idx) next.add(i);
+          else if (i > idx) next.add(i - 1);
+        });
+        return next;
+      });
       setSelectedIdx(null);
       setLabelPicker(null);
     },
@@ -1241,70 +1353,191 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       method: 'POST',
       credentials: 'include',
       keepalive: true,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
       body: JSON.stringify({ client_session_id: sid }),
     }).catch(() => {});
   }, []);
 
-  const flushKeepalive = useCallback(() => {
+  const buildDraftBody = useCallback((keepLock: boolean) => {
     const s = latestSaveRef.current;
-    if (!s.itemId || s.lockedByOther) return;
-    if (s.autoSave && s.isDirty && editSeqRef.current > savedSeqRef.current) {
+    return JSON.stringify({
+      boxes: s.taskType === 'yolo' ? s.boxes : [],
+      polygons: s.taskType === 'seg' ? s.polygons : [],
+      as_draft: true,
+      auto_approve: false,
+      keep_lock: keepLock,
+      base_version: s.baseVersion,
+      client_session_id: s.clientSessionId,
+    });
+  }, []);
+
+  /**
+   * Detached save used outside the normal mutation flow.
+   *  - `keepalive: false` (tab hidden / unmount): a regular fetch — no body limit, and the response
+   *    is still usable, so the loaded version advances and the lease stays in place. This is what
+   *    keeps the next edit from tripping a phantom 409 version_conflict.
+   *  - `keepalive: true` (pagehide / beforeunload): the request must outlive the document, but
+   *    browsers cap keepalive bodies at 64KiB and drop oversized ones silently, so anything over
+   *    the limit is refused up front instead of clearing isDirty and losing the annotation.
+   *  - `onlyIfUnacked`: ignore the optimistic saved-seq and save whenever the server has not yet
+   *    confirmed the current edit sequence — used on unload to cover a plain fetch that the browser
+   *    may kill half-way.
+   */
+  const saveDraftDetached = useCallback(
+    (opts: { keepalive: boolean; keepLock: boolean; onlyIfUnacked?: boolean }): boolean => {
+      const s = latestSaveRef.current;
+      if (!s.itemId || s.lockedByOther || !s.autoSave) return false;
       const seq = editSeqRef.current;
-      savedSeqRef.current = seq;
-      hasLeaseRef.current = false;
-      claimedItemIdRef.current = null;
-      fetch(`/api/datasets/items/${s.itemId}/annotations`, {
+      const needsSave = opts.onlyIfUnacked
+        ? seq > ackedSeqRef.current
+        : s.isDirty && seq > savedSeqRef.current;
+      if (!needsSave) return false;
+
+      const itemId = s.itemId;
+      const body = buildDraftBody(opts.keepLock);
+      if (opts.keepalive && body.length > KEEPALIVE_BODY_LIMIT) {
+        // Leave isDirty / savedSeq untouched so the draft stays marked as unsaved.
+        return false;
+      }
+
+      savedSeqRef.current = Math.max(savedSeqRef.current, seq);
+      if (opts.keepLock) {
+        hasLeaseRef.current = true;
+      } else {
+        hasLeaseRef.current = false;
+        claimedItemIdRef.current = null;
+      }
+
+      void fetch(`/api/datasets/items/${itemId}/annotations`, {
         method: 'POST',
         credentials: 'include',
-        keepalive: true,
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          boxes: s.taskType === 'yolo' ? s.boxes : [],
-          polygons: s.taskType === 'seg' ? s.polygons : [],
-          as_draft: true,
-          auto_approve: false,
-          keep_lock: false,
-          base_version: s.baseVersion,
-          client_session_id: s.clientSessionId,
-        }),
+        keepalive: opts.keepalive,
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+        body,
       })
-        .then((res) => {
-          if (res.ok) {
-            if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
-            qc.invalidateQueries({ queryKey: ['dataset-items', s.datasetId] });
-          } else if (savedSeqRef.current === seq) {
-            savedSeqRef.current = seq - 1;
+        .then(async (res) => {
+          if (!res.ok) {
+            if (savedSeqRef.current === seq) savedSeqRef.current = seq - 1;
+            if (opts.keepalive) return;
+            pendingNoticeRef.current =
+              res.status === 409
+                ? '后台保存出现版本冲突，请确认后再继续编辑'
+                : '后台自动保存失败，请手动保存 (Ctrl/Cmd+S)';
+            return;
           }
+          ackedSeqRef.current = Math.max(ackedSeqRef.current, seq);
+          const data = await res.json().catch(() => null);
+          if (opts.keepalive) return;
+          const serverVersion = Number(data?.version ?? data?.item?.annotation_version ?? 0);
+          if (serverVersion > 0 && loadedItemRef.current?.id === itemId) {
+            loadedVersionRef.current = Math.max(loadedVersionRef.current, serverVersion);
+            loadedItemRef.current = { id: itemId, ver: serverVersion };
+          }
+          if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
+          qc.invalidateQueries({ queryKey: ['dataset-items', s.datasetId] });
         })
         .catch(() => {
           if (savedSeqRef.current === seq) savedSeqRef.current = seq - 1;
         });
-      return;
-    }
-    if (s.hasLease) {
+      return true;
+    },
+    [buildDraftBody, qc],
+  );
+
+  // Tab hidden: save with a regular fetch (no keepalive cap) and keep the lease + version in sync.
+  const flushOnHide = useCallback(() => {
+    if (saveDraftDetached({ keepalive: false, keepLock: true })) return;
+    const s = latestSaveRef.current;
+    // Nothing dirty to push — release the lease so other tabs can pick the item up.
+    if (s.itemId && !s.lockedByOther && s.hasLease) {
       releaseKeepalive(s.itemId, s.clientSessionId);
     }
-  }, [qc, releaseKeepalive]);
+  }, [releaseKeepalive, saveDraftDetached]);
 
-  // Flush dirty draft or release lease on route leave / component unmount
-  useEffect(() => () => flushKeepalive(), [flushKeepalive]);
+  // Page unload / component teardown: fire-and-forget, must survive the document.
+  const flushKeepalive = useCallback(
+    (opts: { onlyIfUnacked?: boolean } = {}) => {
+      if (saveDraftDetached({ keepalive: true, keepLock: false, onlyIfUnacked: opts.onlyIfUnacked })) return;
+      const s = latestSaveRef.current;
+      if (s.itemId && !s.lockedByOther && s.hasLease) {
+        releaseKeepalive(s.itemId, s.clientSessionId);
+      }
+    },
+    [releaseKeepalive, saveDraftDetached],
+  );
+
+  // Route leave: the page lives on, so a regular fetch is both unlimited and reliable — the
+  // draft must not be silently dropped just because a polygon set is bigger than 64KiB.
+  const flushOnLeave = useCallback(() => {
+    if (saveDraftDetached({ keepalive: false, keepLock: false })) return;
+    const s = latestSaveRef.current;
+    if (s.itemId && !s.lockedByOther && s.hasLease) {
+      releaseKeepalive(s.itemId, s.clientSessionId);
+    }
+  }, [releaseKeepalive, saveDraftDetached]);
+
+  /**
+   * Coming back to a visible tab: re-read the item so the version + lease state match the server
+   * after whatever happened while it was in the background.
+   */
+  const resyncActiveItem = useCallback(async () => {
+    const s = latestSaveRef.current;
+    if (!s.itemId) return;
+    await qc.invalidateQueries({ queryKey: ['dataset-items', s.datasetId] });
+    const res = await api.claimItem(s.itemId, s.clientSessionId).catch((err) => {
+      if (err instanceof ApiError && err.status === 409 && err.data?.error === 'item_locked') {
+        hasLeaseRef.current = false;
+        claimedItemIdRef.current = null;
+        setLockState({
+          owner: String(err.data?.lock_owner || ''),
+          sameUserOtherTab: Boolean(err.data?.same_user_other_tab),
+          expiresAt: Number(err.data?.lock_expires_at || 0),
+        });
+      }
+      return null;
+    });
+    if (!res) return;
+    hasLeaseRef.current = true;
+    claimedItemIdRef.current = s.itemId;
+    setLockState(null);
+    if (res.item) {
+      if (!latestSaveRef.current.isDirty) {
+        loadedVersionRef.current = Math.max(loadedVersionRef.current, res.item.annotation_version || 0);
+        loadedItemRef.current = { id: res.item.id, ver: res.item.annotation_version };
+      }
+      patchItemInCache(res.item);
+    }
+  }, [patchItemInCache, qc]);
+
+  // Route leave / component unmount: the page is still alive, so use a normal fetch.
+  useEffect(() => () => flushOnLeave(), [flushOnLeave]);
 
   // Flush dirty draft when hiding tab, navigating away, or closing/reloading page
   useEffect(() => {
     const onVis = () => {
-      if (document.visibilityState === 'hidden') flushKeepalive();
+      if (document.visibilityState === 'hidden') {
+        flushOnHide();
+        return;
+      }
+      if (pendingNoticeRef.current) {
+        notify(pendingNoticeRef.current);
+        pendingNoticeRef.current = null;
+      }
+      void resyncActiveItem();
     };
-    const onPageHide = () => flushKeepalive();
+    const onPageHide = () => flushKeepalive({ onlyIfUnacked: true });
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const s = latestSaveRef.current;
       if (s.lockedByOther) return;
-      if (s.isDirty && !s.autoSave) {
+      // A keepalive body above the browser cap would be dropped silently — warn instead.
+      const unsaveable =
+        s.autoSave && s.isDirty && buildDraftBody(false).length > KEEPALIVE_BODY_LIMIT;
+      if (s.isDirty && (!s.autoSave || unsaveable)) {
         e.preventDefault();
         e.returnValue = '';
         return;
       }
-      flushKeepalive();
+      flushKeepalive({ onlyIfUnacked: true });
     };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('pagehide', onPageHide);
@@ -1314,7 +1547,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
-  }, [flushKeepalive]);
+  }, [buildDraftBody, flushKeepalive, flushOnHide, notify, resyncActiveItem]);
 
   const handleSubmitError = useCallback(
     (err: unknown, intent: 'draft' | 'review' | 'approve'): boolean => {
@@ -1406,9 +1639,30 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       } else if (activeItem) {
         await releaseCurrentIfClean(activeItem.id);
       }
+      setPageOffset(0);
       setStatusFilter(nextFilter);
     },
     [activeItem, autoSave, isDirty, lockedByOther, releaseCurrentIfClean, saveDraftNow, statusFilter],
+  );
+
+  /** Move between pages of the item list, refusing to abandon unsaved work. */
+  const changePage = useCallback(
+    async (nextOffset: number, select: 'first' | 'last') => {
+      if (nextOffset === pageOffset || nextOffset < 0) return;
+      if (isDirty && activeItem && !lockedByOther) {
+        if (!autoSave) {
+          notify('当前有未保存修改，请先保存或放弃后再翻页');
+          return;
+        }
+        const ok = await saveDraftNow(false);
+        if (!ok) return;
+      } else if (activeItem) {
+        await releaseCurrentIfClean(activeItem.id);
+      }
+      pendingPageSelectRef.current = select;
+      setPageOffset(nextOffset);
+    },
+    [activeItem, autoSave, isDirty, lockedByOther, notify, pageOffset, releaseCurrentIfClean, saveDraftNow],
   );
 
   const claimNextAndSelect = useCallback(async () => {
@@ -1433,17 +1687,29 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     claimedItemIdRef.current = res.item.id;
     setLockState(null);
     await qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
-    setSelectedId(res.item.id);
+    // The handed-over item may live on another page — locate it instead of stranding it.
+    setPendingLocateId(res.item.id);
     notify(`已锁定空闲样本：${res.item.name}`);
   }, [activeItem, autoSave, clientSessionId, datasetId, isDirty, lockedByOther, notify, qc, releaseCurrentIfClean, saveDraftNow]);
 
+  const hasPrevPage = pageOffset > 0;
+  const hasNextPage = pageOffset + items.length < totalMatched;
+
   const goPrev = useCallback(() => {
-    if (currentIdx > 0) void switchToItem(items[currentIdx - 1].id);
-  }, [currentIdx, items, switchToItem]);
+    if (currentIdx > 0) {
+      void switchToItem(items[currentIdx - 1].id);
+      return;
+    }
+    if (hasPrevPage) void changePage(Math.max(0, pageOffset - PAGE_SIZE), 'last');
+  }, [changePage, currentIdx, hasPrevPage, items, pageOffset, switchToItem]);
 
   const goNext = useCallback(() => {
-    if (currentIdx >= 0 && currentIdx < items.length - 1) void switchToItem(items[currentIdx + 1].id);
-  }, [currentIdx, items, switchToItem]);
+    if (currentIdx >= 0 && currentIdx < items.length - 1) {
+      void switchToItem(items[currentIdx + 1].id);
+      return;
+    }
+    if (hasNextPage) void changePage(pageOffset + PAGE_SIZE, 'first');
+  }, [changePage, currentIdx, hasNextPage, items, pageOffset, switchToItem]);
 
   const verifyAndNext = useCallback(async () => {
     if (!activeItem || lockedByOther || submitMut.isPending || reviewMut.isPending) return;
@@ -1465,9 +1731,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         hasLeaseRef.current = true;
         claimedItemIdRef.current = nextRes.item.id;
         setLockState(null);
-        setSelectedId(nextRes.item.id);
+        setPendingLocateId(nextRes.item.id);
       } else if (currentIdx >= 0 && currentIdx < items.length - 1) {
         setSelectedId(items[currentIdx + 1].id);
+      } else if (hasNextPage) {
+        // Last row of this page: carry on to the next page instead of dead-ending.
+        pendingPageSelectRef.current = 'first';
+        setPageOffset(pageOffset + PAGE_SIZE);
       }
     } catch (err) {
       if (!handleSubmitError(err, 'approve')) notify('提交失败');
@@ -1478,10 +1748,12 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     currentIdx,
     datasetId,
     handleSubmitError,
+    hasNextPage,
     isDirty,
     items,
     lockedByOther,
     notify,
+    pageOffset,
     reviewMut,
     submitMut,
   ]);
@@ -1501,7 +1773,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           cancelNewPicker();
           return;
         }
-        if (/^[1-9]$/.test(e.key) && dataset?.classes) {
+        if (/^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && dataset?.classes) {
           const cls = dataset.classes[Number(e.key) - 1];
           if (cls) {
             e.preventDefault();
@@ -1541,10 +1813,10 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         setTool('edit');
         setTwoClickAnchor(null);
         setDrawingPoly([]);
-      } else if (!e.ctrlKey && !e.metaKey && (lower === 'a' || e.key === 'ArrowLeft')) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (lower === 'a' || e.key === 'ArrowLeft')) {
         e.preventDefault();
         goPrev();
-      } else if (!e.ctrlKey && !e.metaKey && (lower === 'd' || e.key === 'ArrowRight')) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (lower === 'd' || e.key === 'ArrowRight')) {
         e.preventDefault();
         goNext();
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey && lower === 'n') {
@@ -1574,7 +1846,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           e.preventDefault();
           deleteShape(selectedIdx);
         }
-      } else if (!lockedByOther && /^[1-9]$/.test(e.key) && dataset?.classes) {
+      } else if (!lockedByOther && /^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && dataset?.classes) {
         const cls = dataset.classes[Number(e.key) - 1];
         if (cls) {
           e.preventDefault();
@@ -1589,11 +1861,11 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       } else if (e.key === '-') {
         e.preventDefault();
         setZoom((z) => Math.max(0.25, Number((z / 1.2).toFixed(2))));
-      } else if (lower === 'f' || e.key === '0') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (lower === 'f' || e.key === '0')) {
         e.preventDefault();
         setZoom(1);
         setPan({ x: 0, y: 0 });
-      } else if (lower === 'm' && isSeg) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && lower === 'm' && isSeg) {
         e.preventDefault();
         setShowMaskOverlay((v) => !v);
       }
@@ -1636,9 +1908,23 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       return;
     }
 
+    /**
+     * Capture the pointer for every drag so the matching pointerup is still delivered to the
+     * canvas when the button is released outside of it. Without this the drag state in
+     * `dragRef` is never cleared and the canvas stays stuck mid-gesture.
+     */
+    const capturePointer = () => {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore: capture is best-effort (e.g. pointer already released)
+      }
+    };
+
     // Middle-click or Alt+drag pans in any mode
     if (e.button === 1 || (e.button === 0 && e.altKey)) {
       e.preventDefault();
+      capturePointer();
       dragRef.current = { kind: 'pan', startX: e.clientX, startY: e.clientY, origPan: { ...pan } };
       setCanvasCursor('grabbing');
       return;
@@ -1671,6 +1957,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         return;
       }
       setSelectedIdx(null);
+      capturePointer();
       dragRef.current = {
         kind: 'create-box',
         start: info.norm,
@@ -1700,6 +1987,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       }
       if (handleHit) {
         setSelectedIdx(handleHit.idx);
+        capturePointer();
         dragRef.current = {
           kind: 'resize-box',
           idx: handleHit.idx,
@@ -1713,6 +2001,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       const hitIdx = hitTestBoxBody(draft.boxes, hiddenSet, info.norm);
       if (hitIdx >= 0) {
         setSelectedIdx(hitIdx);
+        capturePointer();
         dragRef.current = {
           kind: 'move-box',
           idx: hitIdx,
@@ -1746,6 +2035,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     if (vertexHit) {
       setSelectedIdx(vertexHit.polyIdx);
       setCanvasCursor('crosshair');
+      capturePointer();
       dragRef.current = {
         kind: 'move-vertex',
         polyIdx: vertexHit.polyIdx,
@@ -1758,6 +2048,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     const polyHit = hitTestPolygonBody(draft.polygons, hiddenSet, info.norm);
     if (polyHit >= 0) {
       setSelectedIdx(polyHit);
+      capturePointer();
       dragRef.current = {
         kind: 'move-poly',
         polyIdx: polyHit,
@@ -1926,6 +2217,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     const d = dragRef.current;
     dragRef.current = null;
     if (!d) return;
@@ -2070,7 +2368,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           {activeItem && (
             <>
               <span className="mp-meta truncate">
-                {currentIdx + 1}/{items.length} · {activeItem.name}
+                {pageOffset + currentIdx + 1}/{totalMatched || items.length} · {activeItem.name}
               </span>
               <span
                 className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[8px] text-[12px] font-medium shrink-0"
@@ -2235,12 +2533,18 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           className="w-[76px] shrink-0 border-r border-[var(--border)] bg-[var(--bg-deep)] py-2.5 flex flex-col items-center gap-1 overflow-y-auto no-scrollbar"
           aria-label="标注工具栏"
         >
-          <RailButton icon="chevronLeft" label="上一张" shortcut="A" disabled={currentIdx <= 0} onClick={goPrev} />
+          <RailButton
+            icon="chevronLeft"
+            label="上一张"
+            shortcut="A"
+            disabled={currentIdx <= 0 && !hasPrevPage}
+            onClick={goPrev}
+          />
           <RailButton
             icon="chevronRight"
             label="下一张"
             shortcut="D"
-            disabled={currentIdx < 0 || currentIdx >= items.length - 1}
+            disabled={currentIdx < 0 || (currentIdx >= items.length - 1 && !hasNextPage)}
             onClick={goNext}
           />
           <RailButton icon="lock" label="领空闲图" shortcut="N" onClick={() => void claimNextAndSelect()} />
@@ -2357,6 +2661,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
                 onPointerLeave={() => {
                   setCursorLocal(null);
                   setCursorNorm(null);
@@ -2688,7 +2993,11 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           <div className="h-[42%] min-h-[210px] flex flex-col">
             <div className="p-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
               <span className="text-[13px] font-medium text-[var(--text)] shrink-0">
-                图片列表 ({items.length > 0 && currentIdx >= 0 ? `${currentIdx + 1}/${items.length}` : items.length})
+                图片列表 (
+                {items.length > 0 && currentIdx >= 0
+                  ? `${pageOffset + currentIdx + 1}/${totalMatched || items.length}`
+                  : items.length}
+                )
               </span>
               <Select
                 className="h-8 text-[12px] min-w-[108px]"
@@ -2752,6 +3061,32 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                 );
               })}
             </div>
+
+            {(hasPrevPage || hasNextPage) && (
+              <div className="px-3 py-2 border-t border-[var(--border)] flex items-center justify-between gap-2 text-[12px] text-[var(--text-2)]">
+                <button
+                  type="button"
+                  className="mp-btn h-7 px-2.5 text-[12px]"
+                  disabled={!hasPrevPage}
+                  onClick={() => void changePage(Math.max(0, pageOffset - PAGE_SIZE), 'last')}
+                >
+                  上一页
+                </button>
+                <span className="mono num shrink-0">
+                  {totalMatched > 0
+                    ? `${Math.floor(pageOffset / PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil(totalMatched / PAGE_SIZE))}`
+                    : '1 / 1'}
+                </span>
+                <button
+                  type="button"
+                  className="mp-btn h-7 px-2.5 text-[12px]"
+                  disabled={!hasNextPage}
+                  onClick={() => void changePage(pageOffset + PAGE_SIZE, 'first')}
+                >
+                  下一页
+                </button>
+              </div>
+            )}
           </div>
         </aside>
       </div>
@@ -3112,6 +3447,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
                   setRedoStack([]);
                   editSeqRef.current = 0;
                   savedSeqRef.current = 0;
+                  ackedSeqRef.current = 0;
                   setIsDirty(false);
                   setConflictModal(null);
                   qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });

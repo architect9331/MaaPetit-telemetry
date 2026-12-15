@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { keepPreviousData, QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { api } from './api/client';
+import { ApiError, api, setUnauthorizedHandler } from './api/client';
 import { AppShell } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './features/auth/LoginPage';
 import { OverviewPage } from './features/telemetry/OverviewPage';
 import { FeaturesPage } from './features/telemetry/FeaturesPage';
@@ -33,6 +34,13 @@ function AuthenticatedApp() {
   const [days, setDays] = useState(7);
   const [version, setVersion] = useState('');
   const [includeUnreleased, setIncludeUnreleased] = useState(false);
+  // Flipped by any 401 outside the initial /api/me probe (session expired mid-session).
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => setSessionExpired(true));
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   const meQ = useQuery({
     queryKey: ['me'],
@@ -44,8 +52,8 @@ function AuthenticatedApp() {
 
   const dashQ = useQuery({
     queryKey: ['dashboard', days, version, effectiveUnreleased],
-    queryFn: () => api.dashboard(days, version, effectiveUnreleased),
-    enabled: Boolean(meQ.data),
+    queryFn: ({ signal }) => api.dashboard(days, version, effectiveUnreleased, signal),
+    enabled: Boolean(meQ.data) && !sessionExpired,
     placeholderData: keepPreviousData,
   });
 
@@ -57,7 +65,11 @@ function AuthenticatedApp() {
     );
   }
 
-  if (meQ.isError || !meQ.data) {
+  // Only a 401 means "not logged in"; 5xx / network errors must not silently look like a logout.
+  const meUnauthorized =
+    sessionExpired || (meQ.error instanceof ApiError && meQ.error.status === 401);
+
+  if (meUnauthorized) {
     return (
       <Routes>
         <Route path="/login" element={<LoginPage />} />
@@ -66,9 +78,43 @@ function AuthenticatedApp() {
     );
   }
 
+  if (meQ.isError || !meQ.data) {
+    return (
+      <div className="min-h-screen flex items-center justify-center px-[var(--page-x)] py-16 bg-[var(--bg-deep)]">
+        <div className="max-w-[460px] space-y-5">
+          <h1 className="mp-page-title">无法连接后端服务</h1>
+          <p className="text-[13px] text-[var(--ink-muted)] m-0">
+            获取登录信息失败，这不是退出登录。请确认服务可用后重试。
+          </p>
+          <pre className="m-0 p-4 rounded-[12px] bg-[var(--surface)] text-[12.5px] mono whitespace-pre-wrap overflow-x-auto text-[var(--text)]">
+            {meQ.error instanceof Error ? meQ.error.message : '未知错误'}
+          </pre>
+          <button type="button" className="mp-btn mp-btn-primary" onClick={() => void meQ.refetch()}>
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const me = meQ.data;
   const p = me.permissions;
   const dash = dashQ.data;
+
+  const dashboardFallback = dashQ.isError ? (
+    <div className="flex flex-col items-start gap-3 py-12">
+      <div className="text-[14px] text-[var(--danger-text)]">
+        遥测数据加载失败：
+        {dashQ.error instanceof Error ? dashQ.error.message : '未知错误'}
+      </div>
+      <button type="button" className="mp-btn" onClick={() => void dashQ.refetch()}>
+        重试
+      </button>
+    </div>
+  ) : (
+    <div className="py-12 text-[14px] text-[var(--ink-muted)]">正在聚合数据</div>
+  );
+
 
   return (
     <Routes>
@@ -97,7 +143,7 @@ function AuthenticatedApp() {
             dash ? (
               <OverviewPage data={dash} releaseDiffAllowed={Boolean(p.release_diff)} />
             ) : (
-              <div className="py-12 text-[14px] text-[var(--ink-muted)]">正在聚合数据</div>
+              dashboardFallback
             )
           }
         />
@@ -107,7 +153,7 @@ function AuthenticatedApp() {
             dash ? (
               <FeaturesPage data={dash} releaseDiffAllowed={Boolean(p.release_diff)} />
             ) : (
-              <div className="py-12 text-[14px] text-[var(--ink-muted)]">正在聚合数据</div>
+              dashboardFallback
             )
           }
         />
@@ -117,7 +163,7 @@ function AuthenticatedApp() {
             dash ? (
               <FeatureDetailPage data={dash} releaseDiffAllowed={Boolean(p.release_diff)} />
             ) : (
-              <div className="py-12 text-[14px] text-[var(--ink-muted)]">正在聚合数据</div>
+              dashboardFallback
             )
           }
         />
@@ -127,7 +173,7 @@ function AuthenticatedApp() {
             dash ? (
               <EnvPage data={dash} releaseDiffAllowed={Boolean(p.release_diff)} />
             ) : (
-              <div className="py-12 text-[14px] text-[var(--ink-muted)]">正在聚合数据</div>
+              dashboardFallback
             )
           }
         />
@@ -162,10 +208,12 @@ function AuthenticatedApp() {
 
 export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <AuthenticatedApp />
-      </BrowserRouter>
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <AuthenticatedApp />
+        </BrowserRouter>
+      </QueryClientProvider>
+    </ErrorBoundary>
   );
 }

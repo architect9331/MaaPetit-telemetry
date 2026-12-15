@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, fmtNum } from '../../api/client';
 import type { DatasetItem } from '../../api/types';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { DataTable } from '../../components/DataTable';
 import { AppIcon } from '../../components/Icon';
 import { Modal } from '../../components/Modal';
@@ -10,6 +11,9 @@ import { Select } from '../../components/Select';
 import { getSourceLabel, getStatusMeta } from './labelHelpers';
 
 const SPLITS = ['train', 'val', 'test', 'val_corners'] as const;
+
+/** Items per page in the organize table (the API caps `limit` at 120). */
+const PAGE_SIZE = 60;
 
 export function DatasetOrganizePage() {
   const { datasetId = '' } = useParams();
@@ -19,6 +23,7 @@ export function DatasetOrganizePage() {
   const [splitFilter, setSplitFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [searchQ, setSearchQ] = useState('');
+  const [pageOffset, setPageOffset] = useState(0);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [targetSplit, setTargetSplit] = useState('val');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -31,9 +36,12 @@ export function DatasetOrganizePage() {
   const [splitStatusScope, setSplitStatusScope] = useState('');
   const [toastMsg, setToastMsg] = useState('');
 
+  const debouncedSearchQ = useDebouncedValue(searchQ, 300);
+
   const itemsQ = useQuery({
-    queryKey: ['dataset-organize-items', datasetId, splitFilter, statusFilter, searchQ],
-    queryFn: () => api.datasetItems(datasetId, splitFilter, statusFilter, searchQ.trim(), 0, 120),
+    queryKey: ['dataset-organize-items', datasetId, splitFilter, statusFilter, debouncedSearchQ, pageOffset],
+    queryFn: ({ signal }) =>
+      api.datasetItems(datasetId, splitFilter, statusFilter, debouncedSearchQ.trim(), pageOffset, PAGE_SIZE, signal),
     enabled: Boolean(datasetId),
   });
 
@@ -73,9 +81,20 @@ export function DatasetOrganizePage() {
     },
   });
 
+  // Changing a filter swaps out the visible rows; a stale selection could otherwise apply a batch
+  // action to samples the user can no longer see.
+  useEffect(() => {
+    setSelectedIds([]);
+    setConfirmDelete(false);
+    setPageOffset(0);
+  }, [splitFilter, statusFilter, debouncedSearchQ]);
+
   const dataset = itemsQ.data?.dataset;
   const items: DatasetItem[] = itemsQ.data?.items || [];
   const totalAll = itemsQ.data?.total_all ?? 0;
+  const totalMatched = itemsQ.data?.total_matched ?? 0;
+  const hasPrevPage = pageOffset > 0;
+  const hasNextPage = pageOffset + items.length < totalMatched;
   const isSeg = dataset?.task_type === 'seg';
   const splitCounts = dataset?.split_counts || {};
   const statusCounts = dataset?.status_counts || {};
@@ -229,6 +248,31 @@ export function DatasetOrganizePage() {
           </div>
 
           <div className="flex items-center gap-2">
+            {(hasPrevPage || hasNextPage) && (
+              <div className="flex items-center gap-2 text-[12px] text-[var(--text-2)] mr-2">
+                <button
+                  type="button"
+                  className="mp-btn h-8 px-2.5 text-[12px]"
+                  disabled={!hasPrevPage}
+                  onClick={() => setPageOffset(Math.max(0, pageOffset - PAGE_SIZE))}
+                >
+                  上一页
+                </button>
+                <span className="mono num shrink-0">
+                  {totalMatched > 0
+                    ? `${Math.floor(pageOffset / PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil(totalMatched / PAGE_SIZE))}`
+                    : '1 / 1'}
+                </span>
+                <button
+                  type="button"
+                  className="mp-btn h-8 px-2.5 text-[12px]"
+                  disabled={!hasNextPage}
+                  onClick={() => setPageOffset(pageOffset + PAGE_SIZE)}
+                >
+                  下一页
+                </button>
+              </div>
+            )}
             <button
               type="button"
               className="mp-btn h-9 px-3 text-[13px]"

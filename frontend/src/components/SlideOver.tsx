@@ -13,6 +13,10 @@ export function SlideOver({
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement | null>(null);
+  // Call sites pass inline arrows, so keep the latest callback in a ref: the listener effect then
+  // does not re-bind on every parent render (which would reset the press state mid-gesture).
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const titleId = useId();
 
   useEffect(() => {
@@ -27,7 +31,8 @@ export function SlideOver({
 
   useEffect(() => {
     const dlg = ref.current;
-    if (!dlg) return;
+    // The `<dialog>` is only mounted while `open`, so re-run when it appears (`open` flips).
+    if (!dlg || !open) return;
     let pressedOutside = false;
     const isOutside = (e: PointerEvent) => {
       const r = dlg.getBoundingClientRect();
@@ -37,10 +42,11 @@ export function SlideOver({
       pressedOutside = isOutside(e);
     };
     const onUp = (e: PointerEvent) => {
-      if (pressedOutside && isOutside(e)) onClose();
+      if (pressedOutside && isOutside(e)) onCloseRef.current();
       pressedOutside = false;
     };
-    const onCloseEvt = () => onClose();
+    // Esc (native dialog cancel) and `closedby="any"` light-dismiss also land here.
+    const onCloseEvt = () => onCloseRef.current();
     dlg.addEventListener('pointerdown', onDown);
     dlg.addEventListener('pointerup', onUp);
     dlg.addEventListener('close', onCloseEvt);
@@ -49,7 +55,7 @@ export function SlideOver({
       dlg.removeEventListener('pointerup', onUp);
       dlg.removeEventListener('close', onCloseEvt);
     };
-  }, [onClose]);
+  }, [open]);
 
   if (!open) return null;
 
