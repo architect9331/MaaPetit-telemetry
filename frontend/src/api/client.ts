@@ -174,10 +174,10 @@ export const api = {
         body: JSON.stringify({ client_session_id: clientSessionId, exclude_item_id: excludeItemId ?? null }),
       },
     ),
-  releaseItem: (itemId: number, clientSessionId = '') =>
+  releaseItem: (itemId: number, clientSessionId = '', force = false) =>
     request<{ ok: boolean; item: DatasetItem }>(`/api/datasets/items/${itemId}/release`, {
       method: 'POST',
-      body: JSON.stringify({ client_session_id: clientSessionId }),
+      body: JSON.stringify({ client_session_id: clientSessionId, force }),
     }),
   submitAnnotation: (
     itemId: number,

@@ -36,7 +36,28 @@ export function Modal({
     // The `<dialog>` is only mounted while `open`, so re-run when it appears (`open` flips).
     if (!dlg || !open) return;
     let pressedOutside = false;
+    let lastCloseAt = 0;
+    const fireClose = () => {
+      const now = performance.now();
+      // `closedby="any"` light-dismiss and our pointer handler can both fire for one click;
+      // collapse the duplicate so parents never see two onClose calls for a single dismiss.
+      if (now - lastCloseAt < 100) return;
+      lastCloseAt = now;
+      onCloseRef.current();
+    };
     const isOutside = (e: PointerEvent) => {
+      const target = e.target;
+      // A click on the ::backdrop reports the <dialog> itself as the target; that is an outside
+      // click, whereas clicks on any child inside the dialog are inside.
+      if (target instanceof Node) {
+        if (target !== dlg && dlg.contains(target)) return false;
+        // Top-layer popovers (e.g. <Select> rendered inside this dialog) can extend outside the
+        // dialog box; clicks on them are still inside the dialog's UI and must not dismiss it.
+        if (target instanceof Element) {
+          const pop = target.closest('.mp-popover-menu, [popover]');
+          if (pop && dlg.contains(pop)) return false;
+        }
+      }
       const r = dlg.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
@@ -45,12 +66,12 @@ export function Modal({
     };
     const onUp = (e: PointerEvent) => {
       if (pressedOutside && isOutside(e)) {
-        onCloseRef.current();
+        fireClose();
       }
       pressedOutside = false;
     };
     // Esc (native dialog cancel) and `closedby="any"` light-dismiss also land here.
-    const onCloseEvt = () => onCloseRef.current();
+    const onCloseEvt = () => fireClose();
     dlg.addEventListener('pointerdown', onDown);
     dlg.addEventListener('pointerup', onUp);
     dlg.addEventListener('close', onCloseEvt);
