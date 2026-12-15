@@ -173,12 +173,6 @@ def test_bundle_entry_lookup_normalizes_windows_separators(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 # H7 - preannotation import: ownership validation + actually works
 # --------------------------------------------------------------------------- #
-async def _seed_two_datasets(client, cookie_for) -> dict:
-    settings_cookies = cookie_for("alice_maint", "maintainer")
-    owner_cookies = cookie_for("architect9331", "owner")
-    return {"l3": settings_cookies, "owner": owner_cookies}
-
-
 @pytest.mark.asyncio
 async def test_preannotation_import_rejects_foreign_dataset_items(test_env):
     client = test_env["client"]

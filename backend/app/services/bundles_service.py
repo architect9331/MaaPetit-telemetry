@@ -112,7 +112,7 @@ class BundlesService:
                         elif k == "text":
                             text_count += 1
                         if not hint:
-                            hint = Path(inf.filename).name
+                            hint = Path(_normalize_entry_name(inf.filename)).name
             except Exception:
                 hint = "invalid_zip"
             out_items.append({
@@ -164,8 +164,12 @@ class BundlesService:
                                 fits, raw = _stream_read(zf, inf, cap)
                             except Exception:
                                 fits, raw = False, b""
+                            # The bytes were already allocated while streaming, so the
+                            # cumulative budget is charged even when the entry turns out
+                            # to be over-limit: otherwise a bundle full of forged small
+                            # headers would get a fresh `cap` for every single entry.
+                            preview_budget -= len(raw) if fits else cap
                             if fits:
-                                preview_budget -= len(raw)
                                 item["preview"] = sanitize_multiline_text(
                                     raw.decode("utf-8", errors="replace"), max_len=12000
                                 )

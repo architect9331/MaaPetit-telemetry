@@ -21,6 +21,7 @@ import yaml
 import zipfile
 
 from sqlalchemy import case, delete, desc, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -137,7 +138,10 @@ async def _still_referenced(db: AsyncSession, datasets_dir: Path | str, paths: l
     Guards against deleting a file that a surviving row points at (legacy data
     may have two items sharing one image path).
     """
-    root = Path(datasets_dir)
+    # `_item_disk_paths` hands back fully resolved paths, so the root must be
+    # resolved too — otherwise `relative_to` raises for every path and the guard
+    # silently returns an empty set (i.e. it stops protecting shared files).
+    root = Path(datasets_dir).resolve()
     rel_to_path: dict[str, Path] = {}
     for p in paths:
         try:
@@ -243,6 +247,17 @@ def _sample_dict(s: RawSample) -> dict[str, Any]:
     }
 
 
+def _probe_sample_file(fpath: Path) -> tuple[int, int, str, str, int]:
+    """Read+decode one sample image off the event loop.
+
+    Returns `(width, height, sha256, phash, size_bytes)`. Pure filesystem/Pillow
+    work on a plain `Path`, so it is safe to hand to `asyncio.to_thread` (no ORM
+    object or session is touched here).
+    """
+    width, height, sha, phash = inspect_image_and_phash(fpath)
+    return width, height, sha, phash, fpath.stat().st_size
+
+
 async def sync_samples_dir(db: AsyncSession, settings: Settings) -> dict[str, Any]:
     """Incrementally ingest UID-masked images under `samples_dir` into `raw_samples`."""
     root = Path(settings.samples_dir)
@@ -274,8 +289,7 @@ async def sync_samples_dir(db: AsyncSession, settings: Settings) -> dict[str, An
                 m = _SAMPLE_NAME_RE.match(fpath.name)
                 ts_raw = m.group("ts") if m else ""
                 version = m.group("ver") if m else ""
-                width, height, sha, phash = inspect_image_and_phash(fpath)
-                size_bytes = fpath.stat().st_size
+                width, height, sha, phash, size_bytes = await asyncio.to_thread(_probe_sample_file, fpath)
 
                 meta: dict[str, Any] = {}
                 sidecar = fpath.with_suffix(".json")
@@ -414,12 +428,31 @@ async def query_samples(
 
 
 def _phash_blocks(phash: str, blocks: int) -> list[str]:
-    """Split a 16-hex (64-bit) dHash into `blocks` disjoint slices."""
-    if blocks <= 0:
+    """Split a 16-hex (64-bit) dHash into `blocks` disjoint, non-empty bit groups.
+
+    The pigeonhole LSH guarantee needs the groups to *partition* all 64 bits
+    into `blocks` non-empty slices: a 16-hex slice is at most 16 groups, so a
+    string-based split produced an empty trailing group for `blocks = 17`
+    (`max_hamming=16`), which every sample shares — collapsing the candidate set
+    to the whole corpus. Splitting on bit boundaries keeps each group non-empty
+    for every supported threshold, so the guarantee holds at `max_hamming=16` too.
+    """
+    if blocks <= 1:
         return [phash]
-    step = max(1, len(phash) // blocks)
-    out = [phash[i : i + step] for i in range(0, step * blocks, step)]
-    out[-1] = phash[step * (blocks - 1) :]
+    if len(phash) != 16:
+        return [phash]
+    try:
+        value = int(phash, 16)
+    except ValueError:
+        return [phash]
+    n_groups = min(int(blocks), 64)
+    out: list[str] = []
+    for i in range(n_groups):
+        lo = (i * 64) // n_groups
+        hi = ((i + 1) * 64) // n_groups
+        width = hi - lo
+        group = (value >> lo) & ((1 << width) - 1)
+        out.append(f"{group:0{(width + 3) // 4}x}")
     return out
 
 
@@ -1219,7 +1252,10 @@ async def claim_next_dataset_item(
             (DatasetItem.lock_session_id == "") | (DatasetItem.lock_session_id == clean_sid)
         )
     else:
-        own_cond = DatasetItem.lock_owner == actor_l
+        # A caller without a session id may only continue a lock that has no
+        # session id of its own: matching on `lock_owner` alone would let it
+        # steal the lock a sibling tab (or an MCP agent) of the same account holds.
+        own_cond = (DatasetItem.lock_owner == actor_l) & (DatasetItem.lock_session_id == "")
 
     prio = case(
         (DatasetItem.status == "rejected", 0),
@@ -1898,6 +1934,7 @@ async def _collect_dataset_archive(
     entries: list[dict[str, Any]] = []
     ds_root = Path(settings.datasets_dir)
     used_names: dict[str, set[str]] = {}
+    used_stems: dict[str, set[str]] = {}
     for it in export_items:
         img_path = safe_resolve_under(ds_root, it.rel_image_path)
         if fmt != "labels_only" and (img_path is None or not img_path.is_file()):
@@ -1908,15 +1945,18 @@ async def _collect_dataset_archive(
             mpath = safe_resolve_under(ds_root, ann.mask_rel_path)
             if mpath is not None and mpath.is_file():
                 mask_path = mpath
-        # Archive member names must be unique per split: two items can share a
-        # filename (and therefore a stem for labels/masks) otherwise the later
-        # write silently overwrites the earlier one inside the ZIP.
+        # Archive member names must be unique per split, and so must their stems:
+        # labels/masks are written as `<stem>.txt`/`<stem>.png`, so `x.png` and
+        # `x.jpg` would collide on the label/mask member even though the image
+        # member names differ.
         split_used = used_names.setdefault(it.split, set())
+        split_stems = used_stems.setdefault(it.split, set())
+        arc_name_p = Path(it.filename)
         arc_name = it.filename
-        if arc_name in split_used:
-            stem_p = Path(it.filename)
-            arc_name = f"{stem_p.stem}__{it.token or it.id}{stem_p.suffix}"
+        if arc_name in split_used or arc_name_p.stem in split_stems:
+            arc_name = f"{arc_name_p.stem}__{it.token or it.id}{arc_name_p.suffix}"
         split_used.add(arc_name)
+        split_stems.add(Path(arc_name).stem)
         entries.append(
             {
                 "id": it.id,
@@ -2125,6 +2165,49 @@ def _sha256_file_and_size(path: Path) -> tuple[str, int]:
     return h.hexdigest(), total
 
 
+# A `building` placeholder older than this is treated as abandoned (the process
+# was killed mid-build) so its version tag can be reclaimed instead of being
+# blocked forever.
+_RELEASE_BUILD_STALE_SECONDS = 30 * 60
+
+
+async def _release_reservation_is_stale(db: AsyncSession, dup: DatasetRelease) -> bool:
+    """Delete an abandoned `building` placeholder and report that its tag is free."""
+    if dup.status != "building" or dup.created_at is None:
+        return False
+    if (_as_utc(dup.created_at) + timedelta(seconds=_RELEASE_BUILD_STALE_SECONDS)) > utcnow():
+        return False
+    await db.delete(dup)
+    await db.commit()
+    return True
+
+
+async def _discard_release_reservation(db: AsyncSession, rel_id: int) -> None:
+    """Best-effort removal of a `building` placeholder; never raises.
+
+    Called on every failure path so a rejected build never leaves a tag blocked
+    (or a phantom release row) behind. Takes the row id (not the ORM object) so a
+    poisoned session can be rolled back first without depending on expired state.
+    """
+    rid = int(rel_id or 0)
+    if not rid:
+        return
+    try:
+        await db.rollback()
+    except Exception:
+        pass
+    try:
+        row = await db.get(DatasetRelease, rid)
+        if row is not None and row.status == "building":
+            await db.delete(row)
+            await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
 async def build_dataset_release(
     db: AsyncSession,
     settings: Settings,
@@ -2144,25 +2227,51 @@ async def build_dataset_release(
     if not vtag:
         return 400, {"ok": False, "error": "invalid_version_tag"}
 
-    dup = (
-        await db.execute(
-            select(DatasetRelease).where(DatasetRelease.dataset_id == ds.id, DatasetRelease.version_tag == vtag)
-        )
-    ).scalar_one_or_none()
-    if dup is not None:
-        return 409, {"ok": False, "error": "release_tag_already_exists"}
-
     zip_filename = f"{ds.id}-{vtag}.zip"
     zip_rel_path = f"archives/{zip_filename}"
     zip_path = safe_resolve_under(Path(settings.datasets_dir), zip_rel_path)
     if zip_path is None:
         return 400, {"ok": False, "error": "invalid_archive_path"}
+
+    dup = (
+        await db.execute(
+            select(DatasetRelease).where(DatasetRelease.dataset_id == ds.id, DatasetRelease.version_tag == vtag)
+        )
+    ).scalar_one_or_none()
+    if dup is not None and not await _release_reservation_is_stale(db, dup):
+        return 409, {"ok": False, "error": "release_tag_already_exists"}
+
+    # Claim the (dataset_id, version_tag) slot in the DB *before* touching the
+    # archive on disk. The unique constraint is the arbiter: a second concurrent
+    # request for the same tag fails the insert (-> 409) instead of silently
+    # overwriting the winner's ZIP and only then blowing up on commit.
+    rel_row = DatasetRelease(
+        dataset_id=ds.id,
+        version_tag=vtag,
+        item_count=0,
+        split_counts={},
+        zip_filename=zip_filename,
+        zip_rel_path=zip_rel_path,
+        zip_sha256="",
+        zip_size_bytes=0,
+        status="building",
+        created_by=actor.lower(),
+    )
+    db.add(rel_row)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return 409, {"ok": False, "error": "release_tag_already_exists"}
+    rel_id = int(rel_row.id)
+
     await asyncio.to_thread(zip_path.parent.mkdir, parents=True, exist_ok=True)
 
     # Build into a sibling temp file and publish with an atomic os.replace so a
     # concurrent reader (or a second concurrent release build) never observes a
     # half-written ZIP at the final path.
     tmp_path = zip_path.parent / f".{zip_filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    published = False
     try:
         total_cnt, split_counts = await _write_dataset_archive_file(
             db,
@@ -2177,37 +2286,39 @@ async def build_dataset_release(
 
         if total_cnt == 0:
             await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+            await _discard_release_reservation(db, rel_id)
             return 400, {"ok": False, "error": "no_matching_items_for_export"}
 
         zsha, zsize = await asyncio.to_thread(_sha256_file_and_size, tmp_path)
         await asyncio.to_thread(os.replace, tmp_path, zip_path)
+        published = True
     except BaseException:
         await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+        await _discard_release_reservation(db, rel_id)
         raise
 
-    rel_row = DatasetRelease(
-        dataset_id=ds.id,
-        version_tag=vtag,
-        item_count=total_cnt,
-        split_counts=split_counts,
-        zip_filename=zip_filename,
-        zip_rel_path=zip_rel_path,
-        zip_sha256=zsha,
-        zip_size_bytes=zsize,
-        status="ready",
-        created_by=actor.lower(),
-    )
-    db.add(rel_row)
-    await record_audit(
-        db,
-        actor=actor,
-        actor_tier=actor_tier,
-        category="dataset",
-        action="build_dataset_release",
-        target=f"{ds.id}:{vtag}",
-        detail={"item_count": rel_row.item_count, "zip_sha256": zsha, "export_format": export_format},
-    )
-    await db.commit()
+    rel_row.item_count = total_cnt
+    rel_row.split_counts = split_counts
+    rel_row.zip_sha256 = zsha
+    rel_row.zip_size_bytes = zsize
+    rel_row.status = "ready"
+    try:
+        await record_audit(
+            db,
+            actor=actor,
+            actor_tier=actor_tier,
+            category="dataset",
+            action="build_dataset_release",
+            target=f"{ds.id}:{vtag}",
+            detail={"item_count": total_cnt, "zip_sha256": zsha, "export_format": export_format},
+        )
+        await db.commit()
+    except BaseException:
+        await _discard_release_reservation(db, rel_id)
+        if published:
+            # The reservation is gone, so nothing references the published ZIP.
+            await asyncio.to_thread(zip_path.unlink, missing_ok=True)
+        raise
     await db.refresh(rel_row)
     return 201, {"ok": True, "release": _release_dict(rel_row, ds)}
 
@@ -2291,7 +2402,10 @@ async def delete_dataset_release(
 
 async def list_all_releases(db: AsyncSession, dataset_id: str = "") -> list[dict[str, Any]]:
     ds_map = {d.id: d for d in (await db.execute(select(Dataset))).scalars().all()}
-    stmt = select(DatasetRelease).order_by(desc(DatasetRelease.id))
+    # `building` rows are in-flight reservations, not published releases: keep
+    # them out of the listing so a half-built tag never shows up (or is offered
+    # for download) while its ZIP is still being written.
+    stmt = select(DatasetRelease).where(DatasetRelease.status != "building").order_by(desc(DatasetRelease.id))
     if dataset_id.strip():
         stmt = stmt.where(DatasetRelease.dataset_id == dataset_id.strip())
     rows = (await db.execute(stmt)).scalars().all()

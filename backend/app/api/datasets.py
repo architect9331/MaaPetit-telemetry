@@ -540,7 +540,10 @@ async def api_dataset_releases(
     rows = (
         await db.execute(
             select(DatasetRelease)
-            .where(DatasetRelease.dataset_id == dataset_id.strip())
+            .where(
+                DatasetRelease.dataset_id == dataset_id.strip(),
+                DatasetRelease.status != "building",
+            )
             .order_by(desc(DatasetRelease.id))
         )
     ).scalars().all()
@@ -615,7 +618,7 @@ async def api_dataset_download_release(
     settings: Settings = Depends(get_settings),
 ) -> FileResponse:
     rel = await db.get(DatasetRelease, release_id)
-    if rel is None or rel.dataset_id != dataset_id.strip():
+    if rel is None or rel.dataset_id != dataset_id.strip() or rel.status == "building":
         raise HTTPException(status_code=404, detail="release_not_found")
     zpath = safe_resolve_under(Path(settings.datasets_dir), rel.zip_rel_path)
     if zpath is None or not zpath.is_file():
