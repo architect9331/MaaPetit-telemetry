@@ -320,15 +320,28 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
       const targetOffset = found >= 0 ? Math.floor(found / PAGE_SIZE) * PAGE_SIZE : -1;
       if (targetOffset >= 0 && targetOffset !== pageOffset) {
         setPageOffset(targetOffset);
-      } else {
-        // Not found, or already on the page that should hold it — give up and drop the target.
-        setPendingLocateId(null);
+        return;
       }
+      if (targetOffset >= 0) {
+        // Already on the page that should hold it — give up and drop the target.
+        setPendingLocateId(null);
+        return;
+      }
+      // Not in the *filtered* list at all. `claim-next` hands over a rejected / ai_draft / pending
+      // / annotating sample, so a view filtered to e.g. `approved` or `in_review` can never show
+      // it: dropping the target here would leave the server lease held by an invisible item and
+      // the page stuck on someone else's row. Clear the filter and let the locate run again.
+      if (statusFilter) {
+        setStatusFilter('');
+        return;
+      }
+      setPendingLocateId(null);
+      notify('已锁定的样本不在当前列表中，请刷新后重试');
     })();
     return () => {
       cancelled = true;
     };
-  }, [datasetId, hasItemsPage, items.length, pageOffset, pendingLocateId, statusFilter]);
+  }, [datasetId, hasItemsPage, items.length, notify, pageOffset, pendingLocateId, statusFilter]);
 
   useEffect(() => {
     // Hold the selection while a target item is still being located.
@@ -1419,10 +1432,19 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           if (!res.ok) {
             if (savedSeqRef.current === seq) savedSeqRef.current = seq - 1;
             if (opts.keepalive) return;
-            pendingNoticeRef.current =
+            const msg =
               res.status === 409
                 ? '后台保存出现版本冲突，请确认后再继续编辑'
                 : '后台自动保存失败，请手动保存 (Ctrl/Cmd+S)';
+            // The notice is normally drained when the tab becomes visible again. This response can
+            // also land *after* that event (the user came back before the fetch settled), and then
+            // no further visibilitychange would ever flush it — surface it right away instead of
+            // leaving it parked until the next tab switch.
+            if (document.visibilityState === 'visible') {
+              notify(msg);
+            } else {
+              pendingNoticeRef.current = msg;
+            }
             return;
           }
           ackedSeqRef.current = Math.max(ackedSeqRef.current, seq);
@@ -1441,15 +1463,17 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         });
       return true;
     },
-    [buildDraftBody, qc],
+    [buildDraftBody, notify, qc],
   );
 
   // Tab hidden: save with a regular fetch (no keepalive cap) and keep the lease + version in sync.
   const flushOnHide = useCallback(() => {
     if (saveDraftDetached({ keepalive: false, keepLock: true })) return;
     const s = latestSaveRef.current;
-    // Nothing dirty to push — release the lease so other tabs can pick the item up.
-    if (s.itemId && !s.lockedByOther && s.hasLease) {
+    // Nothing dirty to push — release the lease so other tabs can pick the item up. A dirty draft
+    // that could not be flushed (auto-save off, or the detached save is still in flight) keeps the
+    // lease: releasing it here would hand the item to another tab while our edits are unsaved.
+    if (s.itemId && !s.lockedByOther && s.hasLease && !s.isDirty) {
       releaseKeepalive(s.itemId, s.clientSessionId);
     }
   }, [releaseKeepalive, saveDraftDetached]);

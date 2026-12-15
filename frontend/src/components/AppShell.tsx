@@ -267,8 +267,12 @@ export function AppShell({
                   label: '退出登录',
                   icon: 'logout',
                   onSelect: async () => {
-                    await api.logout();
-                    window.location.href = '/login';
+                    // A failing /auth/logout must never trap the user in the console.
+                    try {
+                      await api.logout();
+                    } finally {
+                      window.location.href = '/login';
+                    }
                   },
                 },
               ]}

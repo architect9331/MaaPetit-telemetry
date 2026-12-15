@@ -89,6 +89,13 @@ export function DatasetOrganizePage() {
     setPageOffset(0);
   }, [splitFilter, statusFilter, debouncedSearchQ]);
 
+  // Same for paging: the rows on screen are replaced wholesale, so a selection carried over from
+  // the previous page would silently drive a batch action on samples that are no longer visible.
+  useEffect(() => {
+    setSelectedIds([]);
+    setConfirmDelete(false);
+  }, [pageOffset]);
+
   const dataset = itemsQ.data?.dataset;
   const items: DatasetItem[] = itemsQ.data?.items || [];
   const totalAll = itemsQ.data?.total_all ?? 0;

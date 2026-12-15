@@ -182,8 +182,12 @@ export function ProfileModal({
               type="button"
               className="mp-btn mp-btn-danger"
               onClick={async () => {
-                await api.logout();
-                window.location.href = '/login';
+                // Always leave the console, even when /auth/logout fails.
+                try {
+                  await api.logout();
+                } finally {
+                  window.location.href = '/login';
+                }
               }}
             >
               <AppIcon name="logout" />

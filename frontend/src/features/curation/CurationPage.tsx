@@ -32,6 +32,10 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const pendingFocusLastRef = useRef(false);
   // Last slot the focused sample occupied, to recover if it disappears from the list.
   const lastFocusIdxRef = useRef(0);
+  // Rows triaged out of the current filtered list since the page cursor was last anchored there.
+  // Each one shifts every later sample's offset down by 1, so the next page must start that much
+  // earlier — otherwise the samples sliding into the freed slots are silently skipped.
+  const removedSinceAnchorRef = useRef(0);
 
   const samplesQ = useQuery({
     queryKey: ['samples', scene, lighting, triageStatus, pageOffset],
@@ -92,6 +96,8 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const totalMatched = samplesQ.data?.total_matched ?? 0;
   const hasNextPage = pageOffset + items.length < totalMatched;
   const hasPrevPage = pageOffset > 0;
+  // Stable boolean (not the data object) so the keyboard effect below stays mounted across polls.
+  const pageLoaded = Boolean(samplesQ.data);
 
   // Filter changes invalidate the current page cursor and any queued page hand-off.
   useEffect(() => {
@@ -99,7 +105,14 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
     setFocusToken(null);
     pendingFocusFirstRef.current = false;
     pendingFocusLastRef.current = false;
+    removedSinceAnchorRef.current = 0;
   }, [scene, lighting, triageStatus]);
+
+  // The offset math above is only valid within one page visit: a manual page jump re-anchors the
+  // cursor against a freshly loaded list, so the accumulated shrinkage starts over.
+  useEffect(() => {
+    removedSinceAnchorRef.current = 0;
+  }, [pageOffset]);
 
   // A selection made under one filter must not leak into the next one (it could hide samples
   // that were never visible to the user).
@@ -132,13 +145,40 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
       setFocusToken(slot >= 0 ? items[slot].id : null);
       return;
     }
+    // The page ran dry under a filter (every row on it was triaged out, or a hand-off landed past
+    // the end of a list that just shrank): drop any queued pick and step back a page, or release
+    // the cursor when there is nowhere left to go.
+    if (focusToken !== null && items.length === 0 && pageLoaded) {
+      pendingFocusFirstRef.current = false;
+      pendingFocusLastRef.current = false;
+      if (pageOffset > 0 && totalMatched > 0) {
+        pendingFocusLastRef.current = true;
+        setPageOffset(Math.max(0, pageOffset - PAGE_SIZE));
+      } else {
+        setFocusToken(null);
+      }
+      return;
+    }
     if (focusToken === null || items.length === 0 || focusIdx === null || focusIdx < 0) return;
     const currentIdx = focusIdx;
     const current = items[currentIdx];
 
     const goToToken = (token: string | null) => setFocusToken(token);
 
-    const advance = () => {
+    /**
+     * Hand the walk over to the next page. Every row triaged out of the filtered list since the
+     * cursor was anchored here pulled the remaining samples one offset earlier, so the next page
+     * starts that much sooner — jumping a full PAGE_SIZE would skip exactly the samples that slid
+     * into the freed slots (the "every page skips its first row" bug under a status filter).
+     */
+    const toNextPage = () => {
+      pendingFocusFirstRef.current = true;
+      setPageOffset(Math.max(pageOffset, pageOffset + PAGE_SIZE - removedSinceAnchorRef.current));
+      removedSinceAnchorRef.current = 0;
+    };
+
+    const advance = (shrink: number) => {
+      removedSinceAnchorRef.current += shrink;
       const next = items[currentIdx + 1];
       if (next) {
         goToToken(next.id);
@@ -146,12 +186,14 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
       }
       if (hasNextPage) {
         // Carry the walk onto the next page instead of dead-ending at the page boundary.
-        pendingFocusFirstRef.current = true;
-        setPageOffset(pageOffset + PAGE_SIZE);
+        toNextPage();
         return;
       }
       goToToken(null);
     };
+
+    /** Does triaging to `status` drop the sample out of the list currently being reviewed? */
+    const leavesList = (status: string) => Boolean(triageStatus) && status !== triageStatus;
 
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -166,18 +208,18 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
       if (k === 'k') {
         e.preventDefault();
         triageMut.mutate({ token: current.id, status: 'keep' });
-        advance();
+        advance(leavesList('keep') ? 1 : 0);
       } else if (k === 'd') {
         e.preventDefault();
         triageMut.mutate({ token: current.id, status: 'discard' });
-        advance();
+        advance(leavesList('discard') ? 1 : 0);
       } else if (k === 'x') {
         e.preventDefault();
         triageMut.mutate({ token: current.id, status: 'quarantine' });
-        advance();
+        advance(leavesList('quarantine') ? 1 : 0);
       } else if (k === 's' || e.key === 'ArrowRight') {
         e.preventDefault();
-        advance();
+        advance(0);
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         const prev = items[currentIdx - 1];
@@ -193,7 +235,7 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [focusIdx, focusToken, hasNextPage, items, pageOffset, triageMut]);
+  }, [focusIdx, focusToken, hasNextPage, items, pageLoaded, pageOffset, totalMatched, triageMut]);
 
   // Picks focus back up on a freshly loaded page after the cursor ran off the previous one.
   useEffect(() => {
@@ -219,12 +261,21 @@ export function CurationPage({ embedded = false }: { embedded?: boolean }) {
   const triageFocused = (status: string) => {
     if (!focusItem || focusIdx === null) return;
     triageMut.mutate({ token: focusItem.id, status });
+    // Mirrors the keyboard flow's bookkeeping: a triage that changes the sample's status pulls it
+    // out of the filtered list, shifting every later sample one offset earlier.
+    if (triageStatus && status !== triageStatus) removedSinceAnchorRef.current += 1;
     const next = items[focusIdx + 1];
-    if (next) setFocusToken(next.id);
-    else if (hasNextPage) {
+    if (next) {
+      setFocusToken(next.id);
+      return;
+    }
+    if (hasNextPage) {
       pendingFocusFirstRef.current = true;
-      setPageOffset(pageOffset + PAGE_SIZE);
-    } else setFocusToken(null);
+      setPageOffset(Math.max(pageOffset, pageOffset + PAGE_SIZE - removedSinceAnchorRef.current));
+      removedSinceAnchorRef.current = 0;
+      return;
+    }
+    setFocusToken(null);
   };
 
   const switchMode = (nextMode: 'queue' | 'duplicates') => {

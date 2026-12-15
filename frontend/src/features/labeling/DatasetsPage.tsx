@@ -81,11 +81,22 @@ export function DatasetsPage() {
   const isRawSource = exportSource === '__raw__';
   const activeDs = datasets.find((d) => d.id === exportSource);
 
+  // Apply a deep-linked `?dataset=` exactly once per param value. The effect re-runs whenever
+  // `params` or `datasets` change, so writing the param back unconditionally would yank the
+  // select back to the URL value right after the user picked another source.
+  const appliedParamDatasetRef = useRef('');
   useEffect(() => {
-    const qds = params.get('dataset');
+    const qds = params.get('dataset') || '';
     if (qds) {
-      setExportSource(qds);
-    } else if (!exportSource && datasets.length > 0) {
+      if (appliedParamDatasetRef.current !== qds) {
+        appliedParamDatasetRef.current = qds;
+        setExportSource(qds);
+      }
+      return;
+    }
+    // Param gone: allow the same value to be applied again if it ever comes back.
+    appliedParamDatasetRef.current = '';
+    if (!exportSource && datasets.length > 0) {
       setExportSource(datasets[0].id);
     }
   }, [datasets, exportSource, params]);

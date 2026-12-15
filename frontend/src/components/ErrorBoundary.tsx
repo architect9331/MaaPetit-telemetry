@@ -22,6 +22,35 @@ export class ErrorBoundary extends Component<Props, State> {
     console.error('[MaaPetit] render error', error, info.componentStack);
   }
 
+  /**
+   * Leave the route that crashed. Clearing the error alone would re-render the very tree that
+   * just threw (and crash again), so the state is only reset once the router has actually moved
+   * on — read from `popstate`. With nothing to go back to, fall out to the console root.
+   */
+  private recoverAndGoBack = (): void => {
+    if (window.history.length <= 1) {
+      window.location.href = '/';
+      return;
+    }
+    let settled = false;
+    window.addEventListener(
+      'popstate',
+      () => {
+        if (settled) return;
+        settled = true;
+        this.setState({ error: null });
+      },
+      { once: true },
+    );
+    window.history.back();
+    // The previous entry may be outside the SPA (or missing) — never leave the user stuck here.
+    window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.location.href = '/';
+    }, 500);
+  };
+
   render(): ReactNode {
     const { error } = this.state;
     if (!error) return this.props.children;
@@ -39,13 +68,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <button type="button" className="mp-btn mp-btn-primary" onClick={() => window.location.reload()}>
               重新加载
             </button>
-            <button
-              type="button"
-              className="mp-btn"
-              onClick={() => {
-                this.setState({ error: null });
-              }}
-            >
+            <button type="button" className="mp-btn" onClick={this.recoverAndGoBack}>
               返回上一页
             </button>
           </div>
