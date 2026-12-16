@@ -4,7 +4,12 @@ import type { QueryClient } from '@tanstack/react-query';
 import { api } from '../../../../api/client';
 import type { DatasetItemsResponse } from '../../../../api/client';
 import type { DatasetItem, MeResponse } from '../../../../api/types';
-import { draftFromItem, PAGE_SIZE, workbenchItemsQueryKey } from '../workbenchUtils';
+import {
+  draftFromItem,
+  getItemLeaseState,
+  PAGE_SIZE,
+  workbenchItemsQueryKey,
+} from '../workbenchUtils';
 import type { WorkbenchState } from './useWorkbenchState';
 import type { WorkbenchRefs } from '../useWorkbenchRefs';
 
@@ -65,6 +70,11 @@ export function useWorkbenchDataset({
   const isDirty = state.isDirty;
   const [retainedSnapshot, setRetainedSnapshotState] = useState<DatasetItem | null>(null);
   const didInitialSelectionRef = useRef(false);
+  // Id whose retained snapshot was explicitly cleared (save / review / rollback); stops the
+  // retention effect from re-snapshotting the same still-selected item from stale page data.
+  const clearedRetainedIdRef = useRef<number | null>(null);
+  // Last page-backed payload for the selected item, used only when polling drops it from the page.
+  const lastKnownSelectedItemRef = useRef<DatasetItem | null>(null);
 
   const itemsQ = useQuery({
     queryKey: workbenchItemsQueryKey(datasetId, statusFilter, pageOffset, clientSessionId),
@@ -80,6 +90,17 @@ export function useWorkbenchDataset({
   const isSeg = dataset?.task_type === 'seg';
   const totalMatched = itemsQ.data?.total_matched ?? 0;
   const hasItemsPage = Boolean(itemsQ.data);
+
+  const currentIdx = useMemo(() => items.findIndex((i) => i.id === selectedId), [items, selectedId]);
+  const pageActiveItem = currentIdx >= 0 ? items[currentIdx] : undefined;
+  const retainedItem =
+    selectedId !== null && !pageActiveItem && retainedSnapshot?.id === selectedId
+      ? retainedSnapshot
+      : undefined;
+  const activeItem: DatasetItem | undefined = pageActiveItem ?? retainedItem;
+  // Retained items are off-page snapshots whose lock fields may be stale; callers must verify
+  // ownership with the server before trusting them.
+  const isRetainedActive = Boolean(retainedItem && !pageActiveItem);
 
   // Kept in refs so the page-locate search below does not restart on every 6s poll.
   refs.pageIdsRef.current = new Set(items.map((i) => i.id));
@@ -141,6 +162,9 @@ export function useWorkbenchDataset({
         return;
       }
       setPendingLocateId(null);
+      // A stale deep link / claim target must not stay selected — clearing it lets the initial
+      // selection effect fall back to the first available item on the page.
+      setSelectedId((prev) => (prev === pendingLocateId ? null : prev));
       notify('已锁定的样本不在当前列表中，请刷新后重试');
     })();
     return () => {
@@ -163,39 +187,47 @@ export function useWorkbenchDataset({
     statusFilter,
   ]);
 
-  // Select once on initial load (or after deep-link location). Never replace a selected item
-  // just because a later poll/filter result no longer contains it.
+  // Select once on initial load (or after deep-link location). Latch only when a non-empty page
+  // has arrived (so an initially empty queued-elsewhere page retries on a later poll), and never
+  // replace an existing selection just because a poll dropped it.
   useEffect(() => {
     if (didInitialSelectionRef.current || pendingLocateId !== null || !hasItemsPage) return;
+    if (items.length === 0) return;
     didInitialSelectionRef.current = true;
     if (selectedId !== null) return;
-    const want = refs.pendingPageSelectRef.current;
-    refs.pendingPageSelectRef.current = null;
-    if (items.length > 0) {
-      setSelectedId(want === 'last' ? items[items.length - 1].id : items[0].id);
-    }
-  }, [
-    hasItemsPage,
-    items,
-    pendingLocateId,
-    refs.pendingPageSelectRef,
-    selectedId,
-    setSelectedId,
-  ]);
+    setSelectedId(items[0].id);
+  }, [hasItemsPage, items, pendingLocateId, selectedId, setSelectedId]);
 
-  // Keep the selected item's latest known snapshot, even if polling removes it from the page.
+  // Keep the selected item's last page-backed snapshot while polling removes it from the page.
+  // The snapshot is not a mirror of `items`: it is only populated when the item actually leaves
+  // the page, and an explicit clear suppresses re-snapshotting that still-selected item.
   useEffect(() => {
     if (selectedId === null) {
+      lastKnownSelectedItemRef.current = null;
+      clearedRetainedIdRef.current = null;
       setRetainedSnapshotState((prev) => (prev === null ? prev : null));
       return;
     }
-    const found = items.find((item) => item.id === selectedId);
-    if (found) {
-      setRetainedSnapshotState((prev) => (prev === found ? prev : found));
+    if (clearedRetainedIdRef.current !== null && clearedRetainedIdRef.current !== selectedId) {
+      clearedRetainedIdRef.current = null;
+    }
+    if (pageActiveItem) {
+      lastKnownSelectedItemRef.current = pageActiveItem;
+      setRetainedSnapshotState((prev) => (prev === null ? prev : null));
+      return;
+    }
+    if (clearedRetainedIdRef.current === selectedId) {
+      setRetainedSnapshotState((prev) => (prev === null ? prev : null));
+      return;
+    }
+    if (retainedSnapshot?.id === selectedId) return;
+    const lastKnown = lastKnownSelectedItemRef.current;
+    if (lastKnown?.id === selectedId) {
+      setRetainedSnapshotState((prev) => (prev?.id === selectedId ? prev : lastKnown));
     } else {
       setRetainedSnapshotState((prev) => (prev && prev.id !== selectedId ? null : prev));
     }
-  }, [items, selectedId]);
+  }, [pageActiveItem, retainedSnapshot, selectedId]);
 
   // A page can shrink (items deleted / triaged elsewhere) while it is open.
   useEffect(() => {
@@ -205,27 +237,17 @@ export function useWorkbenchDataset({
     }
   }, [hasItemsPage, items.length, pageOffset, setPageOffset, totalMatched]);
 
-  const currentIdx = useMemo(() => items.findIndex((i) => i.id === selectedId), [items, selectedId]);
-  const pageActiveItem = currentIdx >= 0 ? items[currentIdx] : undefined;
-  const retainedItem =
-    selectedId !== null && !pageActiveItem && retainedSnapshot?.id === selectedId
-      ? retainedSnapshot
-      : undefined;
-  const activeItem: DatasetItem | undefined = pageActiveItem ?? retainedItem;
-
+  // Lock ownership is derived only from the fresh page-backed item (plus explicit server lock
+  // state). A retained snapshot's lock fields are stale and are never trusted as editable.
+  const pageLease = pageActiveItem
+    ? getItemLeaseState(pageActiveItem, me.login, clientSessionId)
+    : null;
   const lockedByOther = Boolean(
-    state.lockState ||
-      (activeItem?.lock_owner &&
-        (activeItem.lock_owner !== me.login ||
-          (activeItem.lock_session_id && activeItem.lock_session_id !== clientSessionId))),
+    state.lockState || pageLease?.otherUser || pageLease?.otherTab,
   );
-  const lockOwnerDisplay = state.lockState?.owner || activeItem?.lock_owner || '';
-  const isSameUserOtherTab = Boolean(
-    state.lockState?.sameUserOtherTab ||
-      (activeItem?.lock_owner === me.login &&
-        activeItem?.lock_session_id &&
-        activeItem.lock_session_id !== clientSessionId),
-  );
+  const lockOwnerDisplay =
+    state.lockState?.owner || (pageLease?.active ? pageLease.owner : '') || '';
+  const isSameUserOtherTab = Boolean(state.lockState?.sameUserOtherTab || pageLease?.otherTab);
   const canvasReady = state.imgLoadState === 'ready';
   const editBlocked = lockedByOther || (activeItem !== undefined && !canvasReady);
 
@@ -340,13 +362,15 @@ export function useWorkbenchDataset({
     [clientSessionId, datasetId, pageOffset, qc, statusFilter],
   );
   refs.patchItemInCacheRef.current = patchItemInCache;
-  const setRetainedSnapshot = useCallback((item: DatasetItem) => setRetainedSnapshotState(item), []);
   const clearRetainedSnapshot = useCallback(
-    (itemId?: number) =>
+    (itemId?: number) => {
+      const targetId = itemId ?? selectedId;
+      if (targetId !== null) clearedRetainedIdRef.current = targetId;
       setRetainedSnapshotState((prev) =>
         itemId === undefined || prev?.id === itemId ? null : prev,
-      ),
-    [],
+      );
+    },
+    [selectedId],
   );
 
   const clsLabelOf = useCallback(
@@ -384,8 +408,7 @@ export function useWorkbenchDataset({
     currentIdx,
     activeItem,
     retainedItem,
-    retainedSnapshot,
-    setRetainedSnapshot,
+    isRetainedActive,
     clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,

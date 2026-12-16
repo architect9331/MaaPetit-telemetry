@@ -43,11 +43,14 @@ export function useWorkbenchHeaderActions({
   reviewMut: AnnotationMutations['reviewMut'];
   releaseMut: AnnotationMutations['releaseMut'];
   handleSubmitError: (err: unknown, intent: 'draft' | 'review' | 'approve') => boolean;
-  navigation: Pick<WorkbenchNavigation, 'saveDraftNow' | 'releaseCurrentIfClean'>;
+  navigation: Pick<
+    WorkbenchNavigation,
+    'saveDraftNow' | 'releaseCurrentIfClean' | 'advanceToNextAvailable'
+  >;
   notify: (msg: string) => void;
 }) {
   const { setLockState } = state;
-  const { saveDraftNow, releaseCurrentIfClean } = navigation;
+  const { saveDraftNow, releaseCurrentIfClean, advanceToNextAvailable } = navigation;
 
   const leaveTo = useCallback(
     async (path: string) => {
@@ -152,27 +155,60 @@ export function useWorkbenchHeaderActions({
   ]);
 
   const submitForReview = useCallback(async () => {
+    const filter = state.statusFilter;
+    // Keep the last canvas snapshot until the next item is adopted only when the submitted item
+    // will leave the active filtered queue.
+    const leavingFilter = Boolean(activeItem && filter && filter !== 'in_review');
     try {
-      await submitMut.mutateAsync({
+      const res = await submitMut.mutateAsync({
         asDraft: false,
         autoApprove: false,
         keepLock: false,
+        preserveRetained: leavingFilter,
         seq: refs.editSeqRef.current,
       });
       notify('已提交审核');
+      const nextStatus = res.item?.status ?? 'in_review';
+      if (activeItem && filter && filter !== nextStatus) {
+        // The submitted item just left the active filtered queue; advance within it instead of
+        // leaving `selectedId` pointing at an item the next poll will drop.
+        await advanceToNextAvailable(activeItem.id, filter);
+      }
     } catch (err) {
       if (!handleSubmitError(err, 'review')) notify('提交审核失败');
     }
-  }, [handleSubmitError, notify, refs.editSeqRef, submitMut]);
+  }, [
+    activeItem,
+    advanceToNextAvailable,
+    handleSubmitError,
+    notify,
+    refs.editSeqRef,
+    state.statusFilter,
+    submitMut,
+  ]);
 
   const markNeedsChanges = useCallback(async () => {
+    const filter = state.statusFilter;
+    const leavingFilter = Boolean(activeItem && filter && filter !== 'rejected');
     try {
-      await reviewMut.mutateAsync({ decision: 'rejected' });
+      const res = await reviewMut.mutateAsync({ decision: 'rejected', preserveRetained: leavingFilter });
       notify('已标记为需修改');
+      const nextStatus = res.item?.status ?? 'rejected';
+      if (activeItem && filter && filter !== nextStatus) {
+        // Rejected items leave e.g. the in_review queue; advance within the current queue.
+        await advanceToNextAvailable(activeItem.id, filter);
+      }
     } catch (err) {
       if (!handleSubmitError(err, 'review')) notify('标记需修改失败');
     }
-  }, [handleSubmitError, notify, reviewMut]);
+  }, [
+    activeItem,
+    advanceToNextAvailable,
+    handleSubmitError,
+    notify,
+    reviewMut,
+    state.statusFilter,
+  ]);
 
   return { leaveTo, takeoverSameTab, forceTakeover, submitForReview, markNeedsChanges };
 }

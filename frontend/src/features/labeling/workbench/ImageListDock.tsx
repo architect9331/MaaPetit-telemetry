@@ -2,7 +2,7 @@ import { AppIcon } from '../../../components/Icon';
 import { Select } from '../../../components/Select';
 import type { DatasetItem } from '../../../api/types';
 import { getStatusMeta } from '../labelHelpers';
-import { PAGE_SIZE } from './workbenchUtils';
+import { DEFAULT_IMAGE_LIST_HEIGHT_RATIO, getItemLeaseState, PAGE_SIZE } from './workbenchUtils';
 
 export function ImageListDock({
   items,
@@ -43,12 +43,8 @@ export function ImageListDock({
   const rows = [
     ...(retainedItem ? [{ item: retainedItem, pinned: true, idx: -1 }] : []),
     ...items.flatMap((item, idx) => {
-      const activeLease = Boolean(item.lock_owner && item.lock_expires_at > nowSeconds);
-      const otherUser = activeLease && item.lock_owner !== meLogin;
-      const otherTab = activeLease && item.lock_owner === meLogin && Boolean(
-        item.lock_session_id && item.lock_session_id !== clientSessionId,
-      );
-      if ((otherUser || otherTab) && item.id !== selectedId) return [];
+      const lease = getItemLeaseState(item, meLogin, clientSessionId, nowSeconds);
+      if ((lease.otherUser || lease.otherTab) && item.id !== selectedId) return [];
       return [{ item, pinned: false, idx }];
     }),
   ];
@@ -56,14 +52,14 @@ export function ImageListDock({
   return (
     <div
       className="shrink-0 min-h-0 flex flex-col overflow-hidden"
-      style={{ height: height ?? '42%' }}
+      style={{ height: height ?? `${DEFAULT_IMAGE_LIST_HEIGHT_RATIO * 100}%` }}
     >
       <div className="p-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
         <span className="text-[13px] font-medium text-[var(--text)] shrink-0">
           图片列表 (
           {items.length > 0 && currentIdx >= 0
             ? `${pageOffset + currentIdx + 1}/${totalMatched || items.length}`
-            : items.length}
+            : rows.length}
           )
         </span>
         <Select
@@ -92,11 +88,9 @@ export function ImageListDock({
         {rows.map(({ item: it, pinned, idx }) => {
           const active = it.id === selectedId;
           const sm = getStatusMeta(it.status);
-          const owner = it.lock_owner || '';
-          const sid = it.lock_session_id || '';
-          const activeLease = Boolean(owner && it.lock_expires_at > nowSeconds);
-          const lockedOtherUser = Boolean(activeLease && owner !== meLogin);
-          const lockedOtherTab = Boolean(activeLease && owner === meLogin && sid && sid !== clientSessionId);
+          const lease = getItemLeaseState(it, meLogin, clientSessionId, nowSeconds);
+          const lockedOtherUser = lease.otherUser;
+          const lockedOtherTab = lease.otherTab;
           return (
             <button
               key={it.id}
@@ -119,7 +113,7 @@ export function ImageListDock({
                 {(lockedOtherUser || lockedOtherTab) && (
                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[6px] text-[10px] font-medium bg-[var(--warn-soft)] text-[var(--warn)]">
                     <AppIcon name="lock" className="w-3 h-3" color="var(--warning)" />
-                    <span>{lockedOtherTab ? '他页' : `@${owner}`}</span>
+                    <span>{lockedOtherTab ? '他页' : `@${lease.owner}`}</span>
                   </span>
                 )}
                 <span

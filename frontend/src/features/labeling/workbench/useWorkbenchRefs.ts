@@ -28,8 +28,6 @@ export function useWorkbenchRefs(clientSessionId: string) {
   const ackedSeqRef = useRef(0);
   // Queued by background saves that finished while the tab was hidden; shown once it is visible.
   const pendingNoticeRef = useRef<string | null>(null);
-  // Which row to select after a page change: the last one when stepping back, else the first.
-  const pendingPageSelectRef = useRef<'first' | 'last' | null>(null);
   // Mirrors of the item page, read by the deep-link search without retriggering it on each poll.
   const pageIdsRef = useRef<Set<number>>(new Set());
   const totalMatchedRef = useRef(0);
@@ -71,7 +69,6 @@ export function useWorkbenchRefs(clientSessionId: string) {
     savedSeqRef,
     ackedSeqRef,
     pendingNoticeRef,
-    pendingPageSelectRef,
     pageIdsRef,
     totalMatchedRef,
     latestSaveRef,

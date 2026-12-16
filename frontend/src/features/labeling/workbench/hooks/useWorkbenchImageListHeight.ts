@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent, RefObject } from 'react';
+import { DEFAULT_IMAGE_LIST_HEIGHT_RATIO } from '../workbenchUtils';
 
 const STORAGE_PREFIX = 'labeling-workbench:image-list-height:';
 const SEPARATOR_HEIGHT = 8;
 const MIN_PANEL_HEIGHT = 160;
-const DEFAULT_RATIO = 0.42;
+const DEFAULT_RATIO = DEFAULT_IMAGE_LIST_HEIGHT_RATIO;
 const MIN_RATIO = 0.2;
 const MAX_RATIO = 0.75;
 const KEYBOARD_STEP = 16;
