@@ -2,12 +2,12 @@ import { useCallback, useRef } from 'react';
 import type { QueryClient } from '@tanstack/react-query';
 import { ApiError, api } from '../../../../api/client';
 import type { DatasetItem } from '../../../../api/types';
-import { PAGE_SIZE, workbenchItemsQueryKey } from '../workbenchUtils';
+import { PAGE_SIZE } from '../workbenchUtils';
 import type { WorkbenchState } from './useWorkbenchState';
 import type { WorkbenchRefs } from '../useWorkbenchRefs';
 import type { AnnotationMutations } from './useAnnotationMutations';
 
-type ClaimResult = { ok: true; item: DatasetItem };
+type ClaimResult = Awaited<ReturnType<typeof api.claimItem>>;
 type ClaimAttempt = { ok: true; res: ClaimResult } | { ok: false; err: unknown };
 type NextClaimResult = { ok: boolean; empty: boolean; item: DatasetItem | null };
 type NextClaimAttempt = { ok: true; res: NextClaimResult } | { ok: false; err: unknown };
