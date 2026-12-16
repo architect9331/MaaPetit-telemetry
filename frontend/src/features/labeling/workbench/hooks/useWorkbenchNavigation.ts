@@ -18,6 +18,45 @@ interface SharedWaiter<T> {
   done: () => number;
 }
 
+/**
+ * Share one in-flight request per key between concurrent callers. `done()` reports how many
+ * waiters still hold the result; 0 means the last waiter finished and a lease nobody adopted
+ * should be released.
+ */
+function acquireShared<K, T>(
+  promises: Map<K, Promise<T>>,
+  waiters: Map<K, number>,
+  key: K,
+  start: () => Promise<T>,
+): SharedWaiter<T> {
+  let promise = promises.get(key);
+  if (!promise) {
+    let tracked: Promise<T> | null = null;
+    const request = (async (): Promise<T> => {
+      try {
+        return await start();
+      } finally {
+        if (promises.get(key) === tracked) promises.delete(key);
+      }
+    })();
+    tracked = request;
+    promises.set(key, request);
+    promise = request;
+  }
+  const shared = promise;
+  const nextWaiters = (waiters.get(key) ?? 0) + 1;
+  waiters.set(key, nextWaiters);
+  return {
+    promise: shared,
+    done: () => {
+      const remaining = (waiters.get(key) ?? 1) - 1;
+      if (remaining > 0) waiters.set(key, remaining);
+      else waiters.delete(key);
+      return remaining;
+    },
+  };
+}
+
 /** Save / image navigation / submit-review handlers, symmetric across YOLO and Seg. */
 export function useWorkbenchNavigation({
   state,
@@ -77,7 +116,6 @@ export function useWorkbenchNavigation({
     claimedItemIdRef,
     editSeqRef,
     intentionallyReleasedRef,
-    pendingPageSelectRef,
   } = refs;
   const navSeqRef = useRef(0);
   const claimPromisesRef = useRef<Map<number, Promise<ClaimAttempt>>>(new Map());
@@ -85,46 +123,30 @@ export function useWorkbenchNavigation({
   const nextClaimPromisesRef = useRef<Map<string, Promise<NextClaimAttempt>>>(new Map());
   const nextClaimWaitersRef = useRef<Map<string, number>>(new Map());
 
-  const acquireClaim = useCallback((targetId: number): SharedWaiter<ClaimAttempt> => {
-    let promise = claimPromisesRef.current.get(targetId);
-    if (!promise) {
-      let tracked: Promise<ClaimAttempt> | null = null;
-      const request = (async (): Promise<ClaimAttempt> => {
-        try {
-          return { ok: true, res: await api.claimItem(targetId, clientSessionId) };
-        } catch (err) {
-          return { ok: false, err };
-        } finally {
-          if (claimPromisesRef.current.get(targetId) === tracked) {
-            claimPromisesRef.current.delete(targetId);
+  const acquireClaim = useCallback(
+    (targetId: number): SharedWaiter<ClaimAttempt> =>
+      acquireShared(
+        claimPromisesRef.current,
+        claimWaitersRef.current,
+        targetId,
+        async (): Promise<ClaimAttempt> => {
+          try {
+            return { ok: true, res: await api.claimItem(targetId, clientSessionId) };
+          } catch (err) {
+            return { ok: false, err };
           }
-        }
-      })();
-      tracked = request;
-      claimPromisesRef.current.set(targetId, request);
-      promise = request;
-    }
-    const shared = promise;
-    const nextWaiters = (claimWaitersRef.current.get(targetId) ?? 0) + 1;
-    claimWaitersRef.current.set(targetId, nextWaiters);
-    return {
-      promise: shared,
-      done: () => {
-        const remaining = (claimWaitersRef.current.get(targetId) ?? 1) - 1;
-        if (remaining > 0) claimWaitersRef.current.set(targetId, remaining);
-        else claimWaitersRef.current.delete(targetId);
-        return remaining;
-      },
-    };
-  }, [clientSessionId]);
+        },
+      ),
+    [clientSessionId],
+  );
 
   const acquireNextClaim = useCallback(
-    (excludeItemId?: number): SharedWaiter<NextClaimAttempt> => {
-      const key = `${datasetId}:${excludeItemId ?? ''}`;
-      let promise = nextClaimPromisesRef.current.get(key);
-      if (!promise) {
-        let tracked: Promise<NextClaimAttempt> | null = null;
-        const request = (async (): Promise<NextClaimAttempt> => {
+    (excludeItemId?: number): SharedWaiter<NextClaimAttempt> =>
+      acquireShared(
+        nextClaimPromisesRef.current,
+        nextClaimWaitersRef.current,
+        `${datasetId}:${excludeItemId ?? ''}`,
+        async (): Promise<NextClaimAttempt> => {
           try {
             return {
               ok: true,
@@ -132,29 +154,9 @@ export function useWorkbenchNavigation({
             };
           } catch (err) {
             return { ok: false, err };
-          } finally {
-            if (nextClaimPromisesRef.current.get(key) === tracked) {
-              nextClaimPromisesRef.current.delete(key);
-            }
           }
-        })();
-        tracked = request;
-        nextClaimPromisesRef.current.set(key, request);
-        promise = request;
-      }
-      const shared = promise;
-      const nextWaiters = (nextClaimWaitersRef.current.get(key) ?? 0) + 1;
-      nextClaimWaitersRef.current.set(key, nextWaiters);
-      return {
-        promise: shared,
-        done: () => {
-          const remaining = (nextClaimWaitersRef.current.get(key) ?? 1) - 1;
-          if (remaining > 0) nextClaimWaitersRef.current.set(key, remaining);
-          else nextClaimWaitersRef.current.delete(key);
-          return remaining;
         },
-      };
-    },
+      ),
     [clientSessionId, datasetId],
   );
 
@@ -258,7 +260,6 @@ export function useWorkbenchNavigation({
 
       releaseLeaseForSwitch(targetId, activeItem?.id ?? null);
       adoptClaimedLease(targetId, attempt.res.item);
-      pendingPageSelectRef.current = null;
       if (typeof nextStatusFilter === 'string') setStatusFilter(nextStatusFilter);
       if (typeof nextOffset === 'number') setPageOffset(nextOffset);
       if (typeof nextOffset === 'number' || typeof nextStatusFilter === 'string') {
@@ -279,7 +280,6 @@ export function useWorkbenchNavigation({
       hasLeaseRef,
       mountedRef,
       notify,
-      pendingPageSelectRef,
       qc,
       releaseLeaseForSwitch,
       setPageOffset,
@@ -406,10 +406,70 @@ export function useWorkbenchNavigation({
           lo = mid + 1;
         }
       }
-      if (foundIndex < 0) return null;
+      if (foundIndex < 0) {
+        // No greater id: wrap to the start of the queue. Returning null here would clear the
+        // selection even though smaller-id items are still waiting in the queue.
+        const wrap = first.items[0];
+        if (wrap.id === afterId) return null;
+        return { itemId: wrap.id, offset: 0 };
+      }
       return { itemId: foundId, offset: Math.floor(foundIndex / PAGE_SIZE) * PAGE_SIZE };
     },
     [clientSessionId, datasetId],
+  );
+
+  /**
+   * Advance to the next available item in a queue after `afterId` left it. Wraps around the
+   * queue; clearing the selection only happens when the queue is genuinely empty. When
+   * `switchFilter` is provided the destination list adopts that status filter.
+   */
+  const advanceToNextAvailable = useCallback(
+    async (
+      afterId: number,
+      filter: string,
+      switchFilter?: string,
+      errorMessage = '加载图片列表失败',
+    ): Promise<void> => {
+      const seq = ++navSeqRef.current;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        let nextTarget: { itemId: number; offset: number } | null;
+        try {
+          nextTarget = await findNextAvailableAfter(afterId, filter);
+        } catch (err) {
+          if (!mountedRef.current || seq !== navSeqRef.current) return;
+          notify(err instanceof Error && err.message ? err.message : errorMessage);
+          return;
+        }
+        if (!mountedRef.current || seq !== navSeqRef.current) return;
+        if (!nextTarget) break;
+        const outcome = await claimAndActivate(
+          nextTarget.itemId,
+          seq,
+          nextTarget.offset,
+          switchFilter,
+        );
+        if (outcome === 'ok' || outcome === 'stale') return;
+        if (outcome !== 'conflict') return;
+      }
+      if (!mountedRef.current || seq !== navSeqRef.current) return;
+      clearRetainedSnapshot(afterId);
+      setSelectedId(null);
+      setPendingLocateId(null);
+      if (switchFilter !== undefined) setStatusFilter(switchFilter);
+      qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+    },
+    [
+      claimAndActivate,
+      clearRetainedSnapshot,
+      datasetId,
+      findNextAvailableAfter,
+      mountedRef,
+      notify,
+      qc,
+      setPendingLocateId,
+      setSelectedId,
+      setStatusFilter,
+    ],
   );
 
   const handleStatusFilterChange = useCallback(
@@ -434,15 +494,12 @@ export function useWorkbenchNavigation({
       }
       if (!mountedRef.current || seq !== navSeqRef.current) return;
       if (targetId !== null) {
-        const outcome = await claimAndActivate(targetId, seq, 0, nextFilter);
-        if (outcome !== 'ok' || seq !== navSeqRef.current) return;
-        releaseLeaseForSwitch(targetId, activeItem?.id ?? null);
+        await claimAndActivate(targetId, seq, 0, nextFilter);
         return;
       }
       releaseLeaseForSwitch(null, activeItem?.id ?? null);
       clearRetainedSnapshot();
       setPendingLocateId(null);
-      pendingPageSelectRef.current = null;
       setSelectedId(null);
       setPageOffset(0);
       setStatusFilter(nextFilter);
@@ -457,7 +514,6 @@ export function useWorkbenchNavigation({
       lockedByOther,
       mountedRef,
       notify,
-      pendingPageSelectRef,
       releaseLeaseForSwitch,
       saveDraftNow,
       setPageOffset,
@@ -555,7 +611,6 @@ export function useWorkbenchNavigation({
     }
     releaseLeaseForSwitch(claimedId, activeItem?.id ?? null);
     adoptClaimedLease(claimedId, res.item);
-    pendingPageSelectRef.current = null;
     notify(`已锁定空闲样本：${res.item.name}`);
     setPendingLocateId(claimedId);
     setSelectedId(res.item.id);
@@ -572,7 +627,6 @@ export function useWorkbenchNavigation({
     lockedByOther,
     mountedRef,
     notify,
-    pendingPageSelectRef,
     qc,
     releaseLeaseForSwitch,
     saveDraftNow,
@@ -662,63 +716,39 @@ export function useWorkbenchNavigation({
       }
       releaseLeaseForSwitch(nextId, activeItem.id);
       adoptClaimedLease(nextId, nextRes.item);
-      pendingPageSelectRef.current = null;
       setPendingLocateId(nextId);
       await qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       return;
     }
 
-    const reviewFilter = statusFilter === 'in_review' ? 'in_review' : statusFilter || 'in_review';
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      let nextTarget: { itemId: number; offset: number } | null;
-      try {
-        nextTarget = await findNextAvailableAfter(activeItem.id, reviewFilter);
-      } catch (err) {
-        if (!mountedRef.current || seq !== navSeqRef.current) return;
-        notify(err instanceof Error && err.message ? err.message : '加载审核列表失败');
-        return;
-      }
-      if (!mountedRef.current || seq !== navSeqRef.current) return;
-      if (!nextTarget) break;
-      const outcome = await claimAndActivate(
-        nextTarget.itemId,
-        seq,
-        nextTarget.offset,
-        reviewFilter === statusFilter ? undefined : reviewFilter,
-      );
-      if (outcome === 'ok' || outcome === 'stale') return;
-      if (outcome !== 'conflict') return;
-    }
-    if (!mountedRef.current || seq !== navSeqRef.current) return;
-    clearRetainedSnapshot(activeItem.id);
-    setSelectedId(null);
-    setPendingLocateId(null);
-    if (reviewFilter !== statusFilter) setStatusFilter(reviewFilter);
-    qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+    // Approving an in_review item always advances inside the in_review queue, regardless of
+    // which status filter the (possibly retained) active item was opened under.
+    await advanceToNextAvailable(
+      activeItem.id,
+      'in_review',
+      statusFilter === 'in_review' ? undefined : 'in_review',
+      '加载审核列表失败',
+    );
   }, [
     activeItem,
     acquireNextClaim,
     adoptClaimedLease,
+    advanceToNextAvailable,
     canvasReady,
-    claimAndActivate,
-    clearRetainedSnapshot,
     clientSessionId,
     claimedItemIdRef,
     datasetId,
     editSeqRef,
-    findNextAvailableAfter,
     handleSubmitError,
     hasLeaseRef,
     isDirty,
     lockedByOther,
     mountedRef,
     notify,
-    pendingPageSelectRef,
     qc,
     releaseLeaseForSwitch,
     reviewMut,
     setPendingLocateId,
-    setSelectedId,
     setStatusFilter,
     statusFilter,
     submitMut,
@@ -736,6 +766,7 @@ export function useWorkbenchNavigation({
     goPrev,
     goNext,
     verifyAndNext,
+    advanceToNextAvailable,
     hasPrevPage,
     hasNextPage,
   };

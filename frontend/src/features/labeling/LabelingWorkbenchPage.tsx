@@ -102,6 +102,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     currentIdx,
     activeItem,
     retainedItem,
+    isRetainedActive,
     clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,
@@ -134,8 +135,15 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   });
   const { historyQ, releaseMut, submitMut, reviewMut, rollbackMut, updateClassesMut, createOrFindClass } = mutations;
 
-  useLeaseSync({ state, refs, activeItem, me, clientSessionId });
-  const { handleSubmitError } = useAutosave({ state, refs, me, qc, notify });
+  useLeaseSync({ state, refs, activeItem, isRetained: isRetainedActive, me, clientSessionId });
+  const { handleSubmitError } = useAutosave({
+    state,
+    refs,
+    me,
+    qc,
+    notify,
+    clearRetainedSnapshot,
+  });
 
   const editing = useShapeEditing({ state, refs, imgRef, isSeg, lockedByOther, canvasReady });
 

@@ -9,12 +9,14 @@ export function useLeaseSync({
   state,
   refs,
   activeItem,
+  isRetained,
   me,
   clientSessionId,
 }: {
   state: WorkbenchState;
   refs: WorkbenchRefs;
   activeItem: DatasetItem | undefined;
+  isRetained: boolean;
   me: MeResponse;
   clientSessionId: string;
 }) {
@@ -42,7 +44,9 @@ export function useLeaseSync({
   useEffect(() => {
     if (!activeItemId) return;
     const itemId = activeItemId;
-    if (hasLeaseRef.current && claimedItemIdRef.current === itemId) {
+    // A retained off-page snapshot's lock fields are stale, so an existing local lease belief is
+    // not proof we still hold it: verify with the server before trusting the item as editable.
+    if (hasLeaseRef.current && claimedItemIdRef.current === itemId && !isRetained) {
       setLockState(null);
       return;
     }
@@ -110,6 +114,7 @@ export function useLeaseSync({
     currentItemIdRef,
     hasLeaseRef,
     intentionallyReleasedRef,
+    isRetained,
     latestSaveRef,
     loadedVersionRef,
     mountedRef,
@@ -119,7 +124,9 @@ export function useLeaseSync({
 
   // Sync external lock changes detected during 6s polling (without infinite setState loops)
   useEffect(() => {
-    if (activeItemId === null) return;
+    // Retained snapshots are not in the polled page; their lock fields are stale and must not
+    // drive lock-state sync (the claim effect above verifies retained ownership directly).
+    if (activeItemId === null || isRetained) return;
     const itemId = activeItemId;
     const owner = activeLockOwner;
     const sid = activeLockSid;
@@ -212,6 +219,7 @@ export function useLeaseSync({
     activeLockExp,
     activeStatus,
     clientSessionId,
+    isRetained,
     me.login,
     claimedItemIdRef,
     clientSessionIdRef,

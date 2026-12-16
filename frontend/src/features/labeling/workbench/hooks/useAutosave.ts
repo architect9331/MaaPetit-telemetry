@@ -14,12 +14,14 @@ export function useAutosave({
   me,
   qc,
   notify,
+  clearRetainedSnapshot,
 }: {
   state: WorkbenchState;
   refs: WorkbenchRefs;
   me: MeResponse;
   qc: QueryClient;
   notify: (msg: string) => void;
+  clearRetainedSnapshot: (itemId?: number) => void;
 }) {
   const { setLockState, setConflictModal, setIsDirty } = state;
   const {
@@ -210,6 +212,8 @@ export function useAutosave({
             loadedItemRef.current = { id: itemId, ver: serverVersion };
           }
           if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
+          // Saves clear any retained off-page snapshot, matching the mutation save path.
+          clearRetainedSnapshot(itemId);
           // Even a keepalive save can complete normally if the user cancelled the unload; advance
           // the known version above so the next save does not hit a phantom 409.
           if (useKeepalive) return;
@@ -234,6 +238,7 @@ export function useAutosave({
       ackedSeqRef,
       buildDraftBody,
       claimedItemIdRef,
+      clearRetainedSnapshot,
       editSeqRef,
       handleSubmitError,
       hasLeaseRef,

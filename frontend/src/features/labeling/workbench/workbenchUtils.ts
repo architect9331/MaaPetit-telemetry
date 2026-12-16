@@ -11,6 +11,34 @@ export const KEEPALIVE_BODY_LIMIT = 60 * 1024;
 /** Items fetched per request in the workbench list (the API caps `limit` at 120). */
 export const PAGE_SIZE = 60;
 
+/** Default share of the workbench height used by the image list dock. */
+export const DEFAULT_IMAGE_LIST_HEIGHT_RATIO = 0.42;
+
+export interface ItemLeaseState {
+  active: boolean;
+  owner: string;
+  otherUser: boolean;
+  otherTab: boolean;
+}
+
+/** Shared lock-lease classification for item rows, badges and the active item. */
+export function getItemLeaseState(
+  item: Pick<DatasetItem, 'lock_owner' | 'lock_session_id' | 'lock_expires_at'>,
+  meLogin: string,
+  clientSessionId: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): ItemLeaseState {
+  const owner = item.lock_owner || '';
+  const sid = item.lock_session_id || '';
+  const active = Boolean(owner && item.lock_expires_at && item.lock_expires_at > nowSeconds);
+  return {
+    active,
+    owner,
+    otherUser: Boolean(active && owner !== meLogin),
+    otherTab: Boolean(active && owner === meLogin && sid && sid !== clientSessionId),
+  };
+}
+
 export function workbenchItemsQueryKey(
   datasetId: string,
   statusFilter: string,
