@@ -18,6 +18,7 @@ import { useAnnotationMutations } from './workbench/hooks/useAnnotationMutations
 import { useLeaseSync } from './workbench/hooks/useLeaseSync';
 import { useAutosave } from './workbench/hooks/useAutosave';
 import { useWorkbenchNavigation } from './workbench/hooks/useWorkbenchNavigation';
+import { useWorkbenchImageListHeight } from './workbench/hooks/useWorkbenchImageListHeight';
 import { useWorkbenchHeaderActions } from './workbench/hooks/useWorkbenchHeaderActions';
 import { useShapeEditing } from './workbench/hooks/useShapeEditing';
 import { useCanvasDrawing } from './workbench/hooks/useCanvasDrawing';
@@ -41,9 +42,6 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     statusFilter,
     pageOffset,
     selectedId,
-    setSelectedId,
-    pendingSwitchId,
-    setPendingSwitchId,
     tool,
     setTool,
     useDefaultLabel,
@@ -65,7 +63,6 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     undoStack,
     redoStack,
     isDirty,
-    setIsDirty,
     selectedIdx,
     setSelectedIdx,
     setHoverHandle,
@@ -104,6 +101,8 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     totalMatched,
     currentIdx,
     activeItem,
+    retainedItem,
+    clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,
     isSameUserOtherTab,
@@ -131,6 +130,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     notify,
     historyOpen: state.historyOpen,
     patchItemInCache,
+    clearRetainedSnapshot,
   });
   const { historyQ, releaseMut, submitMut, reviewMut, rollbackMut, updateClassesMut, createOrFindClass } = mutations;
 
@@ -149,6 +149,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     clsLabelOf,
   });
 
+  const imageListHeight = useWorkbenchImageListHeight(datasetId);
   const navigation = useWorkbenchNavigation({
     state,
     refs,
@@ -167,11 +168,13 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     handleSubmitError,
     notify,
     qc,
+    clearRetainedSnapshot,
   });
   const {
     saveDraftNow,
-    releaseCurrentIfClean,
     switchToItem,
+    discardPendingSwitch,
+    saveAndSwitch,
     handleStatusFilterChange,
     changePage,
     claimNextAndSelect,
@@ -282,24 +285,6 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     setTool('edit');
     setSelectedIdx(idx);
     editing.openPickerForShape(idx, clientX, clientY, false, canEditActions);
-  };
-
-  const discardPendingSwitch = () => {
-    const tid = pendingSwitchId!;
-    setPendingSwitchId(null);
-    setIsDirty(false);
-    if (activeItem) void releaseCurrentIfClean(activeItem.id);
-    setSelectedId(tid);
-  };
-  const saveAndSwitch = async () => {
-    const tid = pendingSwitchId!;
-    const ok = await saveDraftNow(false);
-    if (!ok) {
-      setPendingSwitchId(null);
-      return;
-    }
-    setPendingSwitchId(null);
-    setSelectedId(tid);
   };
 
   const modeHint = lockedByOther
@@ -428,7 +413,10 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
           }}
         />
 
-        <aside className="w-72 shrink-0 border-l border-[var(--border)] bg-[var(--bg-deep)] flex flex-col min-h-0">
+        <aside
+          ref={imageListHeight.containerRef}
+          className="w-72 shrink-0 border-l border-[var(--border)] bg-[var(--bg-deep)] flex flex-col min-h-0 overflow-hidden"
+        >
           <AnnotationPanel
             dataset={dataset}
             useDefaultLabel={useDefaultLabel}
@@ -453,8 +441,26 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
             onDuplicate={editing.duplicateShape}
             onDelete={editing.deleteShape}
           />
+          <div
+            {...imageListHeight.separatorProps}
+            title="拖动调整图片列表高度（方向键微调）"
+            className={`group h-2 shrink-0 cursor-row-resize touch-none select-none flex items-center justify-center border-y border-[var(--border)] bg-[var(--bg-deep)] hover:bg-[var(--accent-soft)] focus-visible:outline-none focus-visible:bg-[var(--accent-soft)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ${
+              imageListHeight.dragging ? 'bg-[var(--accent-soft)]' : ''
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`h-[2px] w-10 rounded-full ${
+                imageListHeight.dragging
+                  ? 'bg-[var(--accent)]'
+                  : 'bg-[var(--border)] group-hover:bg-[var(--accent)]'
+              }`}
+            />
+          </div>
           <ImageListDock
             items={items}
+            retainedItem={retainedItem}
+            height={imageListHeight.height}
             selectedId={selectedId}
             pageOffset={pageOffset}
             currentIdx={currentIdx}

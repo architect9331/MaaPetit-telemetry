@@ -2,8 +2,9 @@ import { useCallback } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
 import { ApiError, api } from '../../../../api/client';
+import type { DatasetItemsResponse } from '../../../../api/client';
 import type { DatasetClassSpec, DatasetInfo, DatasetItem, SegPolygon, YoloBox } from '../../../../api/types';
-import { draftFromItem } from '../workbenchUtils';
+import { draftFromItem, workbenchItemsQueryKey } from '../workbenchUtils';
 import type { WorkbenchState } from './useWorkbenchState';
 import type { WorkbenchRefs } from '../useWorkbenchRefs';
 
@@ -22,6 +23,7 @@ export function useAnnotationMutations({
   notify,
   historyOpen,
   patchItemInCache,
+  clearRetainedSnapshot,
 }: {
   state: WorkbenchState;
   refs: WorkbenchRefs;
@@ -37,6 +39,7 @@ export function useAnnotationMutations({
   notify: (msg: string) => void;
   historyOpen: boolean;
   patchItemInCache: (item: DatasetItem) => void;
+  clearRetainedSnapshot: (itemId?: number) => void;
 }) {
   const {
     setHistoryOpen,
@@ -64,6 +67,11 @@ export function useAnnotationMutations({
     intentionallyReleasedRef,
   } = refs;
 
+  const isCurrentItem = (itemId: number) =>
+    claimedItemIdRef.current !== null
+      ? claimedItemIdRef.current === itemId
+      : activeItem?.id === itemId;
+
   const historyQ = useQuery({
     queryKey: ['item-history', activeItem?.id],
     queryFn: () => api.annotationHistory(activeItem!.id),
@@ -73,9 +81,12 @@ export function useAnnotationMutations({
   const releaseMut = useMutation({
     mutationFn: (opts: { id: number; force?: boolean }) =>
       api.releaseItem(opts.id, clientSessionId, Boolean(opts.force)),
-    onSuccess: () => {
-      hasLeaseRef.current = false;
-      claimedItemIdRef.current = null;
+    onSuccess: (_res, vars) => {
+      if (claimedItemIdRef.current === vars.id) {
+        hasLeaseRef.current = false;
+        claimedItemIdRef.current = null;
+      }
+      clearRetainedSnapshot(vars.id);
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       notify('已解锁样本');
     },
@@ -91,6 +102,7 @@ export function useAnnotationMutations({
       keepLock?: boolean;
       baseVersion?: number | null;
       forceOverwrite?: boolean;
+      preserveRetained?: boolean;
       seq?: number;
     }) =>
       api.submitAnnotation(opts.itemId ?? activeItem!.id, {
@@ -104,37 +116,60 @@ export function useAnnotationMutations({
         force_overwrite: Boolean(opts.forceOverwrite),
       }),
     onSuccess: (res, vars) => {
-      savedSeqRef.current = Math.max(savedSeqRef.current, vars.seq ?? editSeqRef.current);
-      ackedSeqRef.current = Math.max(ackedSeqRef.current, savedSeqRef.current);
-      if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
-      loadedVersionRef.current = res.version;
-      if (loadedItemRef.current && res.item) {
-        loadedItemRef.current = { id: res.item.id, ver: res.item.annotation_version };
+      const itemId = res.item?.id ?? vars.itemId ?? activeItem?.id;
+      if (itemId !== undefined && isCurrentItem(itemId)) {
+        savedSeqRef.current = Math.max(savedSeqRef.current, vars.seq ?? editSeqRef.current);
+        ackedSeqRef.current = Math.max(ackedSeqRef.current, savedSeqRef.current);
+        if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
+        loadedVersionRef.current = res.version;
+        if (loadedItemRef.current?.id === itemId) {
+          loadedItemRef.current = { id: itemId, ver: res.item.annotation_version };
+        }
+        if (vars.asDraft && vars.keepLock) {
+          hasLeaseRef.current = true;
+          claimedItemIdRef.current = itemId;
+        } else if (claimedItemIdRef.current === itemId) {
+          hasLeaseRef.current = false;
+          claimedItemIdRef.current = null;
+        }
       }
-      if (vars.asDraft && vars.keepLock) {
-        hasLeaseRef.current = true;
-        claimedItemIdRef.current = res.item?.id ?? vars.itemId ?? activeItem?.id ?? null;
-      } else {
-        hasLeaseRef.current = false;
-        claimedItemIdRef.current = null;
-        const releasedId = res.item?.id ?? vars.itemId ?? activeItem?.id;
-        if (releasedId !== undefined) intentionallyReleasedRef.current.add(releasedId);
+      if (itemId !== undefined && !(vars.asDraft && vars.keepLock)) {
+        intentionallyReleasedRef.current.add(itemId);
       }
+      if (res.item) patchItemInCache(res.item);
+      if (!vars.preserveRetained) clearRetainedSnapshot(itemId);
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       qc.invalidateQueries({ queryKey: ['item-history', vars.itemId ?? activeItem?.id] });
     },
   });
 
   const reviewMut = useMutation({
-    mutationFn: (opts: { itemId?: number; decision: 'approved' | 'rejected' }) =>
-      api.reviewItem(opts.itemId ?? activeItem!.id, opts.decision, '', clientSessionId),
-    onSuccess: (_res, vars) => {
-      savedSeqRef.current = editSeqRef.current;
-      ackedSeqRef.current = editSeqRef.current;
-      hasLeaseRef.current = false;
-      claimedItemIdRef.current = null;
-      const releasedId = vars.itemId ?? activeItem?.id;
-      if (releasedId !== undefined) intentionallyReleasedRef.current.add(releasedId);
+    mutationFn: (opts: {
+      itemId?: number;
+      decision: 'approved' | 'rejected';
+      preserveRetained?: boolean;
+    }) =>
+      api.reviewItem(
+        opts.itemId ?? activeItem!.id,
+        opts.decision,
+        '',
+        clientSessionId,
+        loadedVersionRef.current,
+        activeItem?.status,
+      ),
+    onSuccess: (res, vars) => {
+      const releasedId = res.item?.id ?? vars.itemId ?? activeItem?.id;
+      if (releasedId !== undefined && isCurrentItem(releasedId)) {
+        savedSeqRef.current = editSeqRef.current;
+        ackedSeqRef.current = editSeqRef.current;
+        if (claimedItemIdRef.current === releasedId) {
+          hasLeaseRef.current = false;
+          claimedItemIdRef.current = null;
+        }
+        intentionallyReleasedRef.current.add(releasedId);
+      }
+      if (res.item) patchItemInCache(res.item);
+      if (!vars.preserveRetained) clearRetainedSnapshot(releasedId);
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       qc.invalidateQueries({ queryKey: ['item-history', releasedId] });
     },
@@ -143,16 +178,19 @@ export function useAnnotationMutations({
   const rollbackMut = useMutation({
     mutationFn: (ver: number) => api.rollbackAnnotation(activeItem!.id, ver, clientSessionId),
     onSuccess: (res) => {
-      setHistoryOpen(false);
-      editSeqRef.current = 0;
-      savedSeqRef.current = 0;
-      ackedSeqRef.current = 0;
-      setIsDirty(false);
-      hasLeaseRef.current = false;
-      claimedItemIdRef.current = null;
       const rolledId = res.item?.id ?? activeItem?.id;
+      const current = rolledId !== undefined && isCurrentItem(rolledId);
+      if (current) {
+        setHistoryOpen(false);
+        editSeqRef.current = 0;
+        savedSeqRef.current = 0;
+        ackedSeqRef.current = 0;
+        setIsDirty(false);
+        hasLeaseRef.current = false;
+        claimedItemIdRef.current = null;
+      }
       if (rolledId !== undefined) intentionallyReleasedRef.current.add(rolledId);
-      if (res.item) {
+      if (res.item && current) {
         // The rollback response already carries the restored annotation as a new version. Sync
         // draft + the loaded-version cursor from it directly: only advancing loadedItemRef here
         // would make the refetch sync effect believe the version was unchanged and leave the
@@ -172,6 +210,7 @@ export function useAnnotationMutations({
         loadedItemRef.current = { id: res.item.id, ver: res.item.annotation_version };
         patchItemInCache(res.item);
       }
+      clearRetainedSnapshot(rolledId);
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       notify('已回滚至所选版本');
     },
@@ -185,7 +224,7 @@ export function useAnnotationMutations({
       api.updateDatasetClasses(datasetId, opts.classes, opts.baseClassesVersion),
     onSuccess: (res) => {
       setClassError('');
-      qc.setQueryData(['dataset-items', datasetId, statusFilter, pageOffset], (old: any) =>
+      qc.setQueryData(workbenchItemsQueryKey(datasetId, statusFilter, pageOffset, clientSessionId), (old: DatasetItemsResponse | undefined) =>
         old ? { ...old, dataset: { ...old.dataset, classes: res.dataset.classes, classes_version: res.dataset.classes_version } } : old,
       );
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });

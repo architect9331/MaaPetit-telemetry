@@ -11,6 +11,15 @@ export const KEEPALIVE_BODY_LIMIT = 60 * 1024;
 /** Items fetched per request in the workbench list (the API caps `limit` at 120). */
 export const PAGE_SIZE = 60;
 
+export function workbenchItemsQueryKey(
+  datasetId: string,
+  statusFilter: string,
+  pageOffset: number,
+  clientSessionId: string,
+) {
+  return ['dataset-items', datasetId, statusFilter, pageOffset, true, clientSessionId] as const;
+}
+
 export function cloneLabelState(d: LabelState): LabelState {
   return {
     boxes: d.boxes.map((b) => ({ ...b })),

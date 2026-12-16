@@ -15,6 +15,14 @@ import type {
   YoloBox,
 } from './types';
 
+export interface DatasetItemsResponse {
+  ok: boolean;
+  dataset: DatasetInfo;
+  total_all: number;
+  total_matched: number;
+  items: DatasetItem[];
+}
+
 export class ApiError extends Error {
   status: number;
   data: any;
@@ -151,12 +159,24 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ classes, base_classes_version: baseClassesVersion }),
     }),
-  datasetItems: (datasetId: string, split = '', status = '', q = '', offset = 0, limit = 60, signal?: AbortSignal) => {
+  datasetItems: (
+    datasetId: string,
+    split = '',
+    status = '',
+    q = '',
+    offset = 0,
+    limit = 60,
+    signal?: AbortSignal,
+    availableOnly = false,
+    clientSessionId = '',
+  ) => {
     const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
     if (split) qs.set('split', split);
     if (status) qs.set('status', status);
     if (q) qs.set('q', q);
-    return request<{ ok: boolean; dataset: DatasetInfo; total_all: number; total_matched: number; items: DatasetItem[] }>(
+    if (availableOnly) qs.set('available_only', 'true');
+    if (clientSessionId) qs.set('client_session_id', clientSessionId);
+    return request<DatasetItemsResponse>(
       `/api/datasets/${encodeURIComponent(datasetId)}/items?${qs.toString()}`,
       { signal },
     );
@@ -204,10 +224,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ version, client_session_id: clientSessionId }),
     }),
-  reviewItem: (itemId: number, decision: 'approved' | 'rejected', note = '', clientSessionId = '') =>
+  reviewItem: (
+    itemId: number,
+    decision: 'approved' | 'rejected',
+    note = '',
+    clientSessionId = '',
+    baseVersion?: number,
+    expectedStatus?: string,
+  ) =>
     request<{ ok: boolean; item: DatasetItem }>(`/api/datasets/items/${itemId}/review`, {
       method: 'POST',
-      body: JSON.stringify({ decision, note, client_session_id: clientSessionId }),
+      body: JSON.stringify({
+        decision,
+        note,
+        client_session_id: clientSessionId,
+        base_version: baseVersion,
+        expected_status: expectedStatus,
+      }),
     }),
   batchDatasetItems: (
     datasetId: string,

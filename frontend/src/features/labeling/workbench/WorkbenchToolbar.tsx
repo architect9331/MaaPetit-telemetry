@@ -72,7 +72,11 @@ export function WorkbenchToolbar({
         icon="chevronRight"
         label="下一张"
         shortcut="D"
-        disabled={currentIdx < 0 || (currentIdx >= itemsLength - 1 && !hasNextPage)}
+        disabled={
+          currentIdx < 0
+            ? itemsLength === 0 && !hasNextPage
+            : currentIdx >= itemsLength - 1 && !hasNextPage
+        }
         onClick={onNext}
       />
       <RailButton icon="lock" label="领空闲图" shortcut="N" onClick={onClaimNext} />

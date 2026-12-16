@@ -42,6 +42,10 @@ export function useLeaseSync({
   useEffect(() => {
     if (!activeItemId) return;
     const itemId = activeItemId;
+    if (hasLeaseRef.current && claimedItemIdRef.current === itemId) {
+      setLockState(null);
+      return;
+    }
     intentionallyReleasedRef.current.delete(itemId);
     let cancelled = false;
     void api
@@ -226,11 +230,15 @@ export function useLeaseSync({
   useEffect(() => {
     if (!activeItemId) return;
     const timer = window.setInterval(() => {
-      if (!hasLeaseRef.current || document.visibilityState !== 'visible') return;
+      if (
+        !hasLeaseRef.current ||
+        claimedItemIdRef.current !== activeItemId ||
+        document.visibilityState !== 'visible'
+      ) return;
       void api
         .claimItem(activeItemId, clientSessionId)
         .then(() => {
-          hasLeaseRef.current = true;
+          if (claimedItemIdRef.current === activeItemId) hasLeaseRef.current = true;
         })
         .catch((err) => {
           if (err instanceof ApiError && err.status === 409 && err.data?.error === 'item_locked') {
@@ -244,5 +252,5 @@ export function useLeaseSync({
         });
     }, 60_000);
     return () => window.clearInterval(timer);
-  }, [activeItemId, clientSessionId, hasLeaseRef, setLockState]);
+  }, [activeItemId, claimedItemIdRef, clientSessionId, hasLeaseRef, setLockState]);
 }

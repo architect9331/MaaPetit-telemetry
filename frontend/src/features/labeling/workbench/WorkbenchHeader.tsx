@@ -93,7 +93,7 @@ export function WorkbenchHeader({
         {activeItem && (
           <>
             <span className="mp-meta truncate">
-              {pageOffset + currentIdx + 1}/{totalMatched || itemsLength} · {activeItem.name}
+              {currentIdx >= 0 ? `${pageOffset + currentIdx + 1}/${totalMatched || itemsLength}` : '当前'} · {activeItem.name}
             </span>
             <span
               className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[8px] text-[12px] font-medium shrink-0"

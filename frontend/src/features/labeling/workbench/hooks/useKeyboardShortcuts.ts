@@ -56,6 +56,11 @@ export function useKeyboardShortcuts({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLElement && e.target.closest('[role="separator"]')) return;
+      if (
+        e.target instanceof HTMLButtonElement &&
+        (e.key === ' ' || e.key === 'Enter')
+      ) return;
       if (pendingSwitchId !== null || shortcutsOpen || historyOpen || classesModalOpen || conflictModal !== null) return;
 
       const lower = e.key.toLowerCase();

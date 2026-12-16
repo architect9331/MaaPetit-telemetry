@@ -6,6 +6,8 @@ import { PAGE_SIZE } from './workbenchUtils';
 
 export function ImageListDock({
   items,
+  retainedItem,
+  height,
   selectedId,
   pageOffset,
   currentIdx,
@@ -21,6 +23,8 @@ export function ImageListDock({
   onChangePage,
 }: {
   items: DatasetItem[];
+  retainedItem?: DatasetItem;
+  height: number | null;
   selectedId: number | null;
   pageOffset: number;
   currentIdx: number;
@@ -35,8 +39,25 @@ export function ImageListDock({
   onSelectItem: (itemId: number) => void;
   onChangePage: (nextOffset: number, select: 'first' | 'last') => void;
 }) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const rows = [
+    ...(retainedItem ? [{ item: retainedItem, pinned: true, idx: -1 }] : []),
+    ...items.flatMap((item, idx) => {
+      const activeLease = Boolean(item.lock_owner && item.lock_expires_at > nowSeconds);
+      const otherUser = activeLease && item.lock_owner !== meLogin;
+      const otherTab = activeLease && item.lock_owner === meLogin && Boolean(
+        item.lock_session_id && item.lock_session_id !== clientSessionId,
+      );
+      if ((otherUser || otherTab) && item.id !== selectedId) return [];
+      return [{ item, pinned: false, idx }];
+    }),
+  ];
+
   return (
-    <div className="h-[42%] min-h-[210px] flex flex-col">
+    <div
+      className="shrink-0 min-h-0 flex flex-col overflow-hidden"
+      style={{ height: height ?? '42%' }}
+    >
       <div className="p-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
         <span className="text-[13px] font-medium text-[var(--text)] shrink-0">
           图片列表 (
@@ -63,13 +84,19 @@ export function ImageListDock({
       </div>
 
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {items.map((it, idx) => {
+        {rows.length === 0 && !retainedItem && (
+          <div className="px-2 py-6 text-center text-[12px] text-[var(--text-3)]">
+            当前筛选下暂无图片
+          </div>
+        )}
+        {rows.map(({ item: it, pinned, idx }) => {
           const active = it.id === selectedId;
           const sm = getStatusMeta(it.status);
           const owner = it.lock_owner || '';
           const sid = it.lock_session_id || '';
-          const lockedOtherUser = Boolean(owner && owner !== meLogin);
-          const lockedOtherTab = Boolean(owner === meLogin && sid && sid !== clientSessionId);
+          const activeLease = Boolean(owner && it.lock_expires_at > nowSeconds);
+          const lockedOtherUser = Boolean(activeLease && owner !== meLogin);
+          const lockedOtherTab = Boolean(activeLease && owner === meLogin && sid && sid !== clientSessionId);
           return (
             <button
               key={it.id}
@@ -85,7 +112,7 @@ export function ImageListDock({
               }`}
             >
               <span className="truncate">
-                <span className="num text-[11px] opacity-60 mr-1.5">{idx + 1}.</span>
+                <span className="num text-[11px] opacity-60 mr-1.5">{pinned ? '当前' : `${idx + 1}.`}</span>
                 {it.name}
               </span>
               <span className="inline-flex items-center gap-1 shrink-0">

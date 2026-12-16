@@ -363,6 +363,9 @@ async def query_dataset_items(
     q: str = "",
     offset: int = 0,
     limit: int = 24,
+    actor: str = "",
+    available_only: bool = False,
+    client_session_id: str = "",
 ) -> tuple[int, dict[str, Any]]:
     ds = await db.get(Dataset, dataset_id.strip())
     if ds is None:
@@ -396,6 +399,24 @@ async def query_dataset_items(
         ql = q.strip().lower()
         if ql:
             conds.append(func.lower(DatasetItem.filename).contains(ql, autoescape=True))
+    if available_only:
+        now = utcnow()
+        actor_l = str(actor or "").strip().lower()
+        clean_sid = str(client_session_id or "").strip()[:64]
+        conds.append(
+            or_(
+                DatasetItem.lock_owner == "",
+                DatasetItem.lock_expires_at.is_(None),
+                DatasetItem.lock_expires_at <= now,
+                (
+                    (DatasetItem.lock_owner == actor_l)
+                    & or_(
+                        DatasetItem.lock_session_id == "",
+                        DatasetItem.lock_session_id == clean_sid,
+                    )
+                ),
+            )
+        )
 
     total_matched = int(
         (
@@ -911,6 +932,8 @@ async def review_dataset_item(
     decision: str,
     note: str = "",
     session_id: str = "",
+    base_version: int | None = None,
+    expected_status: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if decision not in ("approved", "rejected"):
         return 400, {"ok": False, "error": "invalid_decision"}
@@ -931,6 +954,22 @@ async def review_dataset_item(
         }
     if item.current_annotation_id is None:
         return 409, {"ok": False, "error": "no_annotation_to_review"}
+
+    current_annotation = await db.get(Annotation, item.current_annotation_id)
+    current_version = max(
+        int(getattr(item, "annotation_version", 0) or 0),
+        int(current_annotation.version if current_annotation else 0),
+    )
+    version_conflict = base_version is not None and int(base_version) != current_version
+    status_conflict = expected_status is not None and str(expected_status) != item.status
+    if version_conflict or status_conflict:
+        return 409, {
+            "ok": False,
+            "error": "version_conflict",
+            "server_version": current_version,
+            "base_version": int(base_version) if base_version is not None else current_version,
+            "item": await _serialize_item(db, item),
+        }
 
     item.status = decision
     item.reviewed_by = reviewer.lower()

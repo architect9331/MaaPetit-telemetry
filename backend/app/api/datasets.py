@@ -66,6 +66,8 @@ class ReviewBody(BaseModel):
     decision: str  # approved | rejected
     note: str = ""
     client_session_id: str = ""
+    base_version: int | None = None
+    expected_status: str = ""
 
 
 class RollbackBody(BaseModel):
@@ -239,6 +241,8 @@ async def api_datasets_items(
     q: str = Query(""),
     offset: int = Query(0, ge=0),
     limit: int = Query(24, ge=1, le=120),
+    available_only: bool = Query(False),
+    client_session_id: str = Query(""),
     user: dict[str, Any] = Depends(require_permission("datasets")),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
@@ -250,6 +254,9 @@ async def api_datasets_items(
         q=q,
         offset=offset,
         limit=limit,
+        actor=user["login"],
+        available_only=available_only,
+        client_session_id=client_session_id,
     )
     return JSONResponse(status_code=code, content=payload)
 
@@ -464,6 +471,8 @@ async def api_item_review(
         decision=body.decision,
         note=body.note,
         session_id=body.client_session_id,
+        base_version=body.base_version,
+        expected_status=body.expected_status,
     )
     return JSONResponse(status_code=code, content=payload)
 
