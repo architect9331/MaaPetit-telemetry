@@ -150,6 +150,7 @@ export function useAutosave({
       savedSeqRef.current = Math.max(savedSeqRef.current, seq);
       if (opts.keepLock) {
         hasLeaseRef.current = true;
+        claimedItemIdRef.current = itemId;
       } else {
         hasLeaseRef.current = false;
         claimedItemIdRef.current = null;

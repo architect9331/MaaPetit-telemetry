@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
 import { api } from '../../../../api/client';
+import type { DatasetItemsResponse } from '../../../../api/client';
 import type { DatasetItem, MeResponse } from '../../../../api/types';
-import { draftFromItem, PAGE_SIZE } from '../workbenchUtils';
+import { draftFromItem, PAGE_SIZE, workbenchItemsQueryKey } from '../workbenchUtils';
 import type { WorkbenchState } from './useWorkbenchState';
 import type { WorkbenchRefs } from '../useWorkbenchRefs';
 
@@ -62,10 +63,13 @@ export function useWorkbenchDataset({
     setPan,
   } = state;
   const isDirty = state.isDirty;
+  const [retainedSnapshot, setRetainedSnapshotState] = useState<DatasetItem | null>(null);
+  const didInitialSelectionRef = useRef(false);
 
   const itemsQ = useQuery({
-    queryKey: ['dataset-items', datasetId, statusFilter, pageOffset],
-    queryFn: ({ signal }) => api.datasetItems(datasetId, '', statusFilter, '', pageOffset, PAGE_SIZE, signal),
+    queryKey: workbenchItemsQueryKey(datasetId, statusFilter, pageOffset, clientSessionId),
+    queryFn: ({ signal }) =>
+      api.datasetItems(datasetId, '', statusFilter, '', pageOffset, PAGE_SIZE, signal, true, clientSessionId),
     enabled: Boolean(datasetId),
     refetchInterval: 6000,
     refetchIntervalInBackground: false,
@@ -104,7 +108,7 @@ export function useWorkbenchDataset({
       let found = -1;
       while (lo <= hi && !cancelled) {
         const mid = Math.floor((lo + hi) / 2);
-        const res = await api.datasetItems(datasetId, '', statusFilter, '', mid, 1).catch(() => null);
+        const res = await api.datasetItems(datasetId, '', statusFilter, '', mid, 1, undefined, true, clientSessionId).catch(() => null);
         if (cancelled) return;
         if (!res || res.items.length === 0) break;
         const probeId = res.items[0].id;
@@ -122,7 +126,9 @@ export function useWorkbenchDataset({
         return;
       }
       if (targetOffset >= 0) {
-        // Already on the page that should hold it — give up and drop the target.
+        // The live position is on this page even if the cached page is stale. Select the claimed
+        // target now; the active query will supply its payload when the refetch completes.
+        setSelectedId(pendingLocateId);
         setPendingLocateId(null);
         return;
       }
@@ -141,6 +147,7 @@ export function useWorkbenchDataset({
       cancelled = true;
     };
   }, [
+    clientSessionId,
     datasetId,
     hasItemsPage,
     items.length,
@@ -156,15 +163,39 @@ export function useWorkbenchDataset({
     statusFilter,
   ]);
 
+  // Select once on initial load (or after deep-link location). Never replace a selected item
+  // just because a later poll/filter result no longer contains it.
   useEffect(() => {
-    // Hold the selection while a target item is still being located.
-    if (pendingLocateId !== null) return;
-    if (items.length > 0 && (selectedId === null || !items.some((i) => i.id === selectedId))) {
-      const want = refs.pendingPageSelectRef.current;
-      refs.pendingPageSelectRef.current = null;
+    if (didInitialSelectionRef.current || pendingLocateId !== null || !hasItemsPage) return;
+    didInitialSelectionRef.current = true;
+    if (selectedId !== null) return;
+    const want = refs.pendingPageSelectRef.current;
+    refs.pendingPageSelectRef.current = null;
+    if (items.length > 0) {
       setSelectedId(want === 'last' ? items[items.length - 1].id : items[0].id);
     }
-  }, [items, refs.pendingPageSelectRef, selectedId, pendingLocateId, setSelectedId]);
+  }, [
+    hasItemsPage,
+    items,
+    pendingLocateId,
+    refs.pendingPageSelectRef,
+    selectedId,
+    setSelectedId,
+  ]);
+
+  // Keep the selected item's latest known snapshot, even if polling removes it from the page.
+  useEffect(() => {
+    if (selectedId === null) {
+      setRetainedSnapshotState((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const found = items.find((item) => item.id === selectedId);
+    if (found) {
+      setRetainedSnapshotState((prev) => (prev === found ? prev : found));
+    } else {
+      setRetainedSnapshotState((prev) => (prev && prev.id !== selectedId ? null : prev));
+    }
+  }, [items, selectedId]);
 
   // A page can shrink (items deleted / triaged elsewhere) while it is open.
   useEffect(() => {
@@ -175,7 +206,12 @@ export function useWorkbenchDataset({
   }, [hasItemsPage, items.length, pageOffset, setPageOffset, totalMatched]);
 
   const currentIdx = useMemo(() => items.findIndex((i) => i.id === selectedId), [items, selectedId]);
-  const activeItem: DatasetItem | undefined = currentIdx >= 0 ? items[currentIdx] : undefined;
+  const pageActiveItem = currentIdx >= 0 ? items[currentIdx] : undefined;
+  const retainedItem =
+    selectedId !== null && !pageActiveItem && retainedSnapshot?.id === selectedId
+      ? retainedSnapshot
+      : undefined;
+  const activeItem: DatasetItem | undefined = pageActiveItem ?? retainedItem;
 
   const lockedByOther = Boolean(
     state.lockState ||
@@ -289,18 +325,29 @@ export function useWorkbenchDataset({
 
   const patchItemInCache = useCallback(
     (item: DatasetItem) => {
-      qc.setQueryData(['dataset-items', datasetId, statusFilter, pageOffset], (old: any) =>
-        old
-          ? {
-              ...old,
-              items: (old.items || []).map((it: DatasetItem) => (it.id === item.id ? item : it)),
-            }
-          : old,
+      qc.setQueryData(
+        workbenchItemsQueryKey(datasetId, statusFilter, pageOffset, clientSessionId),
+        (old: DatasetItemsResponse | undefined) =>
+          old
+            ? {
+                ...old,
+                items: old.items.map((it) => (it.id === item.id ? item : it)),
+              }
+            : old,
       );
+      setRetainedSnapshotState((prev) => (prev?.id === item.id ? item : prev));
     },
-    [datasetId, pageOffset, qc, statusFilter],
+    [clientSessionId, datasetId, pageOffset, qc, statusFilter],
   );
   refs.patchItemInCacheRef.current = patchItemInCache;
+  const setRetainedSnapshot = useCallback((item: DatasetItem) => setRetainedSnapshotState(item), []);
+  const clearRetainedSnapshot = useCallback(
+    (itemId?: number) =>
+      setRetainedSnapshotState((prev) =>
+        itemId === undefined || prev?.id === itemId ? null : prev,
+      ),
+    [],
+  );
 
   const clsLabelOf = useCallback(
     (id: number) => {
@@ -336,6 +383,10 @@ export function useWorkbenchDataset({
     hasItemsPage,
     currentIdx,
     activeItem,
+    retainedItem,
+    retainedSnapshot,
+    setRetainedSnapshot,
+    clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,
     isSameUserOtherTab,

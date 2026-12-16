@@ -176,3 +176,53 @@ async def test_pg_concurrent_claim_next_distributes_items(test_env):
     claimed = [r.json()["item"]["id"] for r in responses if not r.json()["empty"]]
     assert len(claimed) == 6
     assert len(set(claimed)) == 6
+
+
+async def test_pg_two_users_concurrently_claim_next_distinct_items(test_env):
+    client = test_env["client"]
+    cookie_for = test_env["cookie_for"]
+    cookies_a = cookie_for("alice_maint", "maintainer")
+    cookies_b = cookie_for("architect9331", "owner")
+
+    await _seed_dataset(test_env, "pg_two_users_next", 2)
+
+    async def _claim(cookies, sid: str):
+        return await client.post(
+            "/api/datasets/pg_two_users_next/claim-next",
+            json={"client_session_id": sid},
+            cookies=cookies,
+        )
+
+    responses = await asyncio.gather(
+        _claim(cookies_a, "tab-a"),
+        _claim(cookies_b, "tab-b"),
+    )
+    assert all(r.status_code == 200 for r in responses)
+    ids = [r.json()["item"]["id"] for r in responses if not r.json()["empty"]]
+    assert len(ids) == 2
+    assert len(set(ids)) == 2
+
+
+async def test_pg_two_users_concurrently_claim_same_item(test_env):
+    client = test_env["client"]
+    cookie_for = test_env["cookie_for"]
+    cookies_a = cookie_for("alice_maint", "maintainer")
+    cookies_b = cookie_for("architect9331", "owner")
+
+    [item_id] = await _seed_dataset(test_env, "pg_two_users_same", 1)
+
+    async def _claim(cookies, sid: str):
+        return await client.post(
+            f"/api/datasets/items/{item_id}/claim",
+            json={"client_session_id": sid},
+            cookies=cookies,
+        )
+
+    responses = await asyncio.gather(
+        _claim(cookies_a, "tab-a"),
+        _claim(cookies_b, "tab-b"),
+    )
+    codes = sorted(r.status_code for r in responses)
+    assert codes == [200, 409]
+    conflict = next(r for r in responses if r.status_code == 409)
+    assert conflict.json()["error"] == "item_locked"
