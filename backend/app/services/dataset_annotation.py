@@ -713,6 +713,24 @@ async def release_dataset_item(
     return 200, {"ok": True, "item": await _serialize_item(db, item)}
 
 
+async def _version_conflict_response(
+    db: AsyncSession,
+    item: DatasetItem,
+    *,
+    server_version: int,
+    base_version: int | None,
+) -> tuple[int, dict[str, Any]]:
+    return 409, {
+        "ok": False,
+        "error": "version_conflict",
+        "server_version": server_version,
+        "base_version": (
+            int(base_version) if base_version is not None else server_version
+        ),
+        "item": await _serialize_item(db, item),
+    }
+
+
 async def submit_annotation(
     db: AsyncSession,
     settings: Settings,
@@ -829,13 +847,12 @@ async def submit_annotation(
         and int(base_version) != current_ver
         and not force_overwrite
     ):
-        return 409, {
-            "ok": False,
-            "error": "version_conflict",
-            "server_version": current_ver,
-            "base_version": int(base_version),
-            "item": await _serialize_item(db, item),
-        }
+        return await _version_conflict_response(
+            db,
+            item,
+            server_version=current_ver,
+            base_version=base_version,
+        )
 
     next_ver = current_ver + 1
 
@@ -963,13 +980,12 @@ async def review_dataset_item(
     version_conflict = base_version is not None and int(base_version) != current_version
     status_conflict = expected_status is not None and str(expected_status) != item.status
     if version_conflict or status_conflict:
-        return 409, {
-            "ok": False,
-            "error": "version_conflict",
-            "server_version": current_version,
-            "base_version": int(base_version) if base_version is not None else current_version,
-            "item": await _serialize_item(db, item),
-        }
+        return await _version_conflict_response(
+            db,
+            item,
+            server_version=current_version,
+            base_version=base_version,
+        )
 
     item.status = decision
     item.reviewed_by = reviewer.lower()

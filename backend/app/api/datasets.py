@@ -67,7 +67,7 @@ class ReviewBody(BaseModel):
     note: str = ""
     client_session_id: str = ""
     base_version: int | None = None
-    expected_status: str = ""
+    expected_status: str | None = None
 
 
 class RollbackBody(BaseModel):

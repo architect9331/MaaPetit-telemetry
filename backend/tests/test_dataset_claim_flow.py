@@ -164,7 +164,11 @@ async def test_review_rejects_stale_status_or_annotation_version(test_env):
         cookies=owner,
     )
     assert stale_version.status_code == 409
-    assert stale_version.json()["error"] == "version_conflict"
+    stale_version_body = stale_version.json()
+    assert stale_version_body["error"] == "version_conflict"
+    assert stale_version_body["server_version"] == 1
+    assert stale_version_body["base_version"] == 0
+    assert stale_version_body["item"]["id"] == ids[0]
 
     stale_status = await client.post(
         f"/api/datasets/items/{ids[1]}/review",
@@ -172,4 +176,79 @@ async def test_review_rejects_stale_status_or_annotation_version(test_env):
         cookies=owner,
     )
     assert stale_status.status_code == 409
-    assert stale_status.json()["error"] == "version_conflict"
+    stale_status_body = stale_status.json()
+    assert stale_status_body["error"] == "version_conflict"
+    assert stale_status_body["server_version"] == 1
+    assert stale_status_body["base_version"] == 1
+    assert stale_status_body["item"]["id"] == ids[1]
+
+
+async def _seed_reviewable_item(
+    test_env,
+    dataset_id: str,
+    *,
+    status: str = "in_review",
+    version: int = 1,
+) -> int:
+    ids = await _seed_dataset(test_env, dataset_id, 1)
+    app = test_env["app"]
+    async with app.state.session_factory() as db:
+        item = await db.get(DatasetItem, ids[0])
+        item.status = status
+        item.annotation_version = version
+        annotation = Annotation(
+            item_id=item.id,
+            version=version,
+            source="human",
+            author="alice_maint",
+            boxes=[],
+            polygons=[],
+        )
+        db.add(annotation)
+        await db.flush()
+        item.current_annotation_id = annotation.id
+        await db.commit()
+    return ids[0]
+
+
+@pytest.mark.asyncio
+async def test_review_accepts_matching_status_and_version(test_env):
+    client = test_env["client"]
+    owner = test_env["cookie_for"]("architect9331", "owner")
+    item_id = await _seed_reviewable_item(test_env, "review_match_ds")
+
+    res = await client.post(
+        f"/api/datasets/items/{item_id}/review",
+        json={"decision": "approved", "base_version": 1, "expected_status": "in_review"},
+        cookies=owner,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["item"]["status"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_review_omitting_optional_preconditions_succeeds(test_env):
+    client = test_env["client"]
+    owner = test_env["cookie_for"]("architect9331", "owner")
+
+    # base_version provided, expected_status omitted
+    version_only_id = await _seed_reviewable_item(test_env, "review_omit_status_ds")
+    version_only = await client.post(
+        f"/api/datasets/items/{version_only_id}/review",
+        json={"decision": "approved", "base_version": 1},
+        cookies=owner,
+    )
+    assert version_only.status_code == 200
+    assert version_only.json()["item"]["status"] == "approved"
+
+    # both optional preconditions omitted (backward-compatible minimal payload)
+    minimal_id = await _seed_reviewable_item(test_env, "review_omit_both_ds")
+    minimal = await client.post(
+        f"/api/datasets/items/{minimal_id}/review",
+        json={"decision": "rejected"},
+        cookies=owner,
+    )
+    assert minimal.status_code == 200
+    assert minimal.json()["item"]["status"] == "rejected"
