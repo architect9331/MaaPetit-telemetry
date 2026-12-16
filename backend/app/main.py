@@ -108,10 +108,12 @@ async def _try_scheduler_lock(engine: Any) -> Any:
             return False
         return conn
     except BaseException as exc:
-        logger.warning("scheduler_lock_unavailable: %s", exc)
         if conn is not None:
             with suppress(BaseException):
                 await conn.close()
+        if not isinstance(exc, Exception):
+            raise
+        logger.warning("scheduler_lock_unavailable: %s", exc)
         return False
 
 

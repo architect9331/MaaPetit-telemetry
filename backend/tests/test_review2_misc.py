@@ -360,10 +360,17 @@ async def test_try_scheduler_lock_advisory_lock_paths():
     assert await _try_scheduler_lock(_Engine(busy_conn)) is False
     assert busy_conn.closed is True
 
-    # BaseException during the probe must not escape or leak the connection.
+    # Cancellation during the probe must close the connection and propagate so
+    # lifespan shutdown is never stalled.
     cancelled_conn = _Conn(exc=asyncio.CancelledError())
-    assert await _try_scheduler_lock(_Engine(cancelled_conn)) is False
+    with pytest.raises(asyncio.CancelledError):
+        await _try_scheduler_lock(_Engine(cancelled_conn))
     assert cancelled_conn.closed is True
+
+    # Operational DB errors close the connection and return False so the loop retries later.
+    error_conn = _Conn(exc=RuntimeError("db_down"))
+    assert await _try_scheduler_lock(_Engine(error_conn)) is False
+    assert error_conn.closed is True
 
 
 @pytest.mark.asyncio
