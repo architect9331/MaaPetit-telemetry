@@ -66,6 +66,7 @@ export function useWorkbenchDataset({
     setHiddenSet,
     setZoom,
     setPan,
+    setRetainedLeaseVerifiedId,
   } = state;
   const isDirty = state.isDirty;
   const [retainedSnapshot, setRetainedSnapshotState] = useState<DatasetItem | null>(null);
@@ -75,6 +76,18 @@ export function useWorkbenchDataset({
   const clearedRetainedIdRef = useRef<number | null>(null);
   // Last page-backed payload for the selected item, used only when polling drops it from the page.
   const lastKnownSelectedItemRef = useRef<DatasetItem | null>(null);
+  // Defensive reset when the route switches dataset without unmounting this hook instance
+  // (LabelingWorkbenchPage also keys its inner component by datasetId to reset all state).
+  const prevDatasetIdRef = useRef(datasetId);
+  useEffect(() => {
+    if (prevDatasetIdRef.current === datasetId) return;
+    prevDatasetIdRef.current = datasetId;
+    didInitialSelectionRef.current = false;
+    clearedRetainedIdRef.current = null;
+    lastKnownSelectedItemRef.current = null;
+    setRetainedSnapshotState(null);
+    setRetainedLeaseVerifiedId((prev) => (prev === null ? prev : null));
+  }, [datasetId, setRetainedLeaseVerifiedId]);
 
   const itemsQ = useQuery({
     queryKey: workbenchItemsQueryKey(datasetId, statusFilter, pageOffset, clientSessionId),
@@ -212,6 +225,10 @@ export function useWorkbenchDataset({
       clearedRetainedIdRef.current = null;
     }
     if (pageActiveItem) {
+      // The selected item is still backed by fresh page data, so an explicit clear only needs to
+      // suppress re-snapshotting while it is absent from the page. Reset the marker here so that
+      // a later poll dropping the item takes a fresh snapshot instead of leaving a blank view.
+      if (clearedRetainedIdRef.current === selectedId) clearedRetainedIdRef.current = null;
       lastKnownSelectedItemRef.current = pageActiveItem;
       setRetainedSnapshotState((prev) => (prev === null ? prev : null));
       return;
@@ -248,11 +265,20 @@ export function useWorkbenchDataset({
   const lockOwnerDisplay =
     state.lockState?.owner || (pageLease?.active ? pageLease.owner : '') || '';
   const isSameUserOtherTab = Boolean(state.lockState?.sameUserOtherTab || pageLease?.otherTab);
+  // A retained snapshot is editable only after the server verified our lease for exactly this
+  // item id. Until then (and forever if it was deliberately released / is in_review or approved)
+  // it must stay read-only, whatever stale lock fields the snapshot carries.
+  const retainedLeaseVerified = Boolean(
+    isRetainedActive && activeItem && state.retainedLeaseVerifiedId === activeItem.id,
+  );
+  const retainedReadOnly = isRetainedActive && !retainedLeaseVerified;
   const canvasReady = state.imgLoadState === 'ready';
-  const editBlocked = lockedByOther || (activeItem !== undefined && !canvasReady);
+  const editBlocked =
+    lockedByOther || retainedReadOnly || (activeItem !== undefined && !canvasReady);
+  const interactionBlocked = lockedByOther || retainedReadOnly;
 
   useEffect(() => {
-    if (lockedByOther) {
+    if (interactionBlocked) {
       setTwoClickAnchor(null);
       setDrawingPoly([]);
       setHoverHandle(null);
@@ -263,7 +289,7 @@ export function useWorkbenchDataset({
       setCanvasCursor(tool === 'draw' ? 'crosshair' : 'default');
     }
   }, [
-    lockedByOther,
+    interactionBlocked,
     tool,
     setCanvasCursor,
     setDrawingPoly,
@@ -365,12 +391,22 @@ export function useWorkbenchDataset({
   const clearRetainedSnapshot = useCallback(
     (itemId?: number) => {
       const targetId = itemId ?? selectedId;
-      if (targetId !== null) clearedRetainedIdRef.current = targetId;
+      if (targetId !== null) {
+        // Only suppress re-snapshotting for an item that is not currently page-backed. A
+        // page-backed item is still visible from fresh page data, so if a later poll drops it the
+        // retention effect must be free to take a fresh snapshot (otherwise the view goes blank).
+        if (!refs.pageIdsRef.current.has(targetId)) {
+          clearedRetainedIdRef.current = targetId;
+        } else if (clearedRetainedIdRef.current === targetId) {
+          clearedRetainedIdRef.current = null;
+        }
+        setRetainedLeaseVerifiedId((prev) => (prev === targetId ? null : prev));
+      }
       setRetainedSnapshotState((prev) =>
         itemId === undefined || prev?.id === itemId ? null : prev,
       );
     },
-    [selectedId],
+    [refs.pageIdsRef, selectedId, setRetainedLeaseVerifiedId],
   );
 
   const clsLabelOf = useCallback(
@@ -409,6 +445,7 @@ export function useWorkbenchDataset({
     activeItem,
     retainedItem,
     isRetainedActive,
+    retainedReadOnly,
     clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,

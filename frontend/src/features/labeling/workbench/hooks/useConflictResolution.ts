@@ -84,6 +84,10 @@ export function useConflictResolution({
 
   const mergeAndSave = useCallback(async () => {
     if (!conflictModal) return;
+    if (conflictModal.serverVersion === conflictModal.baseVersion) {
+      notify('样本状态已变更，请采用最新版本后重新操作');
+      return;
+    }
     const srv = conflictModal.serverItem;
     const mergedBoxes = isSeg ? [] : mergeBoxes(srv.boxes, draft.boxes);
     const mergedPolys = isSeg ? mergePolygons(srv.polygons, draft.polygons) : [];
@@ -122,6 +126,10 @@ export function useConflictResolution({
 
   const mergeToCanvas = useCallback(async () => {
     if (!conflictModal) return;
+    if (conflictModal.serverVersion === conflictModal.baseVersion) {
+      notify('样本状态已变更，请采用最新版本后重新操作');
+      return;
+    }
     const srv = conflictModal.serverItem;
     const mergedBoxes = isSeg ? [] : mergeBoxes(srv.boxes, draft.boxes);
     const mergedPolys = isSeg ? mergePolygons(srv.polygons, draft.polygons) : [];
@@ -190,6 +198,10 @@ export function useConflictResolution({
 
   const overwrite = useCallback(async () => {
     if (!conflictModal) return;
+    if (conflictModal.serverVersion === conflictModal.baseVersion) {
+      notify('样本状态已变更，请采用最新版本后重新操作');
+      return;
+    }
     try {
       await submitMut.mutateAsync({
         itemId: conflictModal.serverItem.id,

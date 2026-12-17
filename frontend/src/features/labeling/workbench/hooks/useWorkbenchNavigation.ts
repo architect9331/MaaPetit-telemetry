@@ -18,41 +18,44 @@ interface SharedWaiter<T> {
   done: () => number;
 }
 
+interface SharedFlight<T> {
+  promise: Promise<T>;
+  waiters: number;
+}
+
 /**
  * Share one in-flight request per key between concurrent callers. `done()` reports how many
- * waiters still hold the result; 0 means the last waiter finished and a lease nobody adopted
- * should be released.
+ * waiters on that specific flight still hold the result; 0 means the last waiter finished
+ * and a lease nobody adopted should be released. Each flight keeps its own waiter count, so
+ * a late waiter from an older flight cannot cancel the count of a newer flight.
  */
 function acquireShared<K, T>(
-  promises: Map<K, Promise<T>>,
-  waiters: Map<K, number>,
+  flights: Map<K, SharedFlight<T>>,
   key: K,
   start: () => Promise<T>,
 ): SharedWaiter<T> {
-  let promise = promises.get(key);
-  if (!promise) {
-    let tracked: Promise<T> | null = null;
-    const request = (async (): Promise<T> => {
+  let flight = flights.get(key);
+  if (!flight) {
+    const holder: { current: SharedFlight<T> | null } = { current: null };
+    const promise = (async (): Promise<T> => {
       try {
         return await start();
       } finally {
-        if (promises.get(key) === tracked) promises.delete(key);
+        if (flights.get(key) === holder.current) flights.delete(key);
       }
     })();
-    tracked = request;
-    promises.set(key, request);
-    promise = request;
+    const created: SharedFlight<T> = { promise, waiters: 0 };
+    holder.current = created;
+    flights.set(key, created);
+    flight = created;
   }
-  const shared = promise;
-  const nextWaiters = (waiters.get(key) ?? 0) + 1;
-  waiters.set(key, nextWaiters);
+  flight.waiters += 1;
+  const bound = flight;
   return {
-    promise: shared,
+    promise: bound.promise,
     done: () => {
-      const remaining = (waiters.get(key) ?? 1) - 1;
-      if (remaining > 0) waiters.set(key, remaining);
-      else waiters.delete(key);
-      return remaining;
+      bound.waiters = Math.max(0, bound.waiters - 1);
+      return bound.waiters;
     },
   };
 }
@@ -118,16 +121,13 @@ export function useWorkbenchNavigation({
     intentionallyReleasedRef,
   } = refs;
   const navSeqRef = useRef(0);
-  const claimPromisesRef = useRef<Map<number, Promise<ClaimAttempt>>>(new Map());
-  const claimWaitersRef = useRef<Map<number, number>>(new Map());
-  const nextClaimPromisesRef = useRef<Map<string, Promise<NextClaimAttempt>>>(new Map());
-  const nextClaimWaitersRef = useRef<Map<string, number>>(new Map());
+  const claimFlightsRef = useRef<Map<number, SharedFlight<ClaimAttempt>>>(new Map());
+  const nextClaimFlightsRef = useRef<Map<string, SharedFlight<NextClaimAttempt>>>(new Map());
 
   const acquireClaim = useCallback(
     (targetId: number): SharedWaiter<ClaimAttempt> =>
       acquireShared(
-        claimPromisesRef.current,
-        claimWaitersRef.current,
+        claimFlightsRef.current,
         targetId,
         async (): Promise<ClaimAttempt> => {
           try {
@@ -143,8 +143,7 @@ export function useWorkbenchNavigation({
   const acquireNextClaim = useCallback(
     (excludeItemId?: number): SharedWaiter<NextClaimAttempt> =>
       acquireShared(
-        nextClaimPromisesRef.current,
-        nextClaimWaitersRef.current,
+        nextClaimFlightsRef.current,
         `${datasetId}:${excludeItemId ?? ''}`,
         async (): Promise<NextClaimAttempt> => {
           try {
@@ -238,7 +237,6 @@ export function useWorkbenchNavigation({
         if (hasLeaseRef.current && claimedItemIdRef.current === targetId) {
           hasLeaseRef.current = false;
           claimedItemIdRef.current = null;
-          releaseLeaseForSwitch(null, null);
         }
         if (attempt.err instanceof ApiError && attempt.err.status === 409 && attempt.err.data?.error === 'item_locked') {
           qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
@@ -396,7 +394,11 @@ export function useWorkbenchNavigation({
           true,
           clientSessionId,
         );
-        if (res.items.length === 0) break;
+        if (res.items.length === 0) {
+          // The queue shrank concurrently; earlier items may still be available.
+          hi = mid - 1;
+          continue;
+        }
         const probe = res.items[0];
         if (probe.id > afterId) {
           foundIndex = mid;
@@ -431,6 +433,7 @@ export function useWorkbenchNavigation({
       errorMessage = '加载图片列表失败',
     ): Promise<void> => {
       const seq = ++navSeqRef.current;
+      let emptyQueue = false;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         let nextTarget: { itemId: number; offset: number } | null;
         try {
@@ -441,7 +444,10 @@ export function useWorkbenchNavigation({
           return;
         }
         if (!mountedRef.current || seq !== navSeqRef.current) return;
-        if (!nextTarget) break;
+        if (!nextTarget) {
+          emptyQueue = true;
+          break;
+        }
         const outcome = await claimAndActivate(
           nextTarget.itemId,
           seq,
@@ -452,10 +458,18 @@ export function useWorkbenchNavigation({
         if (outcome !== 'conflict') return;
       }
       if (!mountedRef.current || seq !== navSeqRef.current) return;
-      clearRetainedSnapshot(afterId);
-      setSelectedId(null);
-      setPendingLocateId(null);
-      if (switchFilter !== undefined) setStatusFilter(switchFilter);
+      if (emptyQueue) {
+        // The queue really is empty: clear the stale selection/snapshot. Keep the current
+        // filter here; switchFilter is only applied when a destination item is claimed.
+        clearRetainedSnapshot(afterId);
+        setSelectedId((prev) => (prev === afterId ? null : prev));
+        setPendingLocateId((prev) => (prev === afterId ? null : prev));
+        qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+        return;
+      }
+      // Conflicts exhausted while the queue is still non-empty: keep the current item on
+      // screen instead of blanking the workbench, and let the user retry.
+      notify('连续多张图片已被他人领取，请重试');
       qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
     },
     [
@@ -468,7 +482,6 @@ export function useWorkbenchNavigation({
       qc,
       setPendingLocateId,
       setSelectedId,
-      setStatusFilter,
     ],
   );
 
@@ -619,6 +632,7 @@ export function useWorkbenchNavigation({
     acquireNextClaim,
     activeItem?.id,
     adoptClaimedLease,
+    autoSave,
     claimedItemIdRef,
     clientSessionId,
     datasetId,
@@ -631,6 +645,7 @@ export function useWorkbenchNavigation({
     releaseLeaseForSwitch,
     saveDraftNow,
     setPendingLocateId,
+    setSelectedId,
   ]);
 
   const hasPrevPage = pageOffset > 0;
@@ -686,10 +701,30 @@ export function useWorkbenchNavigation({
     notify('已通过审核');
 
     if (!wasInReview) {
+      const clearRetainedActive = () => {
+        clearRetainedSnapshot(activeItem.id);
+        setSelectedId((prev) => (prev === activeItem.id ? null : prev));
+        setPendingLocateId((prev) => (prev === activeItem.id ? null : prev));
+      };
       const waiter = acquireNextClaim(activeItem.id);
-      const attempt = await waiter.promise;
-      const remaining = waiter.done();
+      let attempt: NextClaimAttempt;
+      let remaining: number;
+      try {
+        attempt = await waiter.promise;
+      } catch (err) {
+        waiter.done();
+        clearRetainedActive();
+        if (!mountedRef.current || seq !== navSeqRef.current) return;
+        notify(
+          err instanceof Error && err.message
+            ? `领取下一张失败：${err.message}`
+            : '领取下一张失败',
+        );
+        return;
+      }
+      remaining = waiter.done();
       if (!attempt.ok) {
+        clearRetainedActive();
         if (!mountedRef.current || seq !== navSeqRef.current) return;
         notify(
           attempt.err instanceof Error && attempt.err.message
@@ -708,15 +743,18 @@ export function useWorkbenchNavigation({
         ) {
           void api.releaseItem(nextId, clientSessionId).catch(() => {});
         }
+        clearRetainedActive();
         return;
       }
       if (nextRes.empty || !nextRes.item || nextId === null) {
+        clearRetainedActive();
         notify('暂无空闲待标图片');
         return;
       }
       releaseLeaseForSwitch(nextId, activeItem.id);
       adoptClaimedLease(nextId, nextRes.item);
       setPendingLocateId(nextId);
+      setSelectedId(nextId);
       await qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
       return;
     }
@@ -735,6 +773,7 @@ export function useWorkbenchNavigation({
     adoptClaimedLease,
     advanceToNextAvailable,
     canvasReady,
+    clearRetainedSnapshot,
     clientSessionId,
     claimedItemIdRef,
     datasetId,
@@ -749,7 +788,7 @@ export function useWorkbenchNavigation({
     releaseLeaseForSwitch,
     reviewMut,
     setPendingLocateId,
-    setStatusFilter,
+    setSelectedId,
     statusFilter,
     submitMut,
   ]);

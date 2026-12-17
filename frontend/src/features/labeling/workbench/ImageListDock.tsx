@@ -10,7 +10,6 @@ export function ImageListDock({
   height,
   selectedId,
   pageOffset,
-  currentIdx,
   totalMatched,
   statusFilter,
   meLogin,
@@ -27,7 +26,6 @@ export function ImageListDock({
   height: number | null;
   selectedId: number | null;
   pageOffset: number;
-  currentIdx: number;
   totalMatched: number;
   statusFilter: string;
   meLogin: string;
@@ -40,13 +38,17 @@ export function ImageListDock({
   onChangePage: (nextOffset: number, select: 'first' | 'last') => void;
 }) {
   const nowSeconds = Math.floor(Date.now() / 1000);
+  const visibleItems = items.filter((item) => {
+    const lease = getItemLeaseState(item, meLogin, clientSessionId, nowSeconds);
+    return !((lease.otherUser || lease.otherTab) && item.id !== selectedId);
+  });
   const rows = [
-    ...(retainedItem ? [{ item: retainedItem, pinned: true, idx: -1 }] : []),
-    ...items.flatMap((item, idx) => {
-      const lease = getItemLeaseState(item, meLogin, clientSessionId, nowSeconds);
-      if ((lease.otherUser || lease.otherTab) && item.id !== selectedId) return [];
-      return [{ item, pinned: false, idx }];
-    }),
+    ...(retainedItem ? [{ item: retainedItem, pinned: true, number: 0 }] : []),
+    ...visibleItems.map((item, visibleIdx) => ({
+      item,
+      pinned: false,
+      number: visibleIdx + 1,
+    })),
   ];
 
   return (
@@ -56,11 +58,7 @@ export function ImageListDock({
     >
       <div className="p-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
         <span className="text-[13px] font-medium text-[var(--text)] shrink-0">
-          图片列表 (
-          {items.length > 0 && currentIdx >= 0
-            ? `${pageOffset + currentIdx + 1}/${totalMatched || items.length}`
-            : rows.length}
-          )
+          图片列表 ({rows.length})
         </span>
         <Select
           className="h-8 text-[12px] min-w-[108px]"
@@ -85,7 +83,7 @@ export function ImageListDock({
             当前筛选下暂无图片
           </div>
         )}
-        {rows.map(({ item: it, pinned, idx }) => {
+        {rows.map(({ item: it, pinned, number }) => {
           const active = it.id === selectedId;
           const sm = getStatusMeta(it.status);
           const lease = getItemLeaseState(it, meLogin, clientSessionId, nowSeconds);
@@ -106,7 +104,7 @@ export function ImageListDock({
               }`}
             >
               <span className="truncate">
-                <span className="num text-[11px] opacity-60 mr-1.5">{pinned ? '当前' : `${idx + 1}.`}</span>
+                <span className="num text-[11px] opacity-60 mr-1.5">{pinned ? '当前' : `${number}.`}</span>
                 {it.name}
               </span>
               <span className="inline-flex items-center gap-1 shrink-0">

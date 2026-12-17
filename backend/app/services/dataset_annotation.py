@@ -979,7 +979,20 @@ async def review_dataset_item(
     )
     version_conflict = base_version is not None and int(base_version) != current_version
     status_conflict = expected_status is not None and str(expected_status) != item.status
-    if version_conflict or status_conflict:
+    # Status precondition failures take precedence over version conflicts: a
+    # status-only conflict must not masquerade as annotation content drift
+    # (server_version == base_version), which would make the client open a
+    # merge dialog for an item that is no longer reviewable in its old state.
+    if status_conflict:
+        return 409, {
+            "ok": False,
+            "error": "status_conflict",
+            "expected_status": expected_status,
+            "server_status": item.status,
+            "server_version": current_version,
+            "item": await _serialize_item(db, item),
+        }
+    if version_conflict:
         return await _version_conflict_response(
             db,
             item,

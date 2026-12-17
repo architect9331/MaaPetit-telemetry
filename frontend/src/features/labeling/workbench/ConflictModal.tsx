@@ -22,18 +22,29 @@ export function ConflictModal({
   onMergeToCanvas: () => void;
   onOverwrite: () => void;
 }) {
+  const sameVersion =
+    conflictModal !== null && conflictModal.serverVersion === conflictModal.baseVersion;
   return (
     <Modal open={conflictModal !== null} onClose={onClose} title="检测到并发版本冲突">
       {conflictModal && (
         <div className="space-y-6">
           <div className="p-4 rounded-[8px] bg-[var(--warn-soft)] text-[var(--warn)] text-[13.5px] space-y-1">
-            <div className="font-medium">
-              服务器已有更新版本 v{conflictModal.serverVersion}（由 @
-              {conflictModal.serverItem.annotation_author || '协作者'} 保存）
-            </div>
-            <div>
-              你当前的编辑基于旧版本 v{conflictModal.baseVersion}。你的本地草稿完整保留，请选择处理方式：
-            </div>
+            {sameVersion ? (
+              <>
+                <div className="font-medium">样本状态已变更，当前无法安全合并或覆盖</div>
+                <div>请采用服务端最新数据后重新操作，避免覆盖他人的修改。</div>
+              </>
+            ) : (
+              <>
+                <div className="font-medium">
+                  服务器已有更新版本 v{conflictModal.serverVersion}（由 @
+                  {conflictModal.serverItem.annotation_author || '协作者'} 保存）
+                </div>
+                <div>
+                  你当前的编辑基于旧版本 v{conflictModal.baseVersion}。你的本地草稿完整保留，请选择处理方式：
+                </div>
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-4 text-[13px]">
@@ -55,21 +66,30 @@ export function ConflictModal({
 
           <div className="flex flex-wrap justify-end gap-3">
             <button type="button" className="mp-btn" onClick={onAdoptLatest}>
-              采用最新版本
+              {sameVersion ? '刷新并采用最新版本' : '采用最新版本'}
             </button>
 
-            <button
-              type="button"
-              className="mp-btn mp-btn-primary"
-              disabled={submitPending}
-              onClick={conflictModal.intent === 'approve' ? onMergeToCanvas : onMergeAndSave}
-            >
-              {conflictModal.intent === 'approve' ? '合并到画布检查' : '智能合并保存'}
-            </button>
+            {!sameVersion && (
+              <>
+                <button
+                  type="button"
+                  className="mp-btn mp-btn-primary"
+                  disabled={submitPending}
+                  onClick={conflictModal.intent === 'approve' ? onMergeToCanvas : onMergeAndSave}
+                >
+                  {conflictModal.intent === 'approve' ? '合并到画布检查' : '智能合并保存'}
+                </button>
 
-            <button type="button" className="mp-btn mp-btn-danger" disabled={submitPending} onClick={onOverwrite}>
-              以我的版本覆盖
-            </button>
+                <button
+                  type="button"
+                  className="mp-btn mp-btn-danger"
+                  disabled={submitPending}
+                  onClick={onOverwrite}
+                >
+                  以我的版本覆盖
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

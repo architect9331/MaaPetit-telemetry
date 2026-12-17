@@ -122,8 +122,8 @@ export function useAnnotationMutations({
         ackedSeqRef.current = Math.max(ackedSeqRef.current, savedSeqRef.current);
         if (editSeqRef.current <= savedSeqRef.current) setIsDirty(false);
         loadedVersionRef.current = res.version;
-        if (loadedItemRef.current?.id === itemId) {
-          loadedItemRef.current = { id: itemId, ver: res.item.annotation_version };
+        if (res.item && loadedItemRef.current?.id === itemId) {
+          loadedItemRef.current = { id: itemId, ver: res.item.annotation_version ?? res.version };
         }
         if (vars.asDraft && vars.keepLock) {
           hasLeaseRef.current = true;
@@ -159,6 +159,9 @@ export function useAnnotationMutations({
       ),
     onSuccess: (res, vars) => {
       const releasedId = res.item?.id ?? vars.itemId ?? activeItem?.id;
+      if (releasedId !== undefined) {
+        intentionallyReleasedRef.current.add(releasedId);
+      }
       if (releasedId !== undefined && isCurrentItem(releasedId)) {
         savedSeqRef.current = editSeqRef.current;
         ackedSeqRef.current = editSeqRef.current;
@@ -166,7 +169,6 @@ export function useAnnotationMutations({
           hasLeaseRef.current = false;
           claimedItemIdRef.current = null;
         }
-        intentionallyReleasedRef.current.add(releasedId);
       }
       if (res.item) patchItemInCache(res.item);
       if (!vars.preserveRetained) clearRetainedSnapshot(releasedId);
