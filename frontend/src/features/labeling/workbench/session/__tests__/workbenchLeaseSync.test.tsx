@@ -138,8 +138,7 @@ function useTestWorkbench(notify: (msg: string) => void, datasetId = 'ds1'): Har
   useEffect(() => {
     state.setImgLoadState('ready');
   }, [state.setImgLoadState]);
-  const readOnly =
-    session.lockedByOther || session.retainedReadOnly || session.leaseState === 'released';
+  const readOnly = session.annotationReadOnly;
   const editBlocked = readOnly || (session.activeItem !== undefined && state.imgLoadState !== 'ready');
   return { state, dataset, session, editBlocked };
 }
@@ -187,6 +186,21 @@ function setPage(qc: QueryClient, items: DatasetItem[], datasetId = 'ds1') {
       makeResponse(items, datasetId === 'ds1' ? DATASET : { ...DATASET, id: datasetId }),
     );
   });
+}
+
+function captureHeartbeat() {
+  const realSetInterval = window.setInterval.bind(window);
+  let heartbeat: (() => void) | null = null;
+  vi.spyOn(window, 'setInterval').mockImplementation(
+    ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 60_000) {
+        heartbeat = handler as () => void;
+        return 999_999;
+      }
+      return realSetInterval(handler, timeout, ...args);
+    }) as unknown as typeof window.setInterval,
+  );
+  return () => heartbeat;
 }
 
 async function flushTicks() {
@@ -421,6 +435,9 @@ describe('workbench retained snapshot and lease verification', () => {
       expect(notify).toHaveBeenCalledWith('样本不存在或已被删除，租约校验失败');
     });
     expect(handleRef.current!.session.retainedReadOnly).toBe(true);
+    expect(handleRef.current!.session.leaseInvalid).toBe(true);
+    expect(handleRef.current!.session.needsRevalidation).toBe(false);
+    expect(handleRef.current!.session.leaseState).toBe('released');
   });
 
   it('turns a 409 item_locked verification into a read-only lock state and keeps the snapshot read-only', async () => {
@@ -488,6 +505,7 @@ function HeaderActionHarness({
     isDirty: handle.state.isDirty,
     autoSave: handle.state.autoSave,
     lockedByOther: handle.session.lockedByOther,
+    canReview: handle.session.activeItem?.status === 'in_review',
     navigate: navigateRef.current,
     qc,
     submitMut: noopMutRef.current as unknown as AnnotationMutations['submitMut'],
@@ -731,6 +749,477 @@ describe('workbench lease Phase 0 scenarios', () => {
     expect(handleRef.current!.session.retainedLeaseVerifiedId).toBeNull();
     expect(handleRef.current!.session.isIntentionallyReleased(1)).toBe(false);
   });
+
+  it('keeps approved items strictly view-only without claiming a lease', async () => {
+    const approved = makeItem({ status: 'approved' });
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([approved]));
+    const { handleRef } = renderWorkbench();
+    await waitForActiveItem(handleRef);
+    await flushTicks();
+
+    expect(apiMocks.claimItem).not.toHaveBeenCalled();
+    expect(handleRef.current!.session.leaseState).toBe('released');
+    expect(handleRef.current!.session.hasLease).toBe(false);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(true);
+    expect(handleRef.current!.session.annotationReadOnlyReasons).toEqual(['status', 'released']);
+    expect(handleRef.current!.session.statusBlocked).toBe(true);
+    expect(handleRef.current!.editBlocked).toBe(true);
+  });
+
+  it('keeps in_review review-queue claiming while annotation editing stays read-only', async () => {
+    const inReview = makeItem({ status: 'in_review' });
+    apiMocks.claimItem.mockImplementation(async ({ itemId }: { itemId: number }) => ({
+      ok: true,
+      item: makeItem({
+        id: itemId,
+        status: 'in_review',
+        lock_owner: ME.login,
+        lock_session_id: 'sid',
+        lock_expires_at: 9999999999,
+      }),
+    }));
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([inReview]));
+    const { handleRef } = renderWorkbench();
+    await waitForActiveItem(handleRef);
+
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(true);
+    });
+    await flushTicks();
+    expect(apiMocks.claimItem).toHaveBeenCalledWith({ itemId: 1, clientSessionId: 'sid' });
+    expect(handleRef.current!.session.leaseState).toBe('leased');
+    expect(handleRef.current!.session.annotationReadOnly).toBe(true);
+    expect(handleRef.current!.session.annotationReadOnlyReasons).toEqual(['status']);
+    expect(handleRef.current!.session.statusBlocked).toBe(true);
+    expect(handleRef.current!.editBlocked).toBe(true);
+  });
+
+  it('invalidates the lease into read-only after a transient heartbeat failure and retries safely', async () => {
+    const realSetInterval = window.setInterval.bind(window);
+    let heartbeat: (() => void) | null = null;
+    vi.spyOn(window, 'setInterval').mockImplementation(
+      ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (timeout === 60_000) {
+          heartbeat = handler as () => void;
+          return 999_999;
+        }
+        return realSetInterval(handler, timeout, ...args);
+      }) as unknown as typeof window.setInterval,
+    );
+
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([makeItem()]));
+    const { handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    await waitFor(() => {
+      expect(heartbeat).not.toBeNull();
+    });
+    expect(handleRef.current!.session.annotationReadOnly).toBe(false);
+
+    apiMocks.claimItem.mockRejectedValueOnce(
+      new ApiError('network down', 0, { error: 'network_error' }),
+    );
+    act(() => {
+      heartbeat!();
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.needsRevalidation).toBe(true);
+    });
+    expect(handleRef.current!.session.hasLease).toBe(false);
+    expect(handleRef.current!.session.leaseState).toBe('released');
+    expect(handleRef.current!.session.annotationReadOnly).toBe(true);
+    expect(handleRef.current!.editBlocked).toBe(true);
+
+    // Returning to the tab triggers the guarded revalidation retry immediately.
+    apiMocks.claimItem.mockClear();
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(true);
+    });
+    expect(apiMocks.claimItem).toHaveBeenCalledWith({ itemId: 1, clientSessionId: 'sid' });
+    expect(handleRef.current!.session.needsRevalidation).toBe(false);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(false);
+    expect(handleRef.current!.editBlocked).toBe(false);
+  });
+
+  it('ignores a stale heartbeat locked reply for a previous item after switching', async () => {
+    const realSetInterval = window.setInterval.bind(window);
+    let heartbeat: (() => void) | null = null;
+    vi.spyOn(window, 'setInterval').mockImplementation(
+      ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (timeout === 60_000) {
+          heartbeat = handler as () => void;
+          return 999_999;
+        }
+        return realSetInterval(handler, timeout, ...args);
+      }) as unknown as typeof window.setInterval,
+    );
+
+    const item1 = makeItem();
+    const item2 = makeItem({ id: 2, name: 'b.png' });
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([item1, item2]));
+    const { handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    await waitFor(() => {
+      expect(heartbeat).not.toBeNull();
+    });
+
+    let rejectHeartbeat!: (err: unknown) => void;
+    apiMocks.claimItem.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectHeartbeat = reject;
+        }),
+    );
+    act(() => {
+      heartbeat!();
+    });
+    await waitFor(() => {
+      expect(apiMocks.claimItem).toHaveBeenCalledWith({ itemId: 1, clientSessionId: 'sid' });
+    });
+
+    act(() => {
+      handleRef.current!.state.setSelectedId(2);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.activeItem?.id).toBe(2);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.isLeaseHeldFor(2)).toBe(true);
+    });
+
+    await act(async () => {
+      rejectHeartbeat(
+        new ApiError('locked', 409, {
+          error: 'item_locked',
+          lock_owner: 'bob',
+          same_user_other_tab: false,
+          lock_expires_at: 9999999999,
+        }),
+      );
+    });
+    await flushTicks();
+
+    expect(handleRef.current!.session.lockedByOther).toBe(false);
+    expect(handleRef.current!.session.lockState).toBeNull();
+    expect(handleRef.current!.session.hasLease).toBe(true);
+    expect(handleRef.current!.session.getClaimedItemId()).toBe(2);
+    expect(handleRef.current!.session.isLeaseHeldFor(2)).toBe(true);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(false);
+  });
+
+  it('ignores a stale transient heartbeat failure for a previous item after switching', async () => {
+    const realSetInterval = window.setInterval.bind(window);
+    let heartbeat: (() => void) | null = null;
+    vi.spyOn(window, 'setInterval').mockImplementation(
+      ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (timeout === 60_000) {
+          heartbeat = handler as () => void;
+          return 999_999;
+        }
+        return realSetInterval(handler, timeout, ...args);
+      }) as unknown as typeof window.setInterval,
+    );
+
+    const item1 = makeItem();
+    const item2 = makeItem({ id: 2, name: 'b.png' });
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([item1, item2]));
+    const { handleRef, notify } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    await waitFor(() => {
+      expect(heartbeat).not.toBeNull();
+    });
+
+    let rejectHeartbeat!: (err: unknown) => void;
+    apiMocks.claimItem.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectHeartbeat = reject;
+        }),
+    );
+    act(() => {
+      heartbeat!();
+    });
+    await waitFor(() => {
+      expect(apiMocks.claimItem).toHaveBeenCalledWith({ itemId: 1, clientSessionId: 'sid' });
+    });
+
+    act(() => {
+      handleRef.current!.state.setSelectedId(2);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.activeItem?.id).toBe(2);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.isLeaseHeldFor(2)).toBe(true);
+    });
+
+    await act(async () => {
+      rejectHeartbeat(new ApiError('network down', 0, { error: 'network_error' }));
+    });
+    await flushTicks();
+
+    expect(notify).not.toHaveBeenCalled();
+    expect(handleRef.current!.session.needsRevalidation).toBe(false);
+    expect(handleRef.current!.session.hasLease).toBe(true);
+    expect(handleRef.current!.session.isLeaseHeldFor(2)).toBe(true);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(false);
+  });
+
+  it('releases the server lease when the active item becomes approved', async () => {
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([makeItem()]));
+    const { qc, handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    apiMocks.releaseItem.mockClear();
+
+    setPage(qc, [
+      makeItem({
+        status: 'approved',
+        lock_owner: ME.login,
+        lock_session_id: 'sid',
+        lock_expires_at: 9999999999,
+      }),
+    ]);
+    await waitFor(() => {
+      expect(apiMocks.releaseItem).toHaveBeenCalledWith({ itemId: 1, clientSessionId: 'sid' });
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(false);
+    });
+    expect(handleRef.current!.session.getClaimedItemId()).toBeNull();
+    expect(handleRef.current!.session.leaseState).toBe('released');
+  });
+
+  it('releases the server lease when an active retained snapshot becomes review-blocked', async () => {
+    const inReview = makeItem({
+      status: 'in_review',
+      lock_owner: ME.login,
+      lock_session_id: 'sid',
+      lock_expires_at: 9999999999,
+    });
+    apiMocks.claimItem.mockImplementation(async ({ itemId }: { itemId: number }) => ({
+      ok: true,
+      item: makeItem({
+        id: itemId,
+        status: 'in_review',
+        lock_owner: ME.login,
+        lock_session_id: 'sid',
+        lock_expires_at: 9999999999,
+      }),
+    }));
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([inReview]));
+    const { qc, handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    apiMocks.releaseItem.mockClear();
+
+    setPage(qc, []);
+    await waitFor(() => {
+      expect(handleRef.current?.session.isRetainedActive).toBe(true);
+    });
+    await waitFor(() => {
+      expect(apiMocks.releaseItem).toHaveBeenCalledWith({ itemId: 1, clientSessionId: 'sid' });
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(false);
+    });
+    expect(handleRef.current!.session.getClaimedItemId()).toBeNull();
+    expect(handleRef.current!.session.leaseState).toBe('released');
+  });
+
+  it('skips poll auto-reclaim while revalidation is pending or in flight', async () => {
+    const getHeartbeat = captureHeartbeat();
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([makeItem()]));
+    const { qc, handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    await waitFor(() => {
+      expect(getHeartbeat()).not.toBeNull();
+    });
+
+    apiMocks.claimItem.mockRejectedValueOnce(new ApiError('network down', 0, { error: 'network_error' }));
+    act(() => {
+      getHeartbeat()!();
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.needsRevalidation).toBe(true);
+    });
+
+    apiMocks.claimItem.mockClear();
+    // Changing lock metadata re-runs poll lock sync while revalidation is still pending.
+    setPage(qc, [makeItem({ lock_expires_at: 111 })]);
+    await flushTicks();
+    expect(apiMocks.claimItem).not.toHaveBeenCalled();
+
+    let resolveReval!: (value: { ok: boolean; item: DatasetItem }) => void;
+    apiMocks.claimItem.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReval = resolve;
+        }),
+    );
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => {
+      expect(apiMocks.claimItem).toHaveBeenCalledTimes(1);
+    });
+
+    // Another lock sync while the revalidation claim is in flight must not start a second claim.
+    setPage(qc, [makeItem({ lock_expires_at: 222 })]);
+    await flushTicks();
+    expect(apiMocks.claimItem).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveReval({
+        ok: true,
+        item: makeItem({
+          lock_owner: ME.login,
+          lock_session_id: 'sid',
+          lock_expires_at: 9999999999,
+        }),
+      });
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(true);
+    });
+    expect(handleRef.current!.session.needsRevalidation).toBe(false);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(false);
+  });
+
+  it('ignores a stale poll-claim failure after a newer revalidation success', async () => {
+    const getHeartbeat = captureHeartbeat();
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([makeItem()]));
+    const { qc, handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    await waitFor(() => {
+      expect(getHeartbeat()).not.toBeNull();
+    });
+
+    act(() => {
+      handleRef.current!.session.clearLease(1);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(false);
+    });
+
+    let rejectPoll!: (err: unknown) => void;
+    apiMocks.claimItem.mockClear();
+    apiMocks.claimItem.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPoll = reject;
+        }),
+    );
+    setPage(qc, [makeItem({ lock_expires_at: 111 })]);
+    await waitFor(() => {
+      expect(apiMocks.claimItem).toHaveBeenCalledTimes(1);
+    });
+
+    // A newer lease is held, then a heartbeat failure triggers guarded revalidation.
+    act(() => {
+      handleRef.current!.session.adoptLease(1);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(true);
+    });
+    apiMocks.claimItem.mockRejectedValueOnce(new ApiError('network down', 0, { error: 'network_error' }));
+    act(() => {
+      getHeartbeat()!();
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.needsRevalidation).toBe(true);
+    });
+
+    // Keep the response's lock fields identical to the page row so the poll effect is not
+    // re-run/cancelled and the stale poll rejection genuinely reaches the catch guard.
+    apiMocks.claimItem.mockResolvedValueOnce({
+      ok: true,
+      item: makeItem({ lock_expires_at: 111 }),
+    });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.hasLease).toBe(true);
+    });
+    expect(handleRef.current!.session.needsRevalidation).toBe(false);
+
+    await act(async () => {
+      rejectPoll(new ApiError('network down', 0, { error: 'network_error' }));
+      await Promise.resolve();
+    });
+    await flushTicks();
+    expect(handleRef.current!.session.hasLease).toBe(true);
+    expect(handleRef.current!.session.leaseState).toBe('leased');
+    expect(handleRef.current!.session.needsRevalidation).toBe(false);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(false);
+    expect(handleRef.current!.session.isLeaseHeldFor(1)).toBe(true);
+  });
+
+  it('treats a 404 during guarded revalidation as terminal without rescheduling', async () => {
+    const getHeartbeat = captureHeartbeat();
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([makeItem()]));
+    const { handleRef } = renderWorkbench();
+    await waitForInitialLease(handleRef);
+    await waitFor(() => {
+      expect(getHeartbeat()).not.toBeNull();
+    });
+
+    apiMocks.claimItem.mockRejectedValueOnce(new ApiError('network down', 0, { error: 'network_error' }));
+    act(() => {
+      getHeartbeat()!();
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.needsRevalidation).toBe(true);
+    });
+
+    apiMocks.claimItem.mockClear();
+    apiMocks.claimItem.mockRejectedValue(new ApiError('not found', 404, { error: 'item_not_found' }));
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.needsRevalidation).toBe(false);
+    });
+    await waitFor(() => {
+      expect(handleRef.current?.session.leaseState).toBe('released');
+    });
+    expect(handleRef.current!.session.hasLease).toBe(false);
+    expect(handleRef.current!.session.leaseInvalid).toBe(true);
+    expect(handleRef.current!.session.annotationReadOnly).toBe(true);
+    expect(handleRef.current!.editBlocked).toBe(true);
+    expect(apiMocks.claimItem).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushTicks();
+    expect(apiMocks.claimItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a terminal 404 initial claim read-only and skips poll auto-reclaim', async () => {
+    apiMocks.datasetItems.mockResolvedValue(makeResponse([makeItem()]));
+    apiMocks.claimItem.mockRejectedValue(new ApiError('not found', 404, { error: 'item_not_found' }));
+    const { qc, handleRef, notify } = renderWorkbench();
+
+    await waitForActiveItem(handleRef);
+    await waitFor(() => {
+      expect(handleRef.current?.session.leaseInvalid).toBe(true);
+    });
+    expect(handleRef.current!.session.hasLease).toBe(false);
+    expect(handleRef.current!.session.leaseState).toBe('released');
+    expect(handleRef.current!.session.annotationReadOnly).toBe(true);
+    expect(handleRef.current!.editBlocked).toBe(true);
+    expect(notify).toHaveBeenCalledWith('样本不存在或已被删除，租约校验失败');
+
+    apiMocks.claimItem.mockClear();
+    // Changing lock metadata re-runs poll lock sync; a terminal missing item must not be re-claimed.
+    setPage(qc, [makeItem({ lock_expires_at: 111 })]);
+    await flushTicks();
+    expect(apiMocks.claimItem).not.toHaveBeenCalled();
+    expect(handleRef.current!.session.leaseInvalid).toBe(true);
+  });
+
 });
 
 // Keep the mocked module's API object referenced so TypeScript checks the mock target.

@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from app.core import security as security_module
 from app.core.config import FeedbackConfig, Settings
 from app.core.security import csrf_rejection_reason, sign_token, verify_token
 from app.services.feedback_service import MAX_ATTACHMENT_BYTES
@@ -279,14 +281,18 @@ def test_csrf_normalizes_default_host_ports():
 # M5: exp=inf, malformed port
 # --------------------------------------------------------------------------- #
 
-def test_token_rejects_infinite_exp():
+def test_token_rejects_infinite_exp(monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setattr(
+        security_module, "time", SimpleNamespace(time=lambda: now)
+    )
     assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": float("inf")})) is None
     assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": float("-inf")})) is None
     assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": float("nan")})) is None
-    # Sanity: a finite future deadline still verifies.
-    import time
-
-    assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": time.time() + 60})) is not None
+    # Sanity: frozen-clock deadlines still verify, including the exact boundary.
+    assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": now - 1})) is None
+    assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": now})) is not None
+    assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": now + 60})) is not None
     assert math.isfinite(float("inf")) is False
 
 

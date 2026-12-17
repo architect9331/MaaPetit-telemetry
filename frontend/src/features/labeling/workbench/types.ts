@@ -47,6 +47,8 @@ export interface ConflictModalState {
   serverVersion: number;
   serverItem: DatasetItem;
   intent: ConflictIntent;
+  /** Draft activation generation that produced this conflict (guards A->B->A stale actions). */
+  activationEpoch?: number;
 }
 
 export interface SaveSnapshot {
@@ -59,7 +61,14 @@ export interface SaveSnapshot {
   clientSessionId: string;
   isDirty: boolean;
   autoSave: boolean;
+  /** Actual lock held by another user/tab (not merely annotation read-only). */
   lockedByOther: boolean;
+  /** Whether draft writes are blocked for this snapshot (other lock or blocked status). */
+  saveBlocked?: boolean;
+  /** Lease is awaiting guarded revalidation after a transient heartbeat failure. */
+  needsRevalidation?: boolean;
+  /** Whether this tab currently owns the item lease (false while unverified/invalidated). */
+  leaseHeld?: boolean;
   datasetId: string;
   status: string;
 }

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type React from 'react';
 import {
   applyBoxResize,
@@ -20,7 +21,7 @@ import {
 } from '../draft';
 import type { DraftAccess } from '../draft';
 import type { WorkbenchState } from '../session';
-import type { ShapeTarget } from '../types';
+import type { DragState, ShapeTarget } from '../types';
 import { getBrushBitmapEntry } from './brushBitmapCache';
 import type { CanvasRefs } from './useCanvasRefs';
 import type { BrushPainting } from './useBrushPainting';
@@ -88,6 +89,95 @@ export function usePointerInteraction({
     if (tool === 'draw') return 'crosshair';
     if (tool === 'brush' || tool === 'eraser') return 'none';
     return 'default';
+  };
+
+  /**
+   * Discard an in-progress pointer gesture without committing an undo step.
+   * `restoreDraft` rolls back live move/resize/vertex writes to the pre-gesture draft; it must be
+   * false when the active item changed because the draft now belongs to the new item.
+   * `blocked` selects the read-only cursor instead of the tool cursor.
+   */
+  const finishGesture = (
+    d: DragState,
+    opts: { restoreDraft: boolean; blocked?: boolean },
+  ) => {
+    if (d.kind === 'pan') {
+      if (opts.restoreDraft) setPan({ ...d.origPan });
+      setCanvasCursor(opts.blocked ? 'default' : cursorForTool());
+      return;
+    }
+    if (d.kind === 'brush-stroke') {
+      // A cancelled/read-only stroke must not commit the partial stroke. Roll the bitmap back
+      // (abortStroke clears the live bitmap cache/liveBrushRef/strokeActiveRef) and repaint.
+      brush.abortStroke();
+      setCanvasCursor(opts.blocked ? 'default' : cursorForTool());
+      drawCanvas();
+      return;
+    }
+    if (d.kind === 'create-box') {
+      drawCanvas();
+      return;
+    }
+    if (
+      d.kind === 'move-box' ||
+      d.kind === 'resize-box' ||
+      d.kind === 'move-vertex' ||
+      d.kind === 'move-poly'
+    ) {
+      // Live move/resize writes mutated the draft on every move; restore the pre-gesture draft
+      // without adding an undo entry.
+      if (opts.restoreDraft) {
+        draftAccess.write(d.origDraft);
+        setDraft(d.origDraft);
+      }
+      setCanvasCursor(
+        opts.blocked ? 'default' : d.kind === 'move-vertex' ? 'move' : cursorForTool(),
+      );
+      drawCanvas();
+    }
+  };
+
+  // Item that owned the current drag gesture; used to reject stale moves/ups after item switches.
+  const gestureItemIdRef = useRef<number | null>(activeItemId);
+  const prevItemIdRef = useRef<number | null>(activeItemId);
+
+  // Read-only/lease loss or an item switch mid-gesture must cancel the active drag/stroke and
+  // drop pending multi-click drawing state so a later pointermove/pointerup cannot mutate or
+  // commit the previous gesture.
+  useEffect(() => {
+    const itemChanged = prevItemIdRef.current !== activeItemId;
+    prevItemIdRef.current = activeItemId;
+    if (!lockedByOther && !itemChanged) return;
+    const d = dragRef.current;
+    if (d) {
+      dragRef.current = null;
+      finishGesture(d, { restoreDraft: !itemChanged, blocked: lockedByOther });
+    }
+    setTwoClickAnchor(null);
+    setDrawingPoly([]);
+    setHoverTarget(null);
+    setHoverHandle(null);
+    setHoverVertex(null);
+    setHoverEdge(null);
+    if (lockedByOther) setCanvasCursor('default');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lockedByOther, activeItemId]);
+
+  /** Whether the current drag was invalidated by lock loss/item switch (pointer handlers). */
+  const dragInvalidated = (d: DragState): { itemStale: boolean; blocked: boolean } | null => {
+    const itemStale = gestureItemIdRef.current !== activeItemId;
+    // Pan is allowed while read-only, so it only invalidates on an item change.
+    const blocked = d.kind !== 'pan' && lockedByOther;
+    return itemStale || blocked ? { itemStale, blocked } : null;
+  };
+
+  const invalidateActiveDrag = (d: DragState, state: { itemStale: boolean; blocked: boolean }) => {
+    dragRef.current = null;
+    finishGesture(d, { restoreDraft: !state.itemStale, blocked: state.blocked });
+    if (d.kind !== 'pan') {
+      setTwoClickAnchor(null);
+      setDrawingPoly([]);
+    }
   };
 
   const hiddenBoxSet = (): Set<number> => {
@@ -214,6 +304,7 @@ export function usePointerInteraction({
      * `dragRef` is never cleared and the canvas stays stuck mid-gesture.
      */
     const capturePointer = () => {
+      gestureItemIdRef.current = activeItemId;
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
@@ -390,6 +481,11 @@ export function usePointerInteraction({
 
     const d = dragRef.current;
     if (d) {
+      const invalidated = dragInvalidated(d);
+      if (invalidated) {
+        invalidateActiveDrag(d, invalidated);
+        return;
+      }
       if (d.kind === 'pan') {
         setPan({ x: d.origPan.x + (e.clientX - d.startX), y: d.origPan.y + (e.clientY - d.startY) });
         return;
@@ -577,6 +673,17 @@ export function usePointerInteraction({
     dragRef.current = null;
     if (!d) return;
 
+    // A stale pointerup after lock loss or an item switch must not finalize/commit the gesture.
+    const invalidated = dragInvalidated(d);
+    if (invalidated) {
+      finishGesture(d, { restoreDraft: !invalidated.itemStale, blocked: invalidated.blocked });
+      if (d.kind !== 'pan') {
+        setTwoClickAnchor(null);
+        setDrawingPoly([]);
+      }
+      return;
+    }
+
     if (d.kind === 'pan') {
       setCanvasCursor(cursorForTool());
       return;
@@ -621,31 +728,9 @@ export function usePointerInteraction({
     dragRef.current = null;
     if (!d) return;
 
-    if (d.kind === 'pan') {
-      setPan({ ...d.origPan });
-      setCanvasCursor(cursorForTool());
-      return;
-    }
-    if (d.kind === 'brush-stroke') {
-      // A cancelled pointer (OS gesture, lost capture, second touch, etc.) must not commit the
-      // partial stroke. Roll the bitmap back and repaint without the live stroke.
-      brush.abortStroke();
-      setCanvasCursor(cursorForTool());
-      drawCanvas();
-      return;
-    }
-    if (d.kind === 'create-box') {
-      drawCanvas();
-      return;
-    }
-    if (d.kind === 'move-box' || d.kind === 'resize-box' || d.kind === 'move-vertex' || d.kind === 'move-poly') {
-      // Live move/resize writes mutated the draft on every move; restore the pre-gesture draft
-      // without adding an undo entry.
-      draftAccess.write(d.origDraft);
-      setDraft(d.origDraft);
-      setCanvasCursor(d.kind === 'move-vertex' ? 'move' : cursorForTool());
-      drawCanvas();
-    }
+    // Preserve pointercancel semantics: cancel the pending gesture and restore pre-gesture state
+    // without committing an undo entry.
+    finishGesture(d, { restoreDraft: true, blocked: false });
   };
 
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -683,6 +768,11 @@ export function usePointerInteraction({
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (isSeg && drawingPoly.length >= 3) {
+      if (lockedByOther || !canvasReady) {
+        // Drop the pending outline instead of finishing it while read-only/unloaded.
+        setDrawingPoly([]);
+        return;
+      }
       finishPolygon();
       return;
     }

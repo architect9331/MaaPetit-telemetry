@@ -16,6 +16,7 @@ type ClaimAttempt = { ok: true; res: ClaimResult } | { ok: false; err: unknown }
 type NextClaimResult = ClaimNextItemResponse;
 type NextClaimAttempt = { ok: true; res: NextClaimResult } | { ok: false; err: unknown };
 type ClaimOutcome = 'ok' | 'conflict' | 'error' | 'stale';
+type FallbackOutcome = 'row' | 'page' | 'empty' | 'error' | 'stale';
 
 interface SharedWaiter<T> {
   promise: Promise<T>;
@@ -79,6 +80,7 @@ export function useWorkbenchNavigation({
   isDirty,
   autoSave,
   lockedByOther,
+  draftLockedByOther = lockedByOther,
   canvasReady,
   submitMut,
   reviewMut,
@@ -100,6 +102,8 @@ export function useWorkbenchNavigation({
   isDirty: boolean;
   autoSave: boolean;
   lockedByOther: boolean;
+  /** Actual other-lock; only this bypasses the dirty-draft switch guards. */
+  draftLockedByOther?: boolean;
   canvasReady: boolean;
   submitMut: AnnotationMutations['submitMut'];
   reviewMut: AnnotationMutations['reviewMut'];
@@ -251,13 +255,45 @@ export function useWorkbenchNavigation({
       seq: number,
       nextOffset?: number,
       nextStatusFilter?: string,
+      knownTarget?: DatasetItem,
     ): Promise<ClaimOutcome> => {
       if (!isMounted() || seq !== navSeqRef.current) return 'stale';
+      const finishActivation = () => {
+        if (typeof nextStatusFilter === 'string') setStatusFilter(nextStatusFilter);
+        if (typeof nextOffset === 'number') setPageOffset(nextOffset);
+        if (typeof nextOffset === 'number' || typeof nextStatusFilter === 'string') {
+          setPendingLocateId(targetId);
+        } else {
+          setPendingLocateId(null);
+        }
+        setSelectedId(targetId);
+      };
+      const activateViewOnly = (claimedGrant: boolean): ClaimOutcome => {
+        // Approved items are strictly view-only: never claim them when the row is already known,
+        // and release any granted lock if a claim response reveals the approved status.
+        const heldBefore = isLeaseHeldFor(targetId);
+        if (claimedGrant && !heldBefore) {
+          void api.releaseItem({ itemId: targetId, clientSessionId }).catch(() => {});
+        }
+        releaseLeaseForSwitch(targetId, activeItem?.id ?? null);
+        if (heldBefore) {
+          clearLease(targetId);
+          void api.releaseItem({ itemId: targetId, clientSessionId }).catch(() => {});
+        }
+        finishActivation();
+        return 'ok';
+      };
+
+      if (knownTarget?.status === 'approved') {
+        return activateViewOnly(false);
+      }
+
       const waiter = acquireClaim(targetId);
       const attempt = await waiter.promise;
       const remaining = waiter.done();
+      const staleAfterAttempt = !isMounted() || seq !== navSeqRef.current;
       if (!attempt.ok) {
-        if (!isMounted() || seq !== navSeqRef.current) return 'stale';
+        if (staleAfterAttempt) return 'stale';
         if (isLeaseHeldFor(targetId)) clearLease(targetId);
         if (isItemLocked(attempt.err)) {
           qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
@@ -267,7 +303,16 @@ export function useWorkbenchNavigation({
         notify(attempt.err instanceof Error && attempt.err.message ? attempt.err.message : '切换图片失败');
         return 'error';
       }
-      if (!isMounted() || seq !== navSeqRef.current) {
+      if (attempt.res.item?.status === 'approved') {
+        if (staleAfterAttempt) {
+          if (remaining === 0 && !isLeaseHeldFor(targetId)) {
+            void api.releaseItem({ itemId: targetId, clientSessionId }).catch(() => {});
+          }
+          return 'stale';
+        }
+        return activateViewOnly(remaining === 0 && !isLeaseHeldFor(targetId));
+      }
+      if (staleAfterAttempt) {
         if (remaining === 0 && !isLeaseHeldFor(targetId)) {
           void api.releaseItem({ itemId: targetId, clientSessionId }).catch(() => {});
         }
@@ -276,14 +321,7 @@ export function useWorkbenchNavigation({
 
       releaseLeaseForSwitch(targetId, activeItem?.id ?? null);
       adoptLease(targetId, attempt.res.item);
-      if (typeof nextStatusFilter === 'string') setStatusFilter(nextStatusFilter);
-      if (typeof nextOffset === 'number') setPageOffset(nextOffset);
-      if (typeof nextOffset === 'number' || typeof nextStatusFilter === 'string') {
-        setPendingLocateId(targetId);
-      } else {
-        setPendingLocateId(null);
-      }
-      setSelectedId(targetId);
+      finishActivation();
       return 'ok';
     },
     [
@@ -309,7 +347,7 @@ export function useWorkbenchNavigation({
     async (targetId: number) => {
       if (targetId === selectedId) return;
       const seq = ++navSeqRef.current;
-      if (isDirty && activeItem && !lockedByOther) {
+      if (isDirty && activeItem && !draftLockedByOther) {
         if (autoSave) {
           const ok = await saveDraftNow(true, true);
           if (!ok || seq !== navSeqRef.current) return;
@@ -318,14 +356,16 @@ export function useWorkbenchNavigation({
           return;
         }
       }
-      await claimAndActivate(targetId, seq);
+      const targetItem = items.find((item) => item.id === targetId);
+      await claimAndActivate(targetId, seq, undefined, undefined, targetItem);
     },
     [
       activeItem,
       autoSave,
       claimAndActivate,
+      draftLockedByOther,
       isDirty,
-      lockedByOther,
+      items,
       saveDraftNow,
       selectedId,
       setPendingSwitchId,
@@ -351,12 +391,12 @@ export function useWorkbenchNavigation({
     await claimAndActivate(targetId, seq);
   }, [claimAndActivate, pendingSwitchId, saveDraftNow, setPendingSwitchId]);
 
-  const fetchDestinationId = useCallback(
+  const fetchDestinationItem = useCallback(
     async (
       nextOffset: number,
       select: 'first' | 'last',
       filterOverride = statusFilter,
-    ): Promise<number | null> => {
+    ): Promise<DatasetItem | null> => {
       const res = await api.datasetItems({
         datasetId,
         status: filterOverride,
@@ -366,16 +406,91 @@ export function useWorkbenchNavigation({
         clientSessionId,
       });
       if (res.items.length === 0) return null;
-      return select === 'last' ? res.items[res.items.length - 1].id : res.items[0].id;
+      return select === 'last' ? res.items[res.items.length - 1] : res.items[0];
     },
     [clientSessionId, datasetId, statusFilter],
+  );
+
+  const hasPrevPage = pageOffset > 0;
+  const hasNextPage = pageOffset + items.length < totalMatched;
+
+  /**
+   * Safe continuation after an approved/reviewed item leaves the queue and claim-next returns
+   * nothing: select the next row of the visible list, or claim the first item of the next page
+   * (like the legacy flow). Only a genuinely exhausted list clears the stale selection/snapshot.
+   * The active status filter is kept because no claimed item justifies switching queues.
+   */
+  const fallbackToCurrentList = useCallback(
+    async (afterId: number, seq: number, errorMessage: string): Promise<FallbackOutcome> => {
+      if (!isMounted() || seq !== navSeqRef.current) return 'stale';
+      clearRetainedSnapshot(afterId);
+      const idx = items.findIndex((i) => i.id === afterId);
+      if (idx >= 0 && idx < items.length - 1) {
+        const nextId = items[idx + 1].id;
+        releaseLeaseForSwitch(nextId, afterId);
+        setPendingLocateId((prev) => (prev === afterId ? null : prev));
+        setSelectedId(nextId);
+        qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+        return 'row';
+      }
+      if (hasNextPage) {
+        const nextOffset = pageOffset + PAGE_SIZE;
+        let targetItem: DatasetItem | null;
+        try {
+          targetItem = await fetchDestinationItem(nextOffset, 'first');
+        } catch (err) {
+          if (!isMounted() || seq !== navSeqRef.current) return 'stale';
+          releaseLeaseForSwitch(null, afterId);
+          notify(err instanceof Error && err.message ? err.message : errorMessage);
+          setSelectedId((prev) => (prev === afterId ? null : prev));
+          setPendingLocateId((prev) => (prev === afterId ? null : prev));
+          qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+          return 'error';
+        }
+        if (!isMounted() || seq !== navSeqRef.current) return 'stale';
+        if (targetItem !== null) {
+          const outcome = await claimAndActivate(targetItem.id, seq, nextOffset, undefined, targetItem);
+          if (outcome === 'ok') {
+            qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+            return 'page';
+          }
+          if (outcome === 'stale') return 'stale';
+          releaseLeaseForSwitch(null, afterId);
+          setSelectedId((prev) => (prev === afterId ? null : prev));
+          setPendingLocateId((prev) => (prev === afterId ? null : prev));
+          qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+          return 'error';
+        }
+      }
+      releaseLeaseForSwitch(null, afterId);
+      setSelectedId((prev) => (prev === afterId ? null : prev));
+      setPendingLocateId((prev) => (prev === afterId ? null : prev));
+      qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
+      return 'empty';
+    },
+    [
+      claimAndActivate,
+      clearRetainedSnapshot,
+      datasetId,
+      fetchDestinationItem,
+      hasNextPage,
+      isMounted,
+      items,
+      notify,
+      pageOffset,
+      qc,
+      releaseLeaseForSwitch,
+      setPendingLocateId,
+      setSelectedId,
+    ],
   );
 
   /**
    * Advance to the next available item after `afterId` left a queue. The backend atomically picks
    * and locks the next item with `claim-next(status, after_id)` (wrapping around); clearing the
    * selection only happens when the queue is genuinely empty. When `switchFilter` is provided the
-   * destination list adopts that status filter.
+   * destination list adopts that status filter. With `fallbackOnEmpty`, verify-and-next also
+   * continues with the next visible row/page instead of dead-ending on an empty claim-next.
    */
   const advanceToNextAvailable = useCallback(
     async (
@@ -383,6 +498,7 @@ export function useWorkbenchNavigation({
       filter: string,
       switchFilter?: string,
       errorMessage = '加载图片列表失败',
+      options?: { fallbackOnEmpty?: boolean },
     ): Promise<void> => {
       const seq = ++navSeqRef.current;
       let res: ClaimNextItemResponse;
@@ -406,6 +522,11 @@ export function useWorkbenchNavigation({
         return;
       }
       if (res.empty || !res.item) {
+        if (options?.fallbackOnEmpty) {
+          const outcome = await fallbackToCurrentList(afterId, seq, errorMessage);
+          if (outcome === 'empty') notify('暂无空闲待标图片');
+          return;
+        }
         // The queue really is empty: clear the stale selection/snapshot. Keep the current
         // filter here; switchFilter is only applied when a destination item is claimed.
         clearRetainedSnapshot(afterId);
@@ -427,6 +548,7 @@ export function useWorkbenchNavigation({
       clearRetainedSnapshot,
       clientSessionId,
       datasetId,
+      fallbackToCurrentList,
       isLeaseHeldFor,
       isMounted,
       notify,
@@ -442,7 +564,7 @@ export function useWorkbenchNavigation({
     async (nextFilter: string) => {
       if (nextFilter === statusFilter) return;
       const seq = ++navSeqRef.current;
-      if (isDirty && activeItem && !lockedByOther) {
+      if (isDirty && activeItem && !draftLockedByOther) {
         if (!autoSave) {
           notify('当前有未保存修改，请先保存或放弃后再切换筛选');
           return;
@@ -450,17 +572,17 @@ export function useWorkbenchNavigation({
         const ok = await saveDraftNow(true, true);
         if (!ok || seq !== navSeqRef.current) return;
       }
-      let targetId: number | null;
+      let targetItem: DatasetItem | null;
       try {
-        targetId = await fetchDestinationId(0, 'first', nextFilter);
+        targetItem = await fetchDestinationItem(0, 'first', nextFilter);
       } catch (err) {
         if (!isMounted() || seq !== navSeqRef.current) return;
         notify(err instanceof Error && err.message ? err.message : '加载图片列表失败');
         return;
       }
       if (!isMounted() || seq !== navSeqRef.current) return;
-      if (targetId !== null) {
-        await claimAndActivate(targetId, seq, 0, nextFilter);
+      if (targetItem !== null) {
+        await claimAndActivate(targetItem.id, seq, 0, nextFilter, targetItem);
         return;
       }
       releaseLeaseForSwitch(null, activeItem?.id ?? null);
@@ -475,10 +597,10 @@ export function useWorkbenchNavigation({
       autoSave,
       claimAndActivate,
       clearRetainedSnapshot,
-      fetchDestinationId,
+      draftLockedByOther,
+      fetchDestinationItem,
       isDirty,
       isMounted,
-      lockedByOther,
       notify,
       releaseLeaseForSwitch,
       saveDraftNow,
@@ -495,7 +617,7 @@ export function useWorkbenchNavigation({
     async (nextOffset: number, select: 'first' | 'last') => {
       if (nextOffset === pageOffset || nextOffset < 0) return;
       const seq = ++navSeqRef.current;
-      if (isDirty && activeItem && !lockedByOther) {
+      if (isDirty && activeItem && !draftLockedByOther) {
         if (!autoSave) {
           notify('当前有未保存修改，请先保存或放弃后再翻页');
           return;
@@ -503,31 +625,31 @@ export function useWorkbenchNavigation({
         const ok = await saveDraftNow(true, true);
         if (!ok || seq !== navSeqRef.current) return;
       }
-      let targetId: number | null;
+      let targetItem: DatasetItem | null;
       try {
-        targetId = await fetchDestinationId(nextOffset, select);
+        targetItem = await fetchDestinationItem(nextOffset, select);
       } catch (err) {
         if (!isMounted() || seq !== navSeqRef.current) return;
         notify(err instanceof Error && err.message ? err.message : '加载图片列表失败');
         return;
       }
       if (!isMounted() || seq !== navSeqRef.current) return;
-      if (targetId === null) {
+      if (targetItem === null) {
         notify('目标页暂无可切换的图片');
         qc.invalidateQueries({ queryKey: ['dataset-items', datasetId] });
         return;
       }
-      await claimAndActivate(targetId, seq, nextOffset);
+      await claimAndActivate(targetItem.id, seq, nextOffset, undefined, targetItem);
     },
     [
       activeItem,
       autoSave,
       claimAndActivate,
       datasetId,
-      fetchDestinationId,
+      draftLockedByOther,
+      fetchDestinationItem,
       isDirty,
       isMounted,
-      lockedByOther,
       notify,
       pageOffset,
       qc,
@@ -538,7 +660,7 @@ export function useWorkbenchNavigation({
   const claimNextAndSelect = useCallback(async () => {
     if (!datasetId) return;
     const seq = ++navSeqRef.current;
-    if (isDirty && activeItem && !lockedByOther) {
+    if (isDirty && activeItem && !draftLockedByOther) {
       if (autoSave) {
         const ok = await saveDraftNow(true, true);
         if (!ok || seq !== navSeqRef.current) return;
@@ -584,10 +706,10 @@ export function useWorkbenchNavigation({
     autoSave,
     clientSessionId,
     datasetId,
+    draftLockedByOther,
     isDirty,
     isLeaseHeldFor,
     isMounted,
-    lockedByOther,
     notify,
     qc,
     releaseLeaseForSwitch,
@@ -595,9 +717,6 @@ export function useWorkbenchNavigation({
     setPendingLocateId,
     setSelectedId,
   ]);
-
-  const hasPrevPage = pageOffset > 0;
-  const hasNextPage = pageOffset + items.length < totalMatched;
 
   const goPrev = useCallback(() => {
     if (currentIdx > 0) {
@@ -691,8 +810,10 @@ export function useWorkbenchNavigation({
         return;
       }
       if (nextRes.empty || !nextRes.item || nextId === null) {
-        clearRetainedActive();
-        notify('暂无空闲待标图片');
+        // Claim-next is prioritized, but an empty queue must not dead-end while the visible
+        // list (or next page) still has rows to review.
+        const fallback = await fallbackToCurrentList(activeItem.id, seq, '加载图片列表失败');
+        if (fallback === 'empty') notify('暂无空闲待标图片');
         return;
       }
       releaseLeaseForSwitch(nextId, activeItem.id);
@@ -710,6 +831,7 @@ export function useWorkbenchNavigation({
       'in_review',
       statusFilter === 'in_review' ? undefined : 'in_review',
       '加载审核列表失败',
+      { fallbackOnEmpty: true },
     );
   }, [
     activeItem,
@@ -721,6 +843,7 @@ export function useWorkbenchNavigation({
     clientSessionId,
     datasetId,
     draftAccess,
+    fallbackToCurrentList,
     handleSubmitError,
     isDirty,
     isLeaseHeldFor,

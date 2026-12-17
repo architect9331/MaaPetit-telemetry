@@ -153,12 +153,24 @@ export function AnnotationPanel({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <label className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text)] cursor-pointer">
+          <label
+            className={`inline-flex items-center gap-1.5 text-[13px] ${
+              lockedByOther
+                ? 'text-[var(--text-3)] cursor-not-allowed'
+                : 'text-[var(--text)] cursor-pointer'
+            }`}
+            title={lockedByOther ? '只读模式下不可修改自动保存设置' : undefined}
+          >
             <input
               type="checkbox"
-              className="accent-[var(--accent-solid)]"
+              className="accent-[var(--accent-solid)] disabled:cursor-not-allowed"
               checked={autoSave}
-              onChange={(e) => onAutoSaveChange(e.target.checked)}
+              disabled={lockedByOther}
+              title={lockedByOther ? '只读模式下不可修改自动保存设置' : undefined}
+              onChange={(e) => {
+                if (lockedByOther) return;
+                onAutoSaveChange(e.target.checked);
+              }}
             />
             <span>自动保存</span>
           </label>
@@ -215,6 +227,7 @@ export function AnnotationPanel({
                   onKeyDown={(e) => rowKeyDown(e, target, isLocked)}
                   onDoubleClick={(e) => {
                     if (actionsDisabled || e.target !== e.currentTarget) return;
+                    // Existing rows open the picker for an existing shape with edit actions enabled.
                     onOpenShapePicker(target, e.clientX, e.clientY, true);
                   }}
                   className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-[13px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ${
@@ -330,6 +343,7 @@ export function AnnotationPanel({
                   onKeyDown={(e) => rowKeyDown(e, target, isLocked)}
                   onDoubleClick={(e) => {
                     if (actionsDisabled || e.target !== e.currentTarget) return;
+                    // Existing rows open the picker for an existing shape with edit actions enabled.
                     onOpenShapePicker(target, e.clientX, e.clientY, true);
                   }}
                   className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-[13px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ${
@@ -443,7 +457,8 @@ export function AnnotationPanel({
                 onClick={() => onSelectRow(target)}
                 onKeyDown={(e) => rowKeyDown(e, target, isLocked)}
                 onDoubleClick={(e) => {
-                  if (actionsDisabled) return;
+                  if (actionsDisabled || e.target !== e.currentTarget) return;
+                  // Existing rows open the picker for an existing shape with edit actions enabled.
                   onOpenShapePicker(target, e.clientX, e.clientY, true);
                 }}
                 className={`intent-host flex items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] text-[13px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ${

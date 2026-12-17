@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, renderHook } from '@testing-library/react';
+import { cleanup, fireEvent, render, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DatasetInfo, DatasetClassSpec } from '../../../../../api/types';
 import type { WorkbenchState } from '../../session';
@@ -7,7 +7,9 @@ import { useKeyboardShortcuts } from '../useKeyboardShortcuts';
 import { AnnotationPanel } from '../../ui/AnnotationPanel';
 import type { LabelState, ShapeTarget } from '../../types';
 
-function makeShortcutState(): Parameters<typeof useKeyboardShortcuts>[0]['state'] {
+function makeShortcutState(
+  overrides: Record<string, unknown> = {},
+): Parameters<typeof useKeyboardShortcuts>[0]['state'] {
   const state = {
     pendingSwitchId: null,
     shortcutsOpen: false,
@@ -35,14 +37,25 @@ function makeShortcutState(): Parameters<typeof useKeyboardShortcuts>[0]['state'
     setZoom: vi.fn(),
     setPan: vi.fn(),
     setShowMaskOverlay: vi.fn(),
+    ...overrides,
   };
   return state as unknown as Parameters<typeof useKeyboardShortcuts>[0]['state'];
 }
 
-function setupShortcuts() {
+function setupShortcuts({
+  isSeg = true,
+  stateOverrides = {},
+  lockedByOther = false,
+  verifyBlocked = false,
+}: {
+  isSeg?: boolean;
+  stateOverrides?: Record<string, unknown>;
+  lockedByOther?: boolean;
+  verifyBlocked?: boolean;
+} = {}) {
   const verifyAndNext = vi.fn(() => Promise.resolve());
   const deleteShape = vi.fn();
-  const state = makeShortcutState();
+  const state = makeShortcutState(stateOverrides);
   const editing = {
     undo: vi.fn(),
     redo: vi.fn(),
@@ -56,8 +69,9 @@ function setupShortcuts() {
     useKeyboardShortcuts({
       state,
       classes: [],
-      isSeg: true,
-      lockedByOther: false,
+      isSeg,
+      lockedByOther,
+      verifyBlocked,
       canvasReady: true,
       editing,
       commands: {
@@ -70,12 +84,21 @@ function setupShortcuts() {
       },
     }),
   );
-  return { verifyAndNext, deleteShape };
+  return { verifyAndNext, deleteShape, state };
 }
 
 afterEach(() => {
+  cleanup();
   document.body.innerHTML = '';
 });
+
+function makeCanvas() {
+  const canvas = document.createElement('div');
+  canvas.setAttribute('role', 'application');
+  canvas.tabIndex = 0;
+  document.body.appendChild(canvas);
+  return canvas;
+}
 
 describe('region list keyboard ownership', () => {
   it('does not let Space/Delete on a role=option row trigger canvas shortcuts', () => {
@@ -156,5 +179,121 @@ describe('region list keyboard ownership', () => {
     expect(windowKeydown).not.toHaveBeenCalled();
 
     window.removeEventListener('keydown', windowKeydown);
+  });
+});
+
+describe('review action shortcuts vs annotation read-only', () => {
+  it('keeps Space review available when annotation editing is read-only in review', () => {
+    const { verifyAndNext, state } = setupShortcuts({
+      lockedByOther: true,
+      verifyBlocked: false,
+    });
+    const canvas = makeCanvas();
+
+    fireEvent.keyDown(canvas, { key: 'w', code: 'KeyW' });
+    expect(state.setTool).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(canvas, { key: ' ', code: 'Space' });
+    expect(verifyAndNext).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks Space review when the review action itself is blocked', () => {
+    const { verifyAndNext } = setupShortcuts({
+      lockedByOther: true,
+      verifyBlocked: true,
+    });
+    const canvas = makeCanvas();
+
+    fireEvent.keyDown(canvas, { key: ' ', code: 'Space' });
+    expect(verifyAndNext).not.toHaveBeenCalled();
+  });
+});
+
+describe('Seg mask and zoom shortcuts', () => {
+  it('toggles the Seg mask overlay with M on the canvas', () => {
+    const { state } = setupShortcuts();
+    const toggle = state.setShowMaskOverlay as unknown as ReturnType<typeof vi.fn>;
+    const canvas = makeCanvas();
+
+    fireEvent.keyDown(canvas, { key: 'm', code: 'KeyM' });
+
+    expect(toggle).toHaveBeenCalledTimes(1);
+    const updater = toggle.mock.calls[0][0] as (prev: boolean) => boolean;
+    expect(updater(true)).toBe(false);
+    expect(updater(false)).toBe(true);
+  });
+
+  it('ignores M outside Seg mode', () => {
+    const { state } = setupShortcuts({ isSeg: false });
+    const toggle = state.setShowMaskOverlay as unknown as ReturnType<typeof vi.fn>;
+    const canvas = makeCanvas();
+
+    fireEvent.keyDown(canvas, { key: 'm', code: 'KeyM' });
+
+    expect(toggle).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['input', () => {
+      const el = document.createElement('input');
+      document.body.appendChild(el);
+      return el;
+    }],
+    ['textarea', () => {
+      const el = document.createElement('textarea');
+      document.body.appendChild(el);
+      return el;
+    }],
+    ['contenteditable', () => {
+      const el = document.createElement('div');
+      el.setAttribute('contenteditable', 'true');
+      document.body.appendChild(el);
+      return el;
+    }],
+    ['button', () => {
+      const el = document.createElement('button');
+      document.body.appendChild(el);
+      return el;
+    }],
+  ])('does not toggle the mask with M while focused in a %s', (_name, makeTarget) => {
+    const { state } = setupShortcuts();
+    const toggle = state.setShowMaskOverlay as unknown as ReturnType<typeof vi.fn>;
+    const target = makeTarget();
+
+    fireEvent.keyDown(target, { key: 'm', code: 'KeyM' });
+
+    expect(toggle).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['shortcuts modal', { shortcutsOpen: true }],
+    ['classes modal', { classesModalOpen: true }],
+    ['history drawer', { historyOpen: true }],
+    ['conflict modal', { conflictModal: {} }],
+    ['pending switch modal', { pendingSwitchId: 2 }],
+  ])('does not toggle the mask with M while the %s is open', (_name, stateOverrides) => {
+    const { state } = setupShortcuts({ stateOverrides });
+    const toggle = state.setShowMaskOverlay as unknown as ReturnType<typeof vi.fn>;
+    const canvas = makeCanvas();
+
+    fireEvent.keyDown(canvas, { key: 'm', code: 'KeyM' });
+
+    expect(toggle).not.toHaveBeenCalled();
+  });
+
+  it('keeps the +/- zoom shortcuts within the 25%-3200% range', () => {
+    const { state } = setupShortcuts();
+    const setZoom = state.setZoom as unknown as ReturnType<typeof vi.fn>;
+    const canvas = makeCanvas();
+
+    fireEvent.keyDown(canvas, { key: '+' });
+    const zoomIn = setZoom.mock.calls[0][0] as (z: number) => number;
+    expect(zoomIn(30)).toBe(32);
+    expect(zoomIn(1)).toBe(1.2);
+
+    fireEvent.keyDown(canvas, { key: '-' });
+    const zoomOut = setZoom.mock.calls[1][0] as (z: number) => number;
+    expect(zoomOut(0.3)).toBe(0.25);
+    expect(zoomOut(1)).toBe(0.83);
   });
 });

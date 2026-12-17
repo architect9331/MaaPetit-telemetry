@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import type { QueryClient } from '@tanstack/react-query';
 import { api } from '../../../../api/client';
 import { isItemLocked, lockConflictData } from '../../../../api/errors';
@@ -6,6 +6,7 @@ import { mergeBoxes, mergeBrushMasks, mergePolygons } from '../../labelHelpers';
 import type { WorkbenchState } from '../session';
 import type { WorkbenchLease } from '../session';
 import type { DraftRuntime } from './runtime';
+import { isDraftItemActive } from './runtime';
 import { draftFromItem } from './state';
 import type { AnnotationMutations } from './useAnnotationMutations';
 
@@ -28,7 +29,11 @@ export function useConflictResolution({
   clientSessionId: string;
   qc: QueryClient;
   submitMut: AnnotationMutations['submitMut'];
-  handleSubmitError: (err: unknown, intent: 'draft' | 'review' | 'approve') => boolean;
+  handleSubmitError: (
+    err: unknown,
+    intent: 'draft' | 'review' | 'approve',
+    itemId?: number,
+  ) => boolean;
   notify: (msg: string) => void;
 }) {
   const {
@@ -55,8 +60,44 @@ export function useConflictResolution({
     editSeqRef,
     savedSeqRef,
     ackedSeqRef,
+    latestSaveRef,
+    activationEpochRef,
   } = runtime;
-  const { adoptLease, clearLease, markLockedByOther } = session;
+  const {
+    adoptLease,
+    clearLease,
+    markLockedByOther,
+    isActiveItem,
+    isCurrentItem,
+    isLeaseHeldFor,
+    isMounted,
+  } = session;
+
+  const isItemStillCurrent = useCallback(
+    (itemId: number, epoch?: number) => {
+      if (epoch !== undefined && activationEpochRef.current !== epoch) return false;
+      return isDraftItemActive(
+        { latestSaveRef, loadedItemRef, activationEpochRef },
+        { isActiveItem, isCurrentItem },
+        itemId,
+        epoch !== undefined ? { epoch } : undefined,
+      );
+    },
+    [latestSaveRef, loadedItemRef, activationEpochRef, isActiveItem, isCurrentItem],
+  );
+
+  // A conflict modal opened on a previous activation of the same item must not remain open after
+  // any activation change (including A->B and A->B->A). Capture the current epoch during render so
+  // the effect re-runs when syncRenderSnapshot bumps the ref in the parent render.
+  const renderActivationEpoch = activationEpochRef.current;
+  useEffect(() => {
+    if (
+      conflictModal?.activationEpoch !== undefined &&
+      conflictModal.activationEpoch !== renderActivationEpoch
+    ) {
+      setConflictModal(null);
+    }
+  }, [conflictModal, renderActivationEpoch, setConflictModal]);
 
   const clearRegionViewState = useCallback(() => {
     setSelectedTarget(null);
@@ -80,7 +121,10 @@ export function useConflictResolution({
 
   const adoptLatest = useCallback(() => {
     if (!conflictModal) return;
+    const modalEpoch = conflictModal.activationEpoch;
+    if (modalEpoch !== undefined && modalEpoch !== activationEpochRef.current) return;
     const srv = conflictModal.serverItem;
+    if (!isItemStillCurrent(srv.id, modalEpoch)) return;
     const nextDraft = draftFromItem(srv);
     draftRef.current = nextDraft;
     setDraft(nextDraft);
@@ -97,10 +141,12 @@ export function useConflictResolution({
     notify(`已切换为服务端最新版本 v${conflictModal.serverVersion}`);
   }, [
     ackedSeqRef,
+    activationEpochRef,
     clearRegionViewState,
     conflictModal,
     draftRef,
     editSeqRef,
+    isItemStillCurrent,
     loadedVersionRef,
     notify,
     qc,
@@ -114,18 +160,27 @@ export function useConflictResolution({
 
   const mergeAndSave = useCallback(async () => {
     if (!conflictModal) return;
+    if (
+      conflictModal.activationEpoch !== undefined &&
+      conflictModal.activationEpoch !== activationEpochRef.current
+    ) {
+      return;
+    }
     if (conflictModal.serverVersion === conflictModal.baseVersion) {
       notify('样本状态已变更，请采用最新版本后重新操作');
       return;
     }
+    const epoch = activationEpochRef.current;
     const srv = conflictModal.serverItem;
+    const targetId = srv.id;
+    if (!isItemStillCurrent(targetId, epoch)) return;
     const serverNormalized = draftFromItem(srv);
     const mergedBoxes = isSeg ? [] : mergeBoxes(srv.boxes, draft.boxes);
     const mergedPolys = isSeg ? mergePolygons(serverNormalized.polygons, draft.polygons) : [];
     const mergedBrushes = isSeg ? mergeBrushMasks(serverNormalized.brush_masks, draft.brush_masks) : [];
     try {
       await submitMut.mutateAsync({
-        itemId: srv.id,
+        itemId: targetId,
         boxes: mergedBoxes,
         polygons: mergedPolys,
         ...(isSeg ? { brushMasks: mergedBrushes } : {}),
@@ -135,6 +190,7 @@ export function useConflictResolution({
         baseVersion: conflictModal.serverVersion,
         seq: editSeqRef.current,
       });
+      if (!isItemStillCurrent(targetId, epoch)) return;
       const mergedDraft = {
         boxes: mergedBoxes,
         polygons: mergedPolys,
@@ -146,7 +202,9 @@ export function useConflictResolution({
       setConflictModal(null);
       notify('已智能合并并保存为新版本');
     } catch (err) {
-      if (!handleSubmitError(err, conflictModal.intent)) notify('合并保存失败');
+      if (!handleSubmitError(err, conflictModal.intent, targetId)) {
+        if (isItemStillCurrent(targetId, epoch)) notify('合并保存失败');
+      }
     }
   }, [
     clearRegionViewState,
@@ -157,6 +215,7 @@ export function useConflictResolution({
     draftRef,
     editSeqRef,
     handleSubmitError,
+    isItemStillCurrent,
     isSeg,
     notify,
     setConflictModal,
@@ -166,11 +225,20 @@ export function useConflictResolution({
 
   const mergeToCanvas = useCallback(async () => {
     if (!conflictModal) return;
+    if (
+      conflictModal.activationEpoch !== undefined &&
+      conflictModal.activationEpoch !== activationEpochRef.current
+    ) {
+      return;
+    }
     if (conflictModal.serverVersion === conflictModal.baseVersion) {
       notify('样本状态已变更，请采用最新版本后重新操作');
       return;
     }
+    const epoch = activationEpochRef.current;
     const srv = conflictModal.serverItem;
+    const targetId = srv.id;
+    if (!isItemStillCurrent(targetId, epoch)) return;
     const serverNormalized = draftFromItem(srv);
     const mergedBoxes = isSeg ? [] : mergeBoxes(srv.boxes, draft.boxes);
     const mergedPolys = isSeg ? mergePolygons(serverNormalized.polygons, draft.polygons) : [];
@@ -198,14 +266,23 @@ export function useConflictResolution({
     // Re-acquire our lease so the follow-up "通过" submit does not fail with item_locked because
     // the conflict left the item owned by another session.
     try {
-      const claimed = await api.claimItem({ itemId: srv.id, clientSessionId });
-      adoptLease(srv.id, claimed.item);
+      const claimed = await api.claimItem({ itemId: targetId, clientSessionId });
+      if (!isMounted() || !isItemStillCurrent(targetId, epoch)) {
+        // The user switched items (or unmounted) while claiming: release the just-granted lease
+        // instead of adopting it onto the new item.
+        if (!isMounted() || !isLeaseHeldFor(targetId)) {
+          void api.releaseItem({ itemId: targetId, clientSessionId }).catch(() => {});
+        }
+        return;
+      }
+      adoptLease(targetId, claimed.item);
       notify('已合并到画布，请检查后点击「通过」提交');
     } catch (err) {
-      clearLease();
+      if (!isMounted() || !isItemStillCurrent(targetId, epoch)) return;
+      clearLease(targetId);
       if (isItemLocked(err)) {
         const lock = lockConflictData(err);
-        if (lock) markLockedByOther(lock);
+        if (lock) markLockedByOther(lock, targetId);
         notify('已合并到画布，但编辑锁当前被占用，请先取得锁再点击「通过」');
       } else {
         notify('已合并到画布，请检查后点击「通过」提交');
@@ -213,6 +290,7 @@ export function useConflictResolution({
     }
   }, [
     ackedSeqRef,
+    activationEpochRef,
     adoptLease,
     clearLease,
     clearRegionViewState,
@@ -223,6 +301,9 @@ export function useConflictResolution({
     draft.polygons,
     draftRef,
     editSeqRef,
+    isItemStillCurrent,
+    isLeaseHeldFor,
+    isMounted,
     isSeg,
     loadedItemRef,
     loadedVersionRef,
@@ -239,25 +320,46 @@ export function useConflictResolution({
 
   const overwrite = useCallback(async () => {
     if (!conflictModal) return;
+    if (
+      conflictModal.activationEpoch !== undefined &&
+      conflictModal.activationEpoch !== activationEpochRef.current
+    ) {
+      return;
+    }
     if (conflictModal.serverVersion === conflictModal.baseVersion) {
       notify('样本状态已变更，请采用最新版本后重新操作');
       return;
     }
+    const epoch = activationEpochRef.current;
+    const targetId = conflictModal.serverItem.id;
+    if (!isItemStillCurrent(targetId, epoch)) return;
     try {
       await submitMut.mutateAsync({
-        itemId: conflictModal.serverItem.id,
+        itemId: targetId,
         asDraft: conflictModal.intent === 'draft',
         autoApprove: false,
         keepLock: conflictModal.intent === 'draft',
         forceOverwrite: true,
         seq: editSeqRef.current,
       });
+      if (!isItemStillCurrent(targetId, epoch)) return;
       setConflictModal(null);
       notify('已覆盖保存（对方版本仍保留在历史记录）');
     } catch (err) {
-      if (!handleSubmitError(err, conflictModal.intent)) notify('覆盖保存失败');
+      if (!handleSubmitError(err, conflictModal.intent, targetId)) {
+        if (isItemStillCurrent(targetId, epoch)) notify('覆盖保存失败');
+      }
     }
-  }, [conflictModal, editSeqRef, handleSubmitError, notify, setConflictModal, submitMut]);
+  }, [
+    activationEpochRef,
+    conflictModal,
+    editSeqRef,
+    handleSubmitError,
+    isItemStillCurrent,
+    notify,
+    setConflictModal,
+    submitMut,
+  ]);
 
   return {
     adoptLatest,

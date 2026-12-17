@@ -20,6 +20,29 @@ export type SubmitErrorClassification =
   | { kind: 'item_locked'; lock: ApiLockConflict }
   | { kind: 'other' };
 
+export interface ErrorItemScope {
+  itemId: number;
+  datasetId?: string;
+  clientSessionId?: string;
+  seq?: number;
+  /** Draft activation generation captured when the failing mutation started. */
+  epoch?: number;
+}
+
+const errorItemScopes = new WeakMap<object, ErrorItemScope>();
+
+/** Attach the originating item/session to an error so earlier async callbacks can ignore it later. */
+export function tagErrorScope(err: unknown, scope: ErrorItemScope): void {
+  if (err && (typeof err === 'object' || typeof err === 'function')) {
+    errorItemScopes.set(err as object, scope);
+  }
+}
+
+export function getErrorScope(err: unknown): ErrorItemScope | undefined {
+  if (!err || (typeof err !== 'object' && typeof err !== 'function')) return undefined;
+  return errorItemScopes.get(err as object);
+}
+
 export function classifySubmitError(err: unknown): SubmitErrorClassification {
   if (isStatusConflict(err) && err.data?.item) {
     return { kind: 'status_conflict', item: err.data.item as DatasetItem };

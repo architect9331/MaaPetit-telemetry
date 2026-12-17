@@ -31,6 +31,12 @@ export interface LeaseMachineState {
   retainedVerifiedId: number | null;
   lockState: LockState | null;
   reclaimInFlight: boolean;
+  /** Item id that owns the in-flight idle auto-reclaim, so stale replies cannot clear another item. */
+  reclaimItemId: number | null;
+  /** True after a transient (non-lock) heartbeat failure; editing stays read-only until re-verified. */
+  needsRevalidation: boolean;
+  /** Terminal missing/invalid lease (e.g. claim/revalidation 404): stays read-only, not reviewable. */
+  leaseInvalid: boolean;
   /** Last active item id whose activation was evaluated; distinguishes reselect from status change. */
   lastClaimItemId: number | null;
 }
@@ -53,11 +59,12 @@ export type LeaseEvent =
       lock?: LockState | null;
     }
   | { type: 'heartbeatSucceeded'; itemId: number }
-  | { type: 'reclaimStarted' }
-  | { type: 'reclaimFinished' }
+  | { type: 'reclaimStarted'; itemId?: number }
+  | { type: 'reclaimFinished'; itemId?: number }
   | { type: 'adoptLease'; itemId: number; retained?: boolean }
   | { type: 'markIntentionalRelease'; itemId: number }
   | { type: 'clearLease'; itemId?: number }
+  | { type: 'markLeaseInvalid'; itemId: number }
   | { type: 'setLeaseHeld'; itemId: number }
   | { type: 'itemLocked'; lock: LockState; itemId?: number }
   | { type: 'externalLock'; itemId: number; lock: LockState }
@@ -78,6 +85,9 @@ export function createLeaseMachineState(): LeaseMachineState {
     retainedVerifiedId: null,
     lockState: null,
     reclaimInFlight: false,
+    reclaimItemId: null,
+    needsRevalidation: false,
+    leaseInvalid: false,
     lastClaimItemId: null,
   };
 }
@@ -121,6 +131,10 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
             claimedItemId: null,
             retainedVerifiedId: null,
             lockState: null,
+            reclaimInFlight: false,
+            reclaimItemId: null,
+            needsRevalidation: false,
+            leaseInvalid: false,
             lastClaimItemId: null,
           },
           effects: [],
@@ -131,12 +145,22 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
       const base: LeaseMachineState = {
         ...state,
         buffer: { ...state.buffer, activeItem: item, backing },
+        reclaimInFlight: selectionChanged ? false : state.reclaimInFlight,
+        reclaimItemId: selectionChanged ? null : state.reclaimItemId,
+        needsRevalidation: false,
+        leaseInvalid: false,
         lastClaimItemId: itemId,
       };
 
-      // A page-backed item we already hold is trusted without another claim. Retained snapshots
-      // are never trusted here: their off-page lock fields are stale and need server verification.
-      if (backing === 'page' && state.hasLease && state.claimedItemId === itemId) {
+      const blocked = isStatusBlocked(item.status);
+      const approved = item.status === 'approved';
+
+      // A page-backed item we already hold is trusted without another claim — except approved,
+      // which is strictly view-only and must never keep/re-acquire a lease. Retained snapshots are
+      // never trusted here: their off-page lock fields are stale and need server verification.
+      // in_review keeps its page lease when held / claims on selection so the review queue lease
+      // coordinates concurrent reviewers; annotation editing stays read-only via the status guard.
+      if (backing === 'page' && state.hasLease && state.claimedItemId === itemId && !approved) {
         return {
           state: {
             ...base,
@@ -149,7 +173,6 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
       }
 
       const wasReleased = state.intentionallyReleased.has(itemId);
-      const blocked = isStatusBlocked(item.status);
 
       if (backing === 'retained') {
         // Deliberately handed off (submit / review / rollback) or awaiting review / approved:
@@ -170,6 +193,10 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
         return {
           state: {
             ...base,
+            // The off-page lock fields are stale; verification must not trust the old local lease
+            // belief (otherwise a failed verify could be mistaken for a held lease).
+            hasLease: false,
+            claimedItemId: state.claimedItemId === itemId ? null : state.claimedItemId,
             buffer: { ...base.buffer, leaseState: 'verifying' },
             intentionallyReleased: withoutReleaseMarker(state.intentionallyReleased, itemId),
             retainedVerifiedId: null,
@@ -178,8 +205,23 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
         };
       }
 
-      // Status changed to in_review/approved on the same item we just submitted: keep the release
-      // marker and stay read-only. Explicitly selecting the item again claims as before.
+      // Approved items are view-only: drop any local lease belief and never claim/re-claim.
+      if (approved) {
+        const claimedMatches = state.claimedItemId === itemId;
+        return {
+          state: {
+            ...base,
+            buffer: { ...base.buffer, leaseState: 'released' },
+            hasLease: claimedMatches ? false : state.hasLease,
+            claimedItemId: claimedMatches ? null : state.claimedItemId,
+            retainedVerifiedId: null,
+          },
+          effects: [],
+        };
+      }
+
+      // Status changed to in_review on the same item we just submitted: keep the release marker
+      // and stay in the released phase. Explicitly selecting the item again claims a review lease.
       if (wasReleased && blocked && !selectionChanged) {
         const claimedMatches = state.claimedItemId === itemId;
         return {
@@ -206,10 +248,9 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
     }
 
     case 'claimSucceeded': {
-      const retainedVerifiedId =
-        event.retained && state.buffer.activeItem?.id === event.itemId
-          ? event.itemId
-          : state.retainedVerifiedId;
+      // Ignore stale/out-of-scope claim responses: only the currently active item may mutate lease state.
+      if (state.buffer.activeItem?.id !== event.itemId) return { state, effects: [] };
+      const retainedVerifiedId = event.retained ? event.itemId : state.retainedVerifiedId;
       return {
         state: {
           ...state,
@@ -217,6 +258,8 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           claimedItemId: event.itemId,
           lockState: null,
           retainedVerifiedId,
+          needsRevalidation: false,
+          leaseInvalid: false,
           buffer: { ...state.buffer, leaseState: 'leased' },
         },
         effects: [],
@@ -224,6 +267,8 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
     }
 
     case 'claimFailed': {
+      // A delayed failure for another item must not mark/lock the active item.
+      if (state.buffer.activeItem?.id !== event.itemId) return { state, effects: [] };
       const claimedMatches = state.claimedItemId === event.itemId;
       const retainedVerifiedId =
         state.retainedVerifiedId === event.itemId ? null : state.retainedVerifiedId;
@@ -236,11 +281,16 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
             claimedItemId: claimedMatches ? null : state.claimedItemId,
             retainedVerifiedId,
             lockState,
+            needsRevalidation: false,
+            leaseInvalid: false,
             buffer: { ...state.buffer, leaseState: 'lockedByOther' },
           },
           effects: [],
         };
       }
+      // A missing item is terminal: stay read-only (`released`) instead of falling back to `idle`
+      // where the buffer would become editable again.
+      const leaseState = event.failure === 'not_found' ? 'released' : 'idle';
       return {
         state: {
           ...state,
@@ -248,14 +298,19 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           claimedItemId: claimedMatches ? null : state.claimedItemId,
           retainedVerifiedId,
           lockState: event.backing === 'retained' ? null : state.lockState,
-          buffer: { ...state.buffer, leaseState: 'idle' },
+          needsRevalidation: false,
+          leaseInvalid: event.failure === 'not_found',
+          buffer: { ...state.buffer, leaseState },
         },
         effects: [],
       };
     }
 
     case 'heartbeatFailed': {
+      // Heartbeats only apply to the active item and only while it is the claimed item.
+      if (state.buffer.activeItem?.id !== event.itemId) return { state, effects: [] };
       const claimedMatches = state.claimedItemId === event.itemId;
+      if (!claimedMatches) return { state, effects: [] };
       const retainedVerifiedId =
         state.retainedVerifiedId === event.itemId ? null : state.retainedVerifiedId;
       if (event.failure === 'locked') {
@@ -264,32 +319,42 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           state: {
             ...state,
             hasLease: false,
-            claimedItemId: claimedMatches ? null : state.claimedItemId,
+            claimedItemId: null,
             retainedVerifiedId,
             lockState,
+            needsRevalidation: false,
             buffer: { ...state.buffer, leaseState: 'lockedByOther' },
           },
           effects: [],
         };
       }
+      const transient = event.failure !== 'not_found';
       return {
         state: {
           ...state,
-          hasLease: claimedMatches ? false : state.hasLease,
-          claimedItemId: claimedMatches ? null : state.claimedItemId,
+          hasLease: false,
+          claimedItemId: null,
           retainedVerifiedId,
-          buffer: { ...state.buffer, leaseState: claimedMatches ? 'idle' : state.buffer.leaseState },
+          // Invalid lease: keep the buffer read-only (`released`) until a guarded revalidation
+          // succeeds, instead of falling back to `idle` where the canvas would stay editable.
+          needsRevalidation: transient,
+          leaseInvalid: !transient,
+          buffer: { ...state.buffer, leaseState: 'released' },
         },
         effects: [],
       };
     }
 
     case 'heartbeatSucceeded': {
-      if (state.claimedItemId !== event.itemId) return { state, effects: [] };
+      if (state.buffer.activeItem?.id !== event.itemId || state.claimedItemId !== event.itemId) {
+        return { state, effects: [] };
+      }
       return {
         state: {
           ...state,
           hasLease: true,
+          needsRevalidation: false,
+          leaseInvalid: false,
           buffer: { ...state.buffer, leaseState: 'leased' },
         },
         effects: [],
@@ -297,12 +362,23 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
     }
 
     case 'reclaimStarted':
-      if (state.reclaimInFlight) return { state, effects: [] };
-      return { state: { ...state, reclaimInFlight: true }, effects: [] };
+      if (state.reclaimInFlight && event.itemId !== undefined && state.reclaimItemId === event.itemId) {
+        return { state, effects: [] };
+      }
+      if (state.reclaimInFlight && event.itemId === undefined && state.reclaimItemId === null) {
+        return { state, effects: [] };
+      }
+      return {
+        state: { ...state, reclaimInFlight: true, reclaimItemId: event.itemId ?? null },
+        effects: [],
+      };
 
     case 'reclaimFinished':
       if (!state.reclaimInFlight) return { state, effects: [] };
-      return { state: { ...state, reclaimInFlight: false }, effects: [] };
+      if (event.itemId !== undefined && state.reclaimItemId !== event.itemId) {
+        return { state, effects: [] };
+      }
+      return { state: { ...state, reclaimInFlight: false, reclaimItemId: null }, effects: [] };
 
     case 'adoptLease': {
       const retainedVerifiedId =
@@ -317,20 +393,26 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           intentionallyReleased: withoutReleaseMarker(state.intentionallyReleased, event.itemId),
           lockState: null,
           retainedVerifiedId,
+          needsRevalidation: false,
+          leaseInvalid: false,
           buffer: { ...state.buffer, leaseState: 'leased' },
         },
         effects: [],
       };
     }
 
-    case 'markIntentionalRelease':
+    case 'markIntentionalRelease': {
+      const matchesActive = state.buffer.activeItem?.id === event.itemId;
       return {
         state: {
           ...state,
           intentionallyReleased: withReleaseMarker(state.intentionallyReleased, event.itemId),
+          needsRevalidation: matchesActive ? false : state.needsRevalidation,
+          leaseInvalid: matchesActive ? false : state.leaseInvalid,
         },
         effects: [],
       };
+    }
 
     case 'clearLease': {
       const matches = event.itemId === undefined || state.claimedItemId === event.itemId;
@@ -351,18 +433,49 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           hasLease: matches ? false : state.hasLease,
           claimedItemId: matches ? null : state.claimedItemId,
           retainedVerifiedId,
+          needsRevalidation: matches ? false : state.needsRevalidation,
+          leaseInvalid: matches ? false : state.leaseInvalid,
           buffer: { ...state.buffer, leaseState },
         },
         effects: [],
       };
     }
 
+    case 'markLeaseInvalid': {
+      if (state.buffer.activeItem?.id !== event.itemId) return { state, effects: [] };
+      const claimedMatches = state.claimedItemId === event.itemId;
+      return {
+        state: {
+          ...state,
+          hasLease: false,
+          claimedItemId: claimedMatches ? null : state.claimedItemId,
+          retainedVerifiedId:
+            state.retainedVerifiedId === event.itemId ? null : state.retainedVerifiedId,
+          lockState: null,
+          needsRevalidation: false,
+          leaseInvalid: true,
+          buffer: { ...state.buffer, leaseState: 'released' },
+        },
+        effects: [],
+      };
+    }
+
     case 'setLeaseHeld':
+      // Only the active buffer may be granted a lease. A late response for a previous item must
+      // never turn the currently active item into leased.
+      if (state.buffer.activeItem?.id !== event.itemId) return { state, effects: [] };
+      // A guarded revalidation/terminal missing lease must not be bypassed by an ordinary save
+      // response calling markLeaseHeld.
+      if (state.needsRevalidation || state.leaseInvalid) {
+        return { state, effects: [] };
+      }
       return {
         state: {
           ...state,
           hasLease: true,
           claimedItemId: event.itemId,
+          needsRevalidation: false,
+          leaseInvalid: false,
           buffer: { ...state.buffer, leaseState: 'leased' },
         },
         effects: [],
@@ -376,6 +489,8 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           hasLease: false,
           claimedItemId: matches ? null : state.claimedItemId,
           lockState: event.lock,
+          needsRevalidation: false,
+          leaseInvalid: false,
           buffer: { ...state.buffer, leaseState: 'lockedByOther' },
         },
         effects: [],
@@ -389,6 +504,7 @@ export function reduceLease(state: LeaseMachineState, event: LeaseEvent): LeaseT
           hasLease: false,
           claimedItemId: null,
           lockState: sameLock(state.lockState, event.lock) ? state.lockState : event.lock,
+          needsRevalidation: false,
           buffer: { ...state.buffer, leaseState: 'lockedByOther' },
         },
         effects: [],

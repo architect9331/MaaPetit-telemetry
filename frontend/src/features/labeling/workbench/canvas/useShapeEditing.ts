@@ -1,5 +1,6 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import type { RefObject } from 'react';
+import type { YoloBox } from '../../../../api/types';
 import { deletePolygonVertexAt, insertPolygonVertexAt } from '../../labelHelpers';
 import {
   cloneLabelState,
@@ -17,6 +18,102 @@ import type { WorkbenchState } from '../session';
 import type { LabelState, ShapeTarget } from '../types';
 import { removeBrushBitmapEntryByBrushId } from './brushBitmapCache';
 import { computeTransform } from './geometry';
+
+/** Index correspondence between adjacent box arrays; -1 marks deleted/appended slots. */
+interface BoxIndexTransition {
+  prevToNext: number[];
+  nextToPrev: number[];
+}
+
+function sameBoxContent(a: YoloBox, b: YoloBox): boolean {
+  return (
+    a.cls === b.cls &&
+    a.cx === b.cx &&
+    a.cy === b.cy &&
+    a.w === b.w &&
+    a.h === b.h &&
+    a.conf === b.conf
+  );
+}
+
+/**
+ * Derive how box slots were reindexed between two draft states. Boxes are index-keyed in view
+ * state, so structural transitions (delete, draw/duplicate append, undo/redo) need this map to
+ * keep hidden/locked keys attached to the same box without storing view state in history.
+ */
+function computeBoxIndexTransition(
+  prevBoxes: readonly YoloBox[],
+  nextBoxes: readonly YoloBox[],
+  deletedIdx?: number,
+): BoxIndexTransition {
+  const prevToNext = new Array<number>(prevBoxes.length).fill(-1);
+  const nextToPrev = new Array<number>(nextBoxes.length).fill(-1);
+  if (
+    deletedIdx !== undefined &&
+    Number.isInteger(deletedIdx) &&
+    deletedIdx >= 0 &&
+    deletedIdx < prevBoxes.length &&
+    nextBoxes.length === prevBoxes.length - 1
+  ) {
+    for (let i = 0; i < prevBoxes.length; i++) {
+      const j = i < deletedIdx ? i : i === deletedIdx ? -1 : i - 1;
+      prevToNext[i] = j;
+      if (j >= 0) nextToPrev[j] = i;
+    }
+    return { prevToNext, nextToPrev };
+  }
+  if (prevBoxes.length === nextBoxes.length) {
+    for (let i = 0; i < prevBoxes.length; i++) {
+      prevToNext[i] = i;
+      nextToPrev[i] = i;
+    }
+    return { prevToNext, nextToPrev };
+  }
+  // Order-preserving content match covers appends/removals and older history snapshots that were
+  // created without a recorded transition (e.g. externally seeded state in tests).
+  let nextCursor = 0;
+  for (let i = 0; i < prevBoxes.length; i++) {
+    for (let j = nextCursor; j < nextBoxes.length; j++) {
+      if (sameBoxContent(prevBoxes[i], nextBoxes[j])) {
+        prevToNext[i] = j;
+        nextToPrev[j] = i;
+        nextCursor = j + 1;
+        break;
+      }
+    }
+  }
+  return { prevToNext, nextToPrev };
+}
+
+function remapBoxViewKeys(keys: ReadonlySet<string>, indexMap: readonly number[]): Set<string> {
+  let changed = false;
+  const next = new Set<string>();
+  for (const key of keys) {
+    if (!key.startsWith('box:')) {
+      next.add(key);
+      continue;
+    }
+    const idx = Number(key.slice(4));
+    if (!Number.isInteger(idx) || idx < 0 || idx >= indexMap.length) {
+      changed = true;
+      continue;
+    }
+    const mapped = indexMap[idx];
+    if (mapped < 0) {
+      changed = true;
+      continue;
+    }
+    if (mapped !== idx) changed = true;
+    next.add(`box:${mapped}`);
+  }
+  return changed ? next : (keys as Set<string>);
+}
+
+function draftHasTarget(draft: LabelState, target: ShapeTarget): boolean {
+  if (target.kind === 'box') return target.idx >= 0 && target.idx < draft.boxes.length;
+  if (target.kind === 'polygon') return draft.polygons.some((p) => p.id === target.id);
+  return draft.brush_masks.some((b) => b.id === target.id);
+}
 
 export function useShapeEditing({
   state,
@@ -62,24 +159,47 @@ export function useShapeEditing({
     pan,
   } = state;
 
+  // Structural box-slot transitions live alongside (not inside) snapshot history: snapshot
+  // objects are WeakMap keys, so external undo/redo resets simply drop unreachable entries.
+  const undoBoxTransitions = useRef(new WeakMap<LabelState, BoxIndexTransition>()).current;
+  const redoBoxTransitions = useRef(new WeakMap<LabelState, BoxIndexTransition>()).current;
+
   const commitDraft = useCallback(
-    (next: LabelState, prevOverride?: LabelState) => {
+    (next: LabelState, prevOverride?: LabelState, deletedBoxIdx?: number) => {
+      // Read-only/lease loss or an unloaded image can race an async handler (button click,
+      // keyboard shortcut, pointerup); never commit a new edit in that state.
+      if (lockedByOther || !canvasReady) return;
       // Read the latest draft from a ref (not the render closure) so a fast pointerup never
       // commits a stale draft and snaps the last drag movement back.
       const base = prevOverride ?? draftAccess.read();
-      setUndoStack((u) => [...u.slice(-29), cloneLabelState(base)]);
+      const snapshot = cloneLabelState(base);
+      undoBoxTransitions.set(
+        snapshot,
+        computeBoxIndexTransition(base.boxes, next.boxes, deletedBoxIdx),
+      );
+      setUndoStack((u) => [...u.slice(-29), snapshot]);
       setRedoStack([]);
       draftAccess.write(next);
       setDraft(next);
       draftAccess.bumpEditSeq();
       setIsDirty(true);
     },
-    [draftAccess, setDraft, setRedoStack, setIsDirty, setUndoStack],
+    [
+      canvasReady,
+      draftAccess,
+      lockedByOther,
+      setDraft,
+      setRedoStack,
+      setIsDirty,
+      setUndoStack,
+      undoBoxTransitions,
+    ],
   );
 
   /**
    * Undo/redo intentionally clears only selection/hover/picker. Hidden/locked keys are view state
-   * keyed by stable region ids and are deliberately not part of snapshot history.
+   * keyed by stable region ids and are deliberately not part of snapshot history; only the
+   * index-keyed box slots are remapped structurally so view state stays attached to the same box.
    */
   const resetTransientSelection = useCallback(() => {
     setSelectedTarget(null);
@@ -100,43 +220,65 @@ export function useShapeEditing({
   const undo = useCallback(() => {
     if (undoStack.length === 0) return;
     const prev = undoStack[undoStack.length - 1];
+    const current = draftAccess.read();
+    const transition =
+      undoBoxTransitions.get(prev) ?? computeBoxIndexTransition(prev.boxes, current.boxes);
+    const currentSnapshot = cloneLabelState(current);
+    redoBoxTransitions.set(currentSnapshot, transition);
     setUndoStack((u) => u.slice(0, -1));
-    setRedoStack((r) => [...r, cloneLabelState(draft)]);
+    setRedoStack((r) => [...r, currentSnapshot]);
+    const map = transition.nextToPrev;
+    setHiddenKeys((keys) => remapBoxViewKeys(keys, map));
+    setLockedKeys((keys) => remapBoxViewKeys(keys, map));
     draftAccess.write(prev);
     setDraft(prev);
     resetTransientSelection();
     draftAccess.bumpEditSeq();
     setIsDirty(true);
   }, [
-    draft,
     draftAccess,
+    redoBoxTransitions,
     resetTransientSelection,
     setDraft,
+    setHiddenKeys,
+    setLockedKeys,
     setRedoStack,
     setIsDirty,
     setUndoStack,
+    undoBoxTransitions,
     undoStack,
   ]);
 
   const redo = useCallback(() => {
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
+    const current = draftAccess.read();
+    const transition =
+      redoBoxTransitions.get(next) ?? computeBoxIndexTransition(current.boxes, next.boxes);
+    const prevSnapshot = cloneLabelState(current);
+    undoBoxTransitions.set(prevSnapshot, transition);
     setRedoStack((r) => r.slice(0, -1));
-    setUndoStack((u) => [...u, cloneLabelState(draft)]);
+    setUndoStack((u) => [...u, prevSnapshot]);
+    const map = transition.prevToNext;
+    setHiddenKeys((keys) => remapBoxViewKeys(keys, map));
+    setLockedKeys((keys) => remapBoxViewKeys(keys, map));
     draftAccess.write(next);
     setDraft(next);
     resetTransientSelection();
     draftAccess.bumpEditSeq();
     setIsDirty(true);
   }, [
-    draft,
     draftAccess,
+    redoBoxTransitions,
     redoStack,
     resetTransientSelection,
     setDraft,
+    setHiddenKeys,
+    setLockedKeys,
     setRedoStack,
     setIsDirty,
     setUndoStack,
+    undoBoxTransitions,
   ]);
 
   const getLocalAndTransform = useCallback(
@@ -190,6 +332,7 @@ export function useShapeEditing({
 
   const finalizeNewBox = useCallback(
     (p1: [number, number], p2: [number, number]) => {
+      if (lockedByOther || !canvasReady) return;
       const w = Math.abs(p2[0] - p1[0]);
       const h = Math.abs(p2[1] - p1[1]);
       if (w < 0.008 || h < 0.008) return;
@@ -205,11 +348,27 @@ export function useShapeEditing({
         openPickerNearNorm(target, cx + w / 2, cy - h / 2, true);
       }
     },
-    [commitDraft, defaultClass, draftAccess, openPickerNearNorm, setSelectedTarget, useDefaultLabel],
+    [
+      canvasReady,
+      commitDraft,
+      defaultClass,
+      draftAccess,
+      lockedByOther,
+      openPickerNearNorm,
+      setSelectedTarget,
+      useDefaultLabel,
+    ],
   );
 
   const finishPolygon = useCallback(
     (pts?: Array<[number, number]>) => {
+      // A button click / shortcut / double-click can race lease loss or image readiness after the
+      // last vertex was placed. Drop the pending outline without committing, selecting or opening
+      // a picker so read-only mode never leaves a ghost polygon or dangling picker.
+      if (lockedByOther || !canvasReady) {
+        setDrawingPoly([]);
+        return;
+      }
       // A double-click to close adds the click position twice; drop the duplicate vertex so the
       // polygon does not carry a zero-length edge (which breaks mask rasterization and IoU).
       const raw = pts ?? drawingPoly;
@@ -238,7 +397,18 @@ export function useShapeEditing({
         openPickerNearNorm(target, polyPts[0][0], polyPts[0][1], true);
       }
     },
-    [commitDraft, defaultClass, draftAccess, drawingPoly, openPickerNearNorm, setDrawingPoly, setSelectedTarget, useDefaultLabel],
+    [
+      canvasReady,
+      commitDraft,
+      defaultClass,
+      draftAccess,
+      drawingPoly,
+      lockedByOther,
+      openPickerNearNorm,
+      setDrawingPoly,
+      setSelectedTarget,
+      useDefaultLabel,
+    ],
   );
 
   const deleteShape = useCallback(
@@ -247,7 +417,7 @@ export function useShapeEditing({
       const current = draftAccess.read();
       const next = removeTargetFromDraft(current, target);
       if (!next) return;
-      commitDraft(next);
+      commitDraft(next, undefined, target.kind === 'box' ? target.idx : undefined);
       const key = shapeTargetKey(target);
       if (target.kind === 'box') {
         // Boxes stay index-keyed, so visibility/lock keys after the deleted index must shift.
@@ -363,9 +533,15 @@ export function useShapeEditing({
           brush_masks: current.brush_masks.map((b) => (b.id === target.id ? { ...b, cls: clsId } : b)),
         };
       }
-      if (replacePrev && labelPicker?.isNew) {
+      const lastUndo = undoStack.length > 0 ? undoStack[undoStack.length - 1] : null;
+      const isFreshlyCreatedTarget =
+        lastUndo !== null &&
+        !draftHasTarget(lastUndo, target) &&
+        draftHasTarget(current, target);
+      if (replacePrev && labelPicker?.isNew && isFreshlyCreatedTarget) {
         // Newly drawn shape already pushed one undo entry when committed; class assignment at
-        // picker-confirm time must not add a second undo step for the same shape.
+        // picker-confirm time must not add a second undo step for the same shape. Existing shapes
+        // must still go through commitDraft so reclassifying them forms a real undo step.
         draftAccess.write(next);
         setDraft(next);
         draftAccess.bumpEditSeq();
@@ -385,6 +561,7 @@ export function useShapeEditing({
       setDraft,
       setIsDirty,
       setLabelPicker,
+      undoStack,
     ],
   );
 
@@ -450,40 +627,46 @@ export function useShapeEditing({
     if (!labelPicker) return;
     const target = labelPicker.target;
     if (labelPicker.isNew) {
-      // Revert the newly drawn shape cleanly without leaving a ghost entry in undoStack.
-      if (undoStack.length > 0) {
-        const prev = undoStack[undoStack.length - 1];
-        setUndoStack((u) => u.slice(0, -1));
-        draftAccess.write(prev);
-        draftAccess.bumpEditSeq();
-        setDraft(prev);
-        // If any earlier undo entry remains, that earlier edit may still be unsaved; keep the
-        // draft dirty. The single-entry case restores the state from before the new shape.
-        setIsDirty(undoStack.length > 1);
-      } else {
-        const current = draftAccess.read();
-        const next = removeTargetFromDraft(current, target);
-        if (next) {
-          draftAccess.write(next);
-          draftAccess.bumpEditSeq();
-          setDraft(next);
-          // Removing a shape outside the undo stack always changes the draft relative to the
-          // last synced snapshot.
-          setIsDirty(true);
+      const current = draftAccess.read();
+      if (draftHasTarget(current, target)) {
+        if (undoStack.length > 0) {
+          const prev = undoStack[undoStack.length - 1];
+          if (!draftHasTarget(prev, target)) {
+            // Genuine newly drawn shape: revert it cleanly without leaving a ghost undo entry.
+            const transition =
+              undoBoxTransitions.get(prev) ??
+              computeBoxIndexTransition(prev.boxes, current.boxes);
+            setHiddenKeys((keys) => remapBoxViewKeys(keys, transition.nextToPrev));
+            setLockedKeys((keys) => remapBoxViewKeys(keys, transition.nextToPrev));
+            setUndoStack((u) => u.slice(0, -1));
+            draftAccess.write(prev);
+            draftAccess.bumpEditSeq();
+            setDraft(prev);
+            // If any earlier undo entry remains, that earlier edit may still be unsaved; keep the
+            // draft dirty. The single-entry case restores the state from before the new shape.
+            setIsDirty(undoStack.length > 1);
+            if (target.kind === 'brush') removeBrushBitmapEntryByBrushId(target.id);
+            setSelectedTarget(null);
+          }
+          // Target already existed in the last snapshot: an existing shape was flagged
+          // isNew by mistake. Only close the picker without touching draft/undo history.
         }
+        // Without an undo snapshot there is no proof the target was newly drawn; closing the
+        // picker is the only safe action (deleting here would destroy an existing shape).
       }
-      if (target.kind === 'brush') removeBrushBitmapEntryByBrushId(target.id);
-      setSelectedTarget(null);
     }
     setLabelPicker(null);
   }, [
     draftAccess,
     labelPicker,
     setDraft,
+    setHiddenKeys,
     setIsDirty,
     setLabelPicker,
+    setLockedKeys,
     setSelectedTarget,
     setUndoStack,
+    undoBoxTransitions,
     undoStack,
   ]);
 

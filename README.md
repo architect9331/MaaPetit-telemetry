@@ -241,7 +241,23 @@ TEST_DATABASE_URL='postgresql+asyncpg://maapetit:<password>@127.0.0.1:5432/maape
 
 当前迁移链最新为 `0008_annotation_brush_masks`（为 `annotations` 新增 `brush_masks` 列，默认空数组，兼容旧标注）；本地与 PostgreSQL 环境均通过 `alembic upgrade head` 升级。
 
-CI（`.github/workflows/ci.yml`）包含三个任务：SQLite 下的迁移 SQL 校验、在线 `upgrade / downgrade / upgrade` 与测试（含 Python 语法检查），PostgreSQL 16 下的 `upgrade / downgrade / upgrade` 与测试，以及前端 Vitest 测试、类型检查与构建。
+CI（`.github/workflows/ci.yml`）包含四个任务：SQLite 下的迁移 SQL 校验、在线 `upgrade / downgrade / upgrade` 与测试（含 Python 语法检查），PostgreSQL 16 下的 `upgrade / downgrade / upgrade` 与测试，前端 Vitest 测试、类型检查与构建，以及 deslop-please 架构债务检查。
+
+### 架构债务检查（deslop-please）
+
+项目使用 [deslop-please](https://github.com/deterministic-machines/deslop-please) `v0.3.0`（`x86_64-unknown-linux-musl` 发布包，tarball sha256 `e14473cc75c707dbfb277cecebc336ba88de27412dfc534da69b24513ac98676`）检查模块循环依赖、浅模块、过宽目录与测试中的真实时钟等既有债务。本地安装后分别在子目录运行：
+
+```bash
+# 后端
+cd backend
+deslop-please --lang python --allow .deslop-please.allow
+
+# 前端
+cd ../frontend
+deslop-please --lang typescript --allow .deslop-please.allow
+```
+
+`backend/.deslop-please.allow` 与 `frontend/.deslop-please.allow` 仅抑制已登记的存量债务；未列出的新诊断会让检查失败。确需登记既有债务时才运行 `deslop-please --lang <python|typescript> --update-allow .deslop-please.allow`，并在评审中核对新增条目。
 
 ## 运维脚本
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from pathlib import Path
 import random
 from typing import Any
 
@@ -20,7 +21,7 @@ from app.services.dataset_common import (
     _still_referenced,
     _unlink_paths,
 )
-from app.services.dataset.leases import _check_lock_conflict
+from app.services.dataset.locking import _check_lock_conflict
 
 
 VALID_SPLITS: tuple[str, ...] = ("train", "val", "test", "val_corners")

@@ -1,5 +1,7 @@
 import type { DatasetItem } from '../../../../api/types';
 import type { ItemLeaseState } from '../types';
+import { isStatusBlocked } from './leaseMachine';
+import type { LeasePhase } from './leaseMachine';
 
 /** Shared lock-lease classification for item rows, badges and the active item. */
 export function getItemLeaseState(
@@ -25,3 +27,78 @@ export const EMPTY_LEASE_STATE: ItemLeaseState = {
   otherUser: false,
   otherTab: false,
 };
+
+/** Why annotation editing is disabled. Review-only/presentation logic reads these reasons too. */
+export type AnnotationReadOnlyReason = 'lockedByOther' | 'status' | 'retained' | 'released';
+
+export interface AnnotationReadOnlyInfo {
+  readOnly: boolean;
+  statusBlocked: boolean;
+  reasons: AnnotationReadOnlyReason[];
+}
+
+/**
+ * Single source of truth for annotation editability. A locked/other-tab item, a retained snapshot
+ * whose lease is unverified, a released lease (including heartbeat invalidation) and an in_review /
+ * approved status all force the annotation surface read-only. Review actions are intentionally not
+ * derived from this helper: an in_review item is annotation-read-only while still reviewable.
+ */
+export interface ReviewReadinessInfo {
+  canReview: boolean;
+  blocked: boolean;
+}
+
+/**
+ * Single source of truth for review-action availability. An in_review item is reviewable only
+ * with a ready canvas, no other-lock, a trusted lease (held or safely released handoff), no
+ * unverified retained snapshot and no pending revalidation. Annotation editability is separate.
+ */
+export function getReviewReadiness({
+  status,
+  canvasReady,
+  lockedByOther,
+  retainedReadOnly,
+  leaseState,
+  needsRevalidation,
+  leaseInvalid = false,
+}: {
+  status: string | undefined;
+  canvasReady: boolean;
+  lockedByOther: boolean;
+  retainedReadOnly: boolean;
+  leaseState: LeasePhase;
+  needsRevalidation: boolean;
+  leaseInvalid?: boolean;
+}): ReviewReadinessInfo {
+  const isInReview = status === 'in_review';
+  const leaseReady = leaseState === 'leased' || leaseState === 'released';
+  const blocked =
+    lockedByOther ||
+    retainedReadOnly ||
+    leaseState === 'claiming' ||
+    leaseState === 'verifying' ||
+    !leaseReady ||
+    needsRevalidation ||
+    leaseInvalid;
+  return { canReview: isInReview && canvasReady && !blocked, blocked };
+}
+
+export function getAnnotationReadOnlyInfo({
+  status,
+  lockedByOther,
+  retainedReadOnly,
+  leaseState,
+}: {
+  status: string | undefined;
+  lockedByOther: boolean;
+  retainedReadOnly: boolean;
+  leaseState: LeasePhase;
+}): AnnotationReadOnlyInfo {
+  const statusBlocked = isStatusBlocked(status);
+  const reasons: AnnotationReadOnlyReason[] = [];
+  if (lockedByOther) reasons.push('lockedByOther');
+  if (statusBlocked) reasons.push('status');
+  if (retainedReadOnly) reasons.push('retained');
+  if (leaseState === 'released') reasons.push('released');
+  return { readOnly: reasons.length > 0, statusBlocked, reasons };
+}

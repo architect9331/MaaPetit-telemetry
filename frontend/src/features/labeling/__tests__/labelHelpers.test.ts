@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { BrushMask, DatasetClassSpec, SegPolygon } from '../../../api/types';
+import type { BrushMask, DatasetClassSpec, SegPolygon, YoloBox } from '../../../api/types';
 import {
   MIN_POLYGON_VERTEX_DISTANCE,
   brushMaskFingerprint,
@@ -9,6 +9,7 @@ import {
   hitTestPolygonEdge,
   hitTestPolyVertex,
   insertPolygonVertexAt,
+  mergeBoxes,
   mergeBrushMasks,
   mergePolygons,
   projectPointToSegment,
@@ -162,6 +163,21 @@ describe('class colors', () => {
   });
 });
 
+describe('box conflict merge', () => {
+  it('keeps server boxes and appends only non-duplicate local boxes', () => {
+    const server: YoloBox[] = [{ cls: 0, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }];
+    const localSame: YoloBox = { cls: 0, cx: 0.502, cy: 0.502, w: 0.2, h: 0.2 };
+    const localOtherCls: YoloBox = { cls: 1, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 };
+    const localNew: YoloBox = { cls: 0, cx: 0.8, cy: 0.8, w: 0.1, h: 0.1 };
+
+    const merged = mergeBoxes(server, [localSame, localOtherCls, localNew]);
+    expect(merged).toEqual([server[0], localOtherCls, localNew]);
+    expect(merged[0]).not.toBe(server[0]);
+    expect(server[0].cx).toBe(0.5);
+    expect(localNew).toEqual({ cls: 0, cx: 0.8, cy: 0.8, w: 0.1, h: 0.1 });
+  });
+});
+
 describe('brush mask merge and fingerprint', () => {
   it('fingerprints class, dimensions and RLE payload', () => {
     const a = brush('a', 1, 'AAID');
@@ -175,29 +191,58 @@ describe('brush mask merge and fingerprint', () => {
     expect(brushMaskFingerprint(a)).not.toBe(brushMaskFingerprint(otherSize));
   });
 
-  it('dedupes by id first, then geometry, and appends local-only brushes', () => {
+  it('lets local edits override same-id brushes, dedupes identical ones and geometry, and appends local-only brushes', () => {
     const serverA = brush('b1', 0, 'AAID');
     const serverB = brush('b2', 0, 'AAIE');
-    const localSameId = brush('b1', 0, 'AAIF');
+    const localSameIdEdited = brush('b1', 0, 'AAIF');
     const localSameGeometry = brush('b3', 0, 'AAIE');
     const localOnly = brush('b4', 1, 'AAIA');
 
-    const merged = mergeBrushMasks([serverA, serverB], [localSameId, localSameGeometry, localOnly]);
+    const merged = mergeBrushMasks(
+      [serverA, serverB],
+      [localSameIdEdited, localSameGeometry, localOnly],
+    );
     expect(merged.map((b) => b.id)).toEqual(['b1', 'b2', 'b4']);
-    expect(merged[0]).toEqual(serverA);
+    expect(merged[0]).toEqual(localSameIdEdited);
+    expect(merged[0]).not.toBe(localSameIdEdited);
+    expect(merged[0].mask).not.toBe(localSameIdEdited.mask);
+    expect(merged[0].mask.data).toBe('AAIF');
+    expect(merged[1]).toEqual(serverB);
     expect(merged[2]).toEqual(localOnly);
-    // Result and mask wrappers are clones, while immutable RLE strings are shared.
-    expect(merged[0]).not.toBe(serverA);
-    expect(merged[0].mask).not.toBe(serverA.mask);
-    expect(merged[0].mask.data).toBe(serverA.mask.data);
     expect(merged[2]).not.toBe(localOnly);
     expect(localOnly.mask.data).toBe('AAIA');
+    // Inputs are never mutated.
+    expect(serverA.mask.data).toBe('AAID');
+  });
+
+  it('dedupes same-id brushes with identical content without dropping server-only additions', () => {
+    const serverA = brush('b1', 0, 'AAID');
+    const serverNew = brush('b2', 1, 'AAIE');
+    const localSame = brush('b1', 0, 'AAID');
+    const localNew = brush('b3', 1, 'AAIF');
+
+    const merged = mergeBrushMasks([serverA, serverNew], [localSame, localNew]);
+    expect(merged.map((b) => b.id)).toEqual(['b1', 'b2', 'b3']);
+    expect(merged[0]).toEqual(serverA);
+    expect(merged[0]).not.toBe(serverA);
+    expect(merged[0].mask).not.toBe(serverA.mask);
+    expect(merged[1]).toEqual(serverNew);
+    expect(merged[2]).toEqual(localNew);
   });
 });
 
 describe('polygon conflict merge', () => {
-  it('dedupes by stable id and geometry while preserving server polygons and ids', () => {
+  it('keeps local edits on same-id polygons, dedupes geometry, and preserves server-only regions', () => {
     const serverA = triangle();
+    const serverNew = triangle({
+      id: 'poly_server_new',
+      cls: 3,
+      points: [
+        [0.05, 0.05],
+        [0.15, 0.05],
+        [0.1, 0.15],
+      ],
+    });
     const serverNoId = triangle({
       id: undefined,
       cls: 1,
@@ -207,7 +252,7 @@ describe('polygon conflict merge', () => {
         [0.2, 0.3],
       ],
     });
-    const localSameId = triangle({
+    const localSameIdEdited = triangle({
       points: [
         [0.4, 0.4],
         [0.6, 0.4],
@@ -233,14 +278,44 @@ describe('polygon conflict merge', () => {
     });
 
     const merged = mergePolygons(
-      [serverA, serverNoId],
-      [localSameId, localSameGeometryNoId, localOnly],
+      [serverA, serverNew, serverNoId],
+      [localSameIdEdited, localSameGeometryNoId, localOnly],
     );
-    expect(merged.map((p) => p.id)).toEqual(['poly_a', undefined, 'poly_local']);
+    expect(merged.map((p) => p.id)).toEqual([
+      'poly_a',
+      'poly_server_new',
+      undefined,
+      'poly_local',
+    ]);
+    // Same-id local edit replaces the server entry in place without duplicating the id.
+    expect(merged[0]).toEqual(localSameIdEdited);
+    expect(merged[0]).not.toBe(localSameIdEdited);
+    expect(merged[0].points).not.toBe(localSameIdEdited.points);
+    expect(merged[1]).toEqual(serverNew);
+    expect(merged[3]).toEqual(localOnly);
+    expect(merged[3].points).not.toBe(localOnly.points);
+    // Inputs are never mutated.
+    expect(serverA.points[0]).toEqual([0.1, 0.1]);
+  });
+
+  it('dedupes same-id polygons with identical content while keeping server order', () => {
+    const serverA = triangle();
+    const serverNew = triangle({
+      id: 'poly_server_new',
+      cls: 1,
+      points: [
+        [0.7, 0.7],
+        [0.8, 0.7],
+        [0.75, 0.8],
+      ],
+    });
+    const localSame = triangle();
+
+    const merged = mergePolygons([serverA, serverNew], [localSame]);
+    expect(merged.map((p) => p.id)).toEqual(['poly_a', 'poly_server_new']);
     expect(merged[0]).toEqual(serverA);
-    expect(merged[2]).toEqual(localOnly);
     expect(merged[0]).not.toBe(serverA);
     expect(merged[0].points).not.toBe(serverA.points);
-    expect(merged[2].points).not.toBe(localOnly.points);
+    expect(merged[1]).toEqual(serverNew);
   });
 });

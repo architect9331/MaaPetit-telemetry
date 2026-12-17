@@ -6,6 +6,7 @@ import {
   reduceLease,
 } from '../leaseMachine';
 import type { LeaseEvent, LeaseMachineState } from '../leaseMachine';
+import { getAnnotationReadOnlyInfo, getReviewReadiness } from '../leaseUtils';
 
 function makeItem(overrides: Partial<DatasetItem> = {}): DatasetItem {
   return {
@@ -105,12 +106,18 @@ describe('leaseMachine', () => {
     expect(retained.effects).toEqual(['verifyRetained']);
     expect(retained.state.buffer.leaseState).toBe('verifying');
     expect(retained.state.retainedVerifiedId).toBeNull();
+    // The old page-held lease belief must not survive into retained verification, otherwise a
+    // failed verify would be mistaken for a still-held lease by async catch guards.
+    expect(retained.state.hasLease).toBe(false);
+    expect(retained.state.claimedItemId).toBeNull();
 
     const verified = reduceLease(retained.state, {
       type: 'claimSucceeded',
       itemId: 1,
       retained: true,
     }).state;
+    expect(verified.hasLease).toBe(true);
+    expect(verified.claimedItemId).toBe(1);
     expect(verified.retainedVerifiedId).toBe(1);
     expect(verified.buffer.leaseState).toBe('leased');
 
@@ -180,6 +187,8 @@ describe('leaseMachine', () => {
       retained: true,
     }).state;
     expect(late.retainedVerifiedId).toBeNull();
+    // The late response must not overwrite item 2's in-flight claim either.
+    expect(late).toEqual(switched.state);
   });
 
   it('takes over a 409 lock conflict via adoptLease', () => {
@@ -234,7 +243,15 @@ describe('leaseMachine', () => {
     const network = reduceLease(leased, { type: 'heartbeatFailed', itemId: 1, failure: 'network' });
     expect(network.state.hasLease).toBe(false);
     expect(network.state.claimedItemId).toBeNull();
-    expect(network.state.buffer.leaseState).toBe('idle');
+    expect(network.state.needsRevalidation).toBe(true);
+    // Transient failure invalidates the lease into a read-only phase instead of editable idle.
+    expect(network.state.buffer.leaseState).toBe('released');
+
+    const notFound = reduceLease(leased, { type: 'heartbeatFailed', itemId: 1, failure: 'not_found' });
+    expect(notFound.state.buffer.leaseState).toBe('released');
+    expect(notFound.state.needsRevalidation).toBe(false);
+    expect(notFound.state.leaseInvalid).toBe(true);
+    expect(notFound.state.hasLease).toBe(false);
 
     const locked = reduceLease(leased, {
       type: 'heartbeatFailed',
@@ -250,9 +267,133 @@ describe('leaseMachine', () => {
     expect(renewed.state.buffer.leaseState).toBe('leased');
   });
 
+  it('ignores stale heartbeat failures/successes and unclaimed lock conflicts', () => {
+    const leased = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: makeItem(), backing: 'page' },
+      { type: 'claimSucceeded', itemId: 1, retained: false },
+    ).state;
+
+    // A response for another item must not mark the active item locked or unlocked.
+    const staleLocked = reduceLease(leased, {
+      type: 'heartbeatFailed',
+      itemId: 2,
+      failure: 'locked',
+      lock: { owner: 'bob', sameUserOtherTab: false, expiresAt: 10 },
+    });
+    expect(staleLocked.state).toEqual(leased);
+
+    const staleSuccess = reduceLease(leased, { type: 'heartbeatSucceeded', itemId: 2 });
+    expect(staleSuccess.state).toEqual(leased);
+
+    // Even a matching item id must not turn into lockedByOther when it is not our claimed item.
+    const unclaimed = reduceLease(
+      reduceLease(createLeaseMachineState(), { type: 'activate', item: makeItem(), backing: 'page' }).state,
+      { type: 'clearLease', itemId: 1 },
+    ).state;
+    const lockedWhileUnclaimed = reduceLease(unclaimed, {
+      type: 'heartbeatFailed',
+      itemId: 1,
+      failure: 'locked',
+      lock: { owner: 'bob', sameUserOtherTab: false, expiresAt: 10 },
+    });
+    expect(lockedWhileUnclaimed.state).toEqual(unclaimed);
+
+    const failedWhileUnclaimed = reduceLease(unclaimed, {
+      type: 'heartbeatFailed',
+      itemId: 1,
+      failure: 'network',
+    });
+    expect(failedWhileUnclaimed.state).toEqual(unclaimed);
+  });
+
+  it('ignores stale claim failures for another item', () => {
+    const active2 = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: makeItem({ id: 2, name: 'b.png' }), backing: 'page' },
+      { type: 'claimSucceeded', itemId: 2, retained: false },
+    ).state;
+    const late = reduceLease(active2, {
+      type: 'claimFailed',
+      itemId: 1,
+      backing: 'page',
+      failure: 'locked',
+      lock: { owner: 'bob', sameUserOtherTab: false, expiresAt: 10 },
+    }).state;
+    expect(late).toEqual(active2);
+  });
+
+  it('treats approved items as view-only without claiming or keeping a lease', () => {
+    const approved = makeItem({ status: 'approved' });
+    const fresh = reduceLease(createLeaseMachineState(), {
+      type: 'activate',
+      item: approved,
+      backing: 'page',
+    });
+    expect(fresh.effects).toEqual([]);
+    expect(fresh.state.buffer.leaseState).toBe('released');
+    expect(fresh.state.hasLease).toBe(false);
+    expect(fresh.state.claimedItemId).toBeNull();
+
+    // A locally held lease is dropped when the same item becomes approved.
+    const leased = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: makeItem(), backing: 'page' },
+      { type: 'claimSucceeded', itemId: 1, retained: false },
+    ).state;
+    const approvedSame = reduceLease(leased, {
+      type: 'activate',
+      item: approved,
+      backing: 'page',
+    });
+    expect(approvedSame.effects).toEqual([]);
+    expect(approvedSame.state.buffer.leaseState).toBe('released');
+    expect(approvedSame.state.hasLease).toBe(false);
+    expect(approvedSame.state.claimedItemId).toBeNull();
+
+    // Reselecting approved after another item also never claims.
+    const other = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: makeItem({ id: 2, name: 'b.png' }), backing: 'page' },
+      { type: 'claimSucceeded', itemId: 2, retained: false },
+    ).state;
+    const reselected = reduceLease(other, {
+      type: 'activate',
+      item: approved,
+      backing: 'page',
+    });
+    expect(reselected.effects).toEqual([]);
+    expect(reselected.state.buffer.leaseState).toBe('released');
+  });
+
+  it('keeps review-queue claiming behavior for page-backed in_review items', () => {
+    const inReview = makeItem({ status: 'in_review' });
+    const activated = reduceLease(createLeaseMachineState(), {
+      type: 'activate',
+      item: inReview,
+      backing: 'page',
+    });
+    expect(activated.effects).toEqual(['claim']);
+    expect(activated.state.buffer.leaseState).toBe('claiming');
+
+    const leased = reduceLease(activated.state, {
+      type: 'claimSucceeded',
+      itemId: 1,
+      retained: false,
+    }).state;
+    const trusted = reduceLease(leased, {
+      type: 'activate',
+      item: inReview,
+      backing: 'page',
+    });
+    expect(trusted.effects).toEqual([]);
+    expect(trusted.state.buffer.leaseState).toBe('leased');
+  });
+
   it('clears stale lock state on non-409 retained verification failure only', () => {
     const locked = run(
       createLeaseMachineState(),
+      { type: 'activate', item: makeItem(), backing: 'page' },
       {
         type: 'itemLocked',
         itemId: 1,
@@ -332,4 +473,233 @@ describe('leaseMachine', () => {
     expect(isStatusBlocked('')).toBe(false);
     expect(isStatusBlocked(undefined)).toBe(false);
   });
+
+  it('derives annotation read-only with complete reasons', () => {
+    expect(
+      getAnnotationReadOnlyInfo({
+        status: 'pending',
+        lockedByOther: false,
+        retainedReadOnly: false,
+        leaseState: 'leased',
+      }),
+    ).toEqual({ readOnly: false, statusBlocked: false, reasons: [] });
+
+    expect(
+      getAnnotationReadOnlyInfo({
+        status: 'in_review',
+        lockedByOther: false,
+        retainedReadOnly: false,
+        leaseState: 'leased',
+      }),
+    ).toEqual({ readOnly: true, statusBlocked: true, reasons: ['status'] });
+
+    expect(
+      getAnnotationReadOnlyInfo({
+        status: 'pending',
+        lockedByOther: true,
+        retainedReadOnly: false,
+        leaseState: 'released',
+      }),
+    ).toEqual({
+      readOnly: true,
+      statusBlocked: false,
+      reasons: ['lockedByOther', 'released'],
+    });
+
+    expect(
+      getAnnotationReadOnlyInfo({
+        status: 'approved',
+        lockedByOther: false,
+        retainedReadOnly: true,
+        leaseState: 'verifying',
+      }),
+    ).toEqual({
+      readOnly: true,
+      statusBlocked: true,
+      reasons: ['status', 'retained'],
+    });
+  });
+  it('scopes idle auto-reclaim ownership to its item and clears on item change', () => {
+    let state = reduceLease(createLeaseMachineState(), {
+      type: 'activate',
+      item: makeItem(),
+      backing: 'page',
+    }).state;
+    state = reduceLease(state, { type: 'reclaimStarted', itemId: 1 }).state;
+    expect(state.reclaimInFlight).toBe(true);
+    expect(state.reclaimItemId).toBe(1);
+
+    const staleFinish = reduceLease(state, { type: 'reclaimFinished', itemId: 2 }).state;
+    expect(staleFinish).toBe(state);
+
+    const switched = reduceLease(state, {
+      type: 'activate',
+      item: makeItem({ id: 2, name: 'b.png' }),
+      backing: 'page',
+    }).state;
+    expect(switched.reclaimInFlight).toBe(false);
+    expect(switched.reclaimItemId).toBeNull();
+
+    const finished = reduceLease(state, { type: 'reclaimFinished', itemId: 1 }).state;
+    expect(finished.reclaimInFlight).toBe(false);
+    expect(finished.reclaimItemId).toBeNull();
+  });
+
+  it('keeps a not_found claim failure terminal and read-only', () => {
+    const failed = reduceLease(
+      run(
+        createLeaseMachineState(),
+        { type: 'activate', item: makeItem(), backing: 'page' },
+        { type: 'claimSucceeded', itemId: 1, retained: false },
+      ).state,
+      { type: 'claimFailed', itemId: 1, backing: 'page', failure: 'not_found' },
+    ).state;
+    expect(failed.hasLease).toBe(false);
+    expect(failed.claimedItemId).toBeNull();
+    expect(failed.needsRevalidation).toBe(false);
+    expect(failed.leaseInvalid).toBe(true);
+    expect(failed.buffer.leaseState).toBe('released');
+  });
+
+  it('keeps setLeaseHeld from resurrecting revalidating or terminal leases and ignores stale items', () => {
+    const leased = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: makeItem(), backing: 'page' },
+      { type: 'claimSucceeded', itemId: 1, retained: false },
+    ).state;
+
+    const revalidating = reduceLease(leased, {
+      type: 'heartbeatFailed',
+      itemId: 1,
+      failure: 'network',
+    }).state;
+    expect(reduceLease(revalidating, { type: 'setLeaseHeld', itemId: 1 }).state).toBe(
+      revalidating,
+    );
+
+    const invalid = reduceLease(leased, {
+      type: 'heartbeatFailed',
+      itemId: 1,
+      failure: 'not_found',
+    }).state;
+    expect(invalid.leaseInvalid).toBe(true);
+    expect(reduceLease(invalid, { type: 'setLeaseHeld', itemId: 1 }).state).toBe(invalid);
+
+    // A late save response for another item cannot lease the active buffer.
+    const released = reduceLease(leased, { type: 'clearLease', itemId: 1 }).state;
+    expect(released.hasLease).toBe(false);
+    const stale = reduceLease(released, { type: 'setLeaseHeld', itemId: 2 }).state;
+    expect(stale).toBe(released);
+
+    const restored = reduceLease(released, { type: 'setLeaseHeld', itemId: 1 }).state;
+    expect(restored.hasLease).toBe(true);
+    expect(restored.claimedItemId).toBe(1);
+    expect(restored.buffer.leaseState).toBe('leased');
+  });
+
+  it('scopes markIntentionalRelease and markLeaseInvalid cleanup to the active item', () => {
+    const item2 = makeItem({ id: 2, name: 'b.png' });
+    const state = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: makeItem(), backing: 'page' },
+      { type: 'claimSucceeded', itemId: 1, retained: false },
+      { type: 'activate', item: item2, backing: 'page' },
+      { type: 'claimSucceeded', itemId: 2, retained: false },
+      { type: 'heartbeatFailed', itemId: 2, failure: 'network' },
+    ).state;
+    expect(state.buffer.activeItem?.id).toBe(2);
+    expect(state.needsRevalidation).toBe(true);
+
+    // A late release for old item 1 records the marker but must not clear item 2's revalidation.
+    const afterOldRelease = reduceLease(state, { type: 'markIntentionalRelease', itemId: 1 }).state;
+    expect(afterOldRelease.needsRevalidation).toBe(true);
+    expect(afterOldRelease.intentionallyReleased.has(1)).toBe(true);
+    // Matching active item clears it.
+    expect(
+      reduceLease(afterOldRelease, { type: 'markIntentionalRelease', itemId: 2 }).state
+        .needsRevalidation,
+    ).toBe(false);
+
+    const terminal = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: item2, backing: 'page' },
+      { type: 'claimSucceeded', itemId: 2, retained: false },
+      { type: 'heartbeatFailed', itemId: 2, failure: 'not_found' },
+    ).state;
+    expect(terminal.leaseInvalid).toBe(true);
+    expect(
+      reduceLease(terminal, { type: 'markIntentionalRelease', itemId: 1 }).state.leaseInvalid,
+    ).toBe(true);
+    expect(
+      reduceLease(terminal, { type: 'markIntentionalRelease', itemId: 2 }).state.leaseInvalid,
+    ).toBe(false);
+
+    // markLeaseInvalid for another item is a no-op; matching active item clears revalidation and
+    // lock state and becomes terminal read-only.
+    const revalidating = run(
+      createLeaseMachineState(),
+      { type: 'activate', item: item2, backing: 'page' },
+      { type: 'claimSucceeded', itemId: 2, retained: false },
+      { type: 'heartbeatFailed', itemId: 2, failure: 'network' },
+    ).state;
+    expect(reduceLease(revalidating, { type: 'markLeaseInvalid', itemId: 1 }).state).toBe(
+      revalidating,
+    );
+    const marked = reduceLease(revalidating, { type: 'markLeaseInvalid', itemId: 2 }).state;
+    expect(marked.leaseInvalid).toBe(true);
+    expect(marked.needsRevalidation).toBe(false);
+    expect(marked.hasLease).toBe(false);
+    expect(marked.claimedItemId).toBeNull();
+    expect(marked.lockState).toBeNull();
+    expect(marked.buffer.leaseState).toBe('released');
+  });
+
+  it('does not clear revalidation when clearLease targets another item', () => {
+    const invalid = reduceLease(
+      run(
+        createLeaseMachineState(),
+        { type: 'activate', item: makeItem(), backing: 'page' },
+        { type: 'claimSucceeded', itemId: 1, retained: false },
+        { type: 'heartbeatFailed', itemId: 1, failure: 'network' },
+      ).state,
+      { type: 'clearLease', itemId: 2 },
+    ).state;
+    expect(invalid.needsRevalidation).toBe(true);
+    expect(invalid.buffer.leaseState).toBe('released');
+  });
+
+  it('derives review readiness independently from annotation editability', () => {
+    const base = {
+      status: 'in_review',
+      canvasReady: true,
+      lockedByOther: false,
+      retainedReadOnly: false,
+      leaseState: 'leased' as const,
+      needsRevalidation: false,
+    };
+    expect(getReviewReadiness(base)).toEqual({ canReview: true, blocked: false });
+    expect(getReviewReadiness({ ...base, retainedReadOnly: true })).toEqual({
+      canReview: false,
+      blocked: true,
+    });
+    expect(getReviewReadiness({ ...base, needsRevalidation: true }).canReview).toBe(false);
+    expect(getReviewReadiness({ ...base, needsRevalidation: true }).blocked).toBe(true);
+    expect(getReviewReadiness({ ...base, leaseInvalid: true })).toEqual({
+      canReview: false,
+      blocked: true,
+    });
+    expect(getReviewReadiness({ ...base, leaseState: 'released', leaseInvalid: true }).canReview).toBe(
+      false,
+    );
+    expect(getReviewReadiness({ ...base, leaseInvalid: false }).canReview).toBe(true);
+    expect(getReviewReadiness({ ...base, lockedByOther: true }).canReview).toBe(false);
+    expect(getReviewReadiness({ ...base, leaseState: 'verifying' }).canReview).toBe(false);
+    expect(getReviewReadiness({ ...base, status: 'approved', leaseState: 'released' }).canReview).toBe(
+      false,
+    );
+    expect(
+      getReviewReadiness({ ...base, status: 'pending', leaseState: 'released' }).canReview,
+    ).toBe(false);
+  });
+
 });

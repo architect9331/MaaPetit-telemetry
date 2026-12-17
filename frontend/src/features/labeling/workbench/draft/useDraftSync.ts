@@ -35,10 +35,16 @@ export function useDraftSync({
   useEffect(() => {
     if (!activeItem) return;
     const prev = loadedItemRef.current;
+    const activeVersion = activeItem.annotation_version || 0;
     const isNewItem = !prev || prev.id !== activeItem.id;
-    const versionChanged = Boolean(
-      prev && prev.id === activeItem.id && prev.ver !== activeItem.annotation_version,
-    );
+    const versionChanged = Boolean(prev && prev.id === activeItem.id && prev.ver !== activeVersion);
+
+    if (!isNewItem && prev && prev.ver > activeVersion) {
+      // A save/claim/heartbeat already advanced the local version cursor past a cache payload
+      // that has not been refetched yet; do not regress the base version (which would cause a
+      // phantom 409 on the next save) just because isDirty or another dependency changed.
+      return;
+    }
 
     if (isNewItem) {
       loadedItemRef.current = { id: activeItem.id, ver: activeItem.annotation_version };

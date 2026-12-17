@@ -1,18 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import type { BrushMask } from '../../../../../api/types';
+import type { BrushMask, SegPolygon } from '../../../../../api/types';
 import {
+  BrushMaskValidationError,
   MAX_BRUSH_DIMENSION,
   MAX_BRUSH_ENCODED_BYTES_PER_MASK,
   MAX_BRUSH_MASKS,
   MAX_BRUSH_PIXELS_PER_MASK,
   MAX_BRUSH_RUNS_PER_MASK,
+  MAX_TOTAL_BRUSH_ENCODED_BYTES,
+  MAX_TOTAL_BRUSH_PIXELS,
+  MAX_TOTAL_BRUSH_RUNS,
+  assertBrushMaskAggregateLimits,
   countRlePaintedPixels,
   decodeMaskBits,
   decodeRleRuns,
   encodeMaskBitsToRle,
   encodeRleRuns,
   runsToMaskBits,
+  translateRleError,
   validateBrushMaskClassIds,
+  validateBrushMasksForSave,
+  validateRegionIds,
   verifyRleMask,
 } from '../rleCodec';
 
@@ -136,5 +144,277 @@ describe('RLE brush mask codec', () => {
     expect(() => validateBrushMaskClassIds([brush], new Set([1]))).toThrow();
     const tooMany = Array.from({ length: MAX_BRUSH_MASKS + 1 }, () => brush);
     expect(() => validateBrushMaskClassIds(tooMany, new Set([2]))).toThrow();
+  });
+});
+
+describe('RLE aggregate brush-mask limits', () => {
+  it('mirrors the backend aggregate limit constants', () => {
+    expect(MAX_TOTAL_BRUSH_PIXELS).toBe(100_000_000);
+    expect(MAX_TOTAL_BRUSH_RUNS).toBe(500_000);
+    expect(MAX_TOTAL_BRUSH_ENCODED_BYTES).toBe(2_000_000);
+  });
+
+  it('accepts masks within limits and reports aggregate totals', () => {
+    const mask = {
+      format: 'rle' as const,
+      width: 4,
+      height: 1,
+      data: encodeRleRuns([0, 2, 2]),
+    };
+    const brushes: BrushMask[] = [
+      { id: 'b1', cls: 0, mask },
+      { id: 'b2', cls: 1, mask: { ...mask, data: encodeRleRuns([0, 4]) } },
+    ];
+    const totals = validateBrushMasksForSave(brushes);
+    expect(totals.totalPixels).toBe(8);
+    expect(totals.totalRuns).toBe(5);
+    expect(totals.totalEncodedBytes).toBeGreaterThan(0);
+  });
+
+  it('rejects total mask pixels above 100MP before decoding later masks', () => {
+    const width = 65535;
+    const height = 610;
+    const pixels = width * height;
+    expect(pixels).toBeLessThanOrEqual(MAX_BRUSH_PIXELS_PER_MASK);
+    const data = encodeRleRuns([0, pixels]);
+    const brushes: BrushMask[] = Array.from({ length: 3 }, (_, i) => ({
+      id: `b${i}`,
+      cls: 0,
+      mask: { format: 'rle', width, height, data },
+    }));
+    let caught: unknown;
+    try {
+      validateBrushMasksForSave(brushes);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BrushMaskValidationError);
+    expect((caught as Error).message).toContain('像素过多');
+    // Two such masks (≈80MP) are still allowed.
+    expect(() => validateBrushMasksForSave(brushes.slice(0, 2))).not.toThrow();
+  });
+
+  it('rejects total RLE runs above 500k across masks', () => {
+    const data = encodeRleRuns(new Array(MAX_BRUSH_RUNS_PER_MASK).fill(1));
+    const mask = { format: 'rle' as const, width: 100, height: 1000, data };
+    const brushes: BrushMask[] = Array.from({ length: 6 }, (_, i) => ({
+      id: `b${i}`,
+      cls: 0,
+      mask,
+    }));
+    let caught: unknown;
+    try {
+      validateBrushMasksForSave(brushes);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BrushMaskValidationError);
+    expect((caught as Error).message).toContain('游程总数过多');
+  });
+
+  it('rejects total encoded bytes above the limit and translates backend errors', () => {
+    // The 2MB aggregate byte ceiling is tested directly since other limits dominate live payloads.
+    expect(() =>
+      assertBrushMaskAggregateLimits({
+        totalPixels: 0,
+        totalRuns: 0,
+        totalEncodedBytes: MAX_TOTAL_BRUSH_ENCODED_BYTES + 1,
+      }),
+    ).toThrow(/编码数据总大小/);
+
+    const mask = { format: 'rle' as const, width: 4, height: 1, data: encodeRleRuns([0, 2, 2]) };
+    const brushes: BrushMask[] = [
+      { id: 'b1', cls: 0, mask },
+      { id: 'b2', cls: 0, mask },
+    ];
+    expect(() =>
+      validateBrushMasksForSave(brushes, { maxTotalEncodedBytes: 3 }),
+    ).toThrow(/编码数据总大小/);
+    expect(translateRleError('too many total brush mask runs (max 500000)')).toContain('500000');
+    expect(translateRleError('brush masks cover too many pixels (max 100000000)')).toContain(
+      '100000000',
+    );
+    expect(translateRleError('brush mask data too large (max 2000000 bytes)')).toContain(
+      '2000000',
+    );
+  });
+
+  it('throws readable Chinese errors for invalid per-mask RLE payloads', () => {
+    const bad: BrushMask = {
+      id: 'b1',
+      cls: 0,
+      mask: { format: 'rle', width: 4, height: 1, data: '!!!!' },
+    };
+    let caught: unknown;
+    try {
+      validateBrushMasksForSave([bad]);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BrushMaskValidationError);
+    expect((caught as Error).message).toContain('Base64');
+  });
+});
+
+describe('RLE brush-mask backend parity preflight', () => {
+  function maskFor(width: number, height: number) {
+    return {
+      format: 'rle' as const,
+      width,
+      height,
+      data: encodeRleRuns([0, width * height]),
+    };
+  }
+
+  const baseBrush: BrushMask = { id: 'b1', cls: 0, mask: maskFor(4, 1) };
+
+  function poly(id?: unknown): SegPolygon {
+    const item: Record<string, unknown> = {
+      cls: 0,
+      points: [
+        [0.1, 0.1],
+        [0.9, 0.1],
+        [0.9, 0.9],
+      ],
+    };
+    if (id !== undefined) item.id = id;
+    return item as unknown as SegPolygon;
+  }
+
+  it('requires strict integer class ids in 0..255 even without a class set', () => {
+    expect(() => validateBrushMasksForSave([{ ...baseBrush, cls: 0 }])).not.toThrow();
+    expect(() => validateBrushMasksForSave([{ ...baseBrush, cls: 255 }])).not.toThrow();
+    for (const bad of [-1, 256, 1.5, NaN, Infinity, '0', true, null, undefined]) {
+      expect(() =>
+        validateBrushMasksForSave([{ ...baseBrush, cls: bad as never }]),
+        String(bad),
+      ).toThrow(BrushMaskValidationError);
+    }
+    expect(() =>
+      validateBrushMasksForSave([{ ...baseBrush, cls: 300 }]),
+    ).toThrow(/超出范围/);
+    expect(() =>
+      validateBrushMasksForSave([{ ...baseBrush, cls: 2 }], { validClassIds: new Set([1]) }),
+    ).toThrow(/未知标签 ID 2/);
+  });
+
+  it('requires all masks to share the same dimensions', () => {
+    const same = [
+      { ...baseBrush, id: 'b1', mask: maskFor(4, 1) },
+      { ...baseBrush, id: 'b2', mask: maskFor(4, 1) },
+    ];
+    expect(() => validateBrushMasksForSave(same)).not.toThrow();
+    expect(() =>
+      validateBrushMasksForSave([
+        { ...baseBrush, id: 'b1', mask: maskFor(4, 1) },
+        { ...baseBrush, id: 'b2', mask: maskFor(5, 1) },
+      ]),
+    ).toThrow(/相同的宽高/);
+    expect(() =>
+      validateBrushMasksForSave([
+        { ...baseBrush, id: 'b1', mask: maskFor(4, 1) },
+        { ...baseBrush, id: 'b2', mask: maskFor(4, 2) },
+      ]),
+    ).toThrow(/相同的宽高/);
+  });
+
+  it('validates stable region ids and uniqueness across polygons and brushes', () => {
+    expect(() =>
+      validateBrushMasksForSave([
+        { ...baseBrush, id: 'region-A_1' },
+        { ...baseBrush, id: 'a'.repeat(64) },
+      ]),
+    ).not.toThrow();
+    // Legacy records with missing or null ids remain valid, including duplicates of "no id".
+    expect(() =>
+      validateBrushMasksForSave([
+        { ...baseBrush, id: undefined },
+        { ...baseBrush, id: undefined },
+        { ...baseBrush, id: null as unknown as string },
+      ]),
+    ).not.toThrow();
+    expect(() => validateRegionIds([poly(), poly()], [{ ...baseBrush, id: undefined }])).not.toThrow();
+
+    for (const badId of ['', 'bad id', 'x/y', 'a'.repeat(65), 12, true, false]) {
+      expect(() =>
+        validateBrushMasksForSave([{ ...baseBrush, id: badId as never }]),
+        String(badId),
+      ).toThrow(/ID 无效/);
+    }
+
+    expect(() =>
+      validateBrushMasksForSave([
+        { ...baseBrush, id: 'dup' },
+        { ...baseBrush, id: 'dup' },
+      ]),
+    ).toThrow(/重复/);
+    expect(() =>
+      validateBrushMasksForSave([{ ...baseBrush, id: 'shared' }], {
+        polygons: [poly('shared')],
+      }),
+    ).toThrow(/重复/);
+    expect(() =>
+      validateBrushMasksForSave([{ ...baseBrush, id: 'b1' }], {
+        polygons: [poly('dup'), poly('dup')],
+      }),
+    ).toThrow(/重复/);
+    expect(() =>
+      validateBrushMasksForSave([{ ...baseBrush, id: 'b1' }], {
+        polygons: [poly('bad id')],
+      }),
+    ).toThrow(/多边形\[0\] ID 无效/);
+    expect(() =>
+      validateRegionIds([poly('shared')], [{ ...baseBrush, id: 'shared' }]),
+    ).toThrow(/重复/);
+    expect(() =>
+      validateBrushMasksForSave([{ ...baseBrush, id: 'b1' }], {
+        polygons: [poly('poly-1')],
+      }),
+    ).not.toThrow();
+  });
+
+  it('validates optional conf values on brush masks', () => {
+    expect(() => validateBrushMasksForSave([{ ...baseBrush, conf: 0 }])).not.toThrow();
+    expect(() => validateBrushMasksForSave([{ ...baseBrush, conf: 1 }])).not.toThrow();
+    expect(() => validateBrushMasksForSave([{ ...baseBrush, conf: 0.5 }])).not.toThrow();
+    for (const bad of [-0.1, 1.1, NaN, Infinity, '0.5', true]) {
+      expect(() =>
+        validateBrushMasksForSave([{ ...baseBrush, conf: bad as never }]),
+        String(bad),
+      ).toThrow(/置信度/);
+    }
+  });
+
+  it('translates prefixed backend validation errors into readable Chinese', () => {
+    const cases: Array<[string, string]> = [
+      ['brush_mask[0] mask width out of range (1..65535)', '宽度超出范围'],
+      ['brush_mask[0] mask height out of range (1..65535)', '高度超出范围'],
+      ['brush_mask[0] class id 300 out of range', '300'],
+      ['polygon[0] class id 999 out of range', '999'],
+      ['brush_mask[0] invalid class id', '标签 ID 无效'],
+      ['polygon[0] invalid class id', '标签 ID 无效'],
+      ['brush_mask[0] missing class id', '缺少标签 ID'],
+      ['brush_mask[0] conf must be in [0,1]', '置信度'],
+      ['polygon[0] conf must be in [0,1]', '置信度'],
+      ['brush_mask[0] conf must be numeric', '置信度'],
+      ['brush_mask[0] conf must be finite', '置信度'],
+      ['brush_mask[0] id must match [A-Za-z0-9_-]{1,64}', '区域 ID'],
+      ['polygon[0] id must match [A-Za-z0-9_-]{1,64}', '区域 ID'],
+      ["brush_mask[0] duplicate region id 'dup'", '重复'],
+      ["polygon[0] duplicate region id 'dup'", '重复'],
+      ['brush_mask[0] mask width must be a positive integer', '正整数'],
+      ['polygon[0] unknown class id 3', '多边形使用了未知标签 ID 3'],
+      ['brush_mask[0] unknown class id 3', '画笔区域使用了未知标签 ID 3'],
+    ];
+    for (const [raw, expected] of cases) {
+      const translated = translateRleError(raw);
+      expect(translated, raw).not.toBeNull();
+      expect(translated, raw).toContain(expected);
+      expect(translated, raw).toMatch(/[\u4e00-\u9fff]/);
+      expect(translated, raw).not.toMatch(
+        /out of range|must be|unknown class|duplicate region|invalid class/i,
+      );
+    }
+    expect(translateRleError('some unrelated backend failure')).toBeNull();
   });
 });

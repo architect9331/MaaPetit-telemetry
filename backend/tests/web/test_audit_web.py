@@ -14,13 +14,14 @@ from __future__ import annotations
 import csv
 import io
 import json
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from app.core import security as security_module
 from app.core.config import FeedbackConfig, Settings
 from app.core.security import (
     PURPOSE_OAUTH_STATE,
@@ -38,40 +39,52 @@ from app.services.feedback_service import (
 SECRET = "unit-test-secret-value-0123456789"
 TICKET = "FB-20261214-ABCD"
 ATT_ID = "b" * 24
+FROZEN_NOW = 1_800_000_000.0
+
+
+def _freeze_security_clock(monkeypatch) -> float:
+    """Pin verify_token's wall clock without touching the process-wide time module."""
+    monkeypatch.setattr(
+        security_module, "time", SimpleNamespace(time=lambda: FROZEN_NOW)
+    )
+    return FROZEN_NOW
 
 
 # --------------------------------------------------------------------------- #
 # M1: signed tokens
 # --------------------------------------------------------------------------- #
 
-def test_token_purpose_isolation():
-    session_tok = sign_token(SECRET, {"login": "alice", "exp": time.time() + 60}, purpose=PURPOSE_SESSION)
+def test_token_purpose_isolation(monkeypatch):
+    now = _freeze_security_clock(monkeypatch)
+    session_tok = sign_token(SECRET, {"login": "alice", "exp": now + 60}, purpose=PURPOSE_SESSION)
     # The same token must not be accepted where an OAuth state is required.
     assert verify_token(SECRET, session_tok, purpose=PURPOSE_SESSION) is not None
     assert verify_token(SECRET, session_tok, purpose=PURPOSE_OAUTH_STATE) is None
 
     # Legacy tokens without a `typ` claim still verify when no purpose is demanded...
-    legacy = sign_token(SECRET, {"login": "alice", "exp": time.time() + 60})
+    legacy = sign_token(SECRET, {"login": "alice", "exp": now + 60})
     assert verify_token(SECRET, legacy) is not None
     # ...but are refused wherever a purpose is required.
     assert verify_token(SECRET, legacy, purpose=PURPOSE_SESSION) is None
 
 
-def test_token_requires_numeric_exp():
-    now = time.time()
+def test_token_requires_numeric_exp(monkeypatch):
+    now = _freeze_security_clock(monkeypatch)
     assert verify_token(SECRET, sign_token(SECRET, {"login": "alice"})) is None
     assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": "9999999999"})) is None
     assert verify_token(SECRET, sign_token(SECRET, {"login": "alice", "exp": True})) is None
     assert verify_token(SECRET, sign_token(SECRET, {"exp": now - 1})) is None
+    assert verify_token(SECRET, sign_token(SECRET, {"exp": now})) is not None
     assert verify_token(SECRET, sign_token(SECRET, {"exp": now + 60})) is not None
 
 
-def test_token_with_non_ascii_never_raises():
+def test_token_with_non_ascii_never_raises(monkeypatch):
+    now = _freeze_security_clock(monkeypatch)
     # Previously body.encode("ascii") sat outside the try block -> UnicodeEncodeError(500).
     for bad in ("ábc.def", "náïve-signature.á", "测试.测试", "body.签名"):
         assert verify_token(SECRET, bad) is None
     # A payload with non-ASCII content also round-trips (ensure_ascii=False on the body).
-    tok = sign_token(SECRET, {"login": "用户", "exp": time.time() + 60})
+    tok = sign_token(SECRET, {"login": "用户", "exp": now + 60})
     assert verify_token(SECRET, tok)["login"] == "用户"
 
 
@@ -585,7 +598,7 @@ async def test_audit_csv_escapes_formula_injection(test_env):
     async with app.state.session_factory() as db:
         db.add(
             AuditLog(
-                ts=datetime.now(timezone.utc),
+                ts=datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc),
                 actor="=cmd|' /C calc'!A0",
                 actor_tier="",
                 category="system",
@@ -607,14 +620,18 @@ async def test_audit_csv_escapes_formula_injection(test_env):
 
 
 @pytest.mark.asyncio
-async def test_annotation_lock_expiry_handles_non_utc_timestamps(test_env):
+async def test_annotation_lock_expiry_handles_non_utc_timestamps(test_env, monkeypatch):
     app = test_env["app"]
     client = test_env["client"]
     owner = test_env["cookie_for"]("architect9331", "owner")
 
+    from app.api import admin as admin_mod
     from app.db.models import Dataset, DatasetItem
 
+    fixed_now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(admin_mod, "utcnow", lambda: fixed_now)
     tz_plus8 = timezone(timedelta(hours=8))
+    future_plus8 = fixed_now.astimezone(tz_plus8) + timedelta(hours=1)
     async with app.state.session_factory() as db:
         db.add(
             Dataset(
@@ -636,7 +653,7 @@ async def test_annotation_lock_expiry_handles_non_utc_timestamps(test_env):
                 lock_owner="bob_core",
                 # Future moment expressed in UTC+8: a naive tzinfo overwrite would
                 # have marked this lock expired.
-                lock_expires_at=datetime.now(tz_plus8) + timedelta(hours=1),
+                lock_expires_at=future_plus8,
             )
         )
         await db.commit()
@@ -644,3 +661,4 @@ async def test_annotation_lock_expiry_handles_non_utc_timestamps(test_env):
     lock_rows = (await client.get("/api/admin/annotations/locks", cookies=owner)).json()["locks"]
     row = next(r for r in lock_rows if r["lock_owner"] == "bob_core")
     assert row["expired"] is False
+    assert row["lock_expires_at"] > int(fixed_now.timestamp())

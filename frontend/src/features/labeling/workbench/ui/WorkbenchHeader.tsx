@@ -16,6 +16,11 @@ export function WorkbenchHeader({
   submitPending,
   reviewPending,
   lockedByOther,
+  statusReadOnly = false,
+  retainedReadOnly = false,
+  releasedReadOnly = false,
+  needsRevalidation = false,
+  canReview,
   isSameUserOtherTab,
   lockOwnerDisplay,
   toastMsg,
@@ -30,6 +35,7 @@ export function WorkbenchHeader({
   onUndo,
   onRedo,
   onSubmitReview,
+  onApprove,
   onMarkNeedsChanges,
   onOpenHistory,
   onOpenShortcuts,
@@ -47,6 +53,11 @@ export function WorkbenchHeader({
   submitPending: boolean;
   reviewPending: boolean;
   lockedByOther: boolean;
+  statusReadOnly?: boolean;
+  retainedReadOnly?: boolean;
+  releasedReadOnly?: boolean;
+  needsRevalidation?: boolean;
+  canReview?: boolean;
   isSameUserOtherTab: boolean;
   lockOwnerDisplay: string;
   toastMsg: string | null;
@@ -61,10 +72,44 @@ export function WorkbenchHeader({
   onUndo: () => void;
   onRedo: () => void;
   onSubmitReview: () => void;
+  onApprove?: () => void;
   onMarkNeedsChanges: () => void;
   onOpenHistory: () => void;
   onOpenShortcuts: () => void;
 }) {
+  const isStatusReadOnly =
+    statusReadOnly || activeItem?.status === 'in_review' || activeItem?.status === 'approved';
+  const isReadOnly =
+    Boolean(activeItem) && (lockedByOther || isStatusReadOnly || retainedReadOnly || releasedReadOnly);
+  const isApproved = activeItem?.status === 'approved';
+  const isInReview = activeItem?.status === 'in_review';
+  const canReviewActions =
+    canReview ??
+    (isInReview && !lockedByOther && !retainedReadOnly && !releasedReadOnly && !needsRevalidation);
+  const reasonParts: string[] = [];
+  if (activeItem) {
+    if (isStatusReadOnly) {
+      reasonParts.push(isApproved ? '样本已通过，仅可查看' : '样本待审核，标注只读');
+    }
+    if (lockedByOther) {
+      reasonParts.push(
+        isSameUserOtherTab
+          ? '你已在另一标签页编辑此图'
+          : `正由 @${lockOwnerDisplay} 编辑`,
+      );
+    }
+    if (!isStatusReadOnly && retainedReadOnly) {
+      reasonParts.push(
+        needsRevalidation ? '保留样本租约校验失败，正在重新校验' : '保留样本租约校验中',
+      );
+    }
+    if (!isStatusReadOnly && releasedReadOnly) {
+      reasonParts.push(
+        needsRevalidation ? '租约校验失败，正在重新校验' : '编辑租约已释放',
+      );
+    }
+    if (isReadOnly && reasonParts.length === 0) reasonParts.push('当前样本暂不可编辑');
+  }
   return (
     <header className="h-12 shrink-0 flex items-center justify-between gap-3 px-4 border-b border-[var(--border)] bg-[var(--bg-deep)]">
       <div className="flex items-center gap-3 min-w-0">
@@ -112,32 +157,30 @@ export function WorkbenchHeader({
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
-        {lockedByOther && activeItem && (
+        {isReadOnly && activeItem && (
           <div className="flex items-center gap-2 px-2.5 py-1 rounded-[8px] bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] font-medium">
-            <span>
-              {isSameUserOtherTab
-                ? '你已在另一标签页编辑此图（只读）'
-                : `正由 @${lockOwnerDisplay} 标注中（只读）`}
-            </span>
-            {isSameUserOtherTab ? (
-              <button type="button" className="underline cursor-pointer" onClick={onTakeoverSameTab}>
-                在此标签页接管
-              </button>
-            ) : (
-              <>
-                <button type="button" className="underline cursor-pointer" onClick={onClaimNext}>
-                  领下一张空闲图
+            <span>只读：{reasonParts.join(' · ')}</span>
+            {lockedByOther && !isApproved && (
+              isSameUserOtherTab ? (
+                <button type="button" className="underline cursor-pointer" onClick={onTakeoverSameTab}>
+                  在此标签页接管
                 </button>
-                {me.permissions.force_unlock && (
-                  <button
-                    type="button"
-                    className="underline cursor-pointer text-[var(--danger-text)]"
-                    onClick={onForceTakeover}
-                  >
-                    强制接管
+              ) : (
+                <>
+                  <button type="button" className="underline cursor-pointer" onClick={onClaimNext}>
+                    领下一张空闲图
                   </button>
-                )}
-              </>
+                  {me.permissions.force_unlock && (
+                    <button
+                      type="button"
+                      className="underline cursor-pointer text-[var(--danger-text)]"
+                      onClick={onForceTakeover}
+                    >
+                      强制接管
+                    </button>
+                  )}
+                </>
+              )
             )}
           </div>
         )}
@@ -163,26 +206,39 @@ export function WorkbenchHeader({
           <AppIcon name="redo" />
         </button>
 
-        {activeItem && activeItem.status !== 'in_review' && (
+        {activeItem && activeItem.status !== 'in_review' && activeItem.status !== 'approved' && (
           <button
             type="button"
             className="mp-btn h-8 px-3"
             disabled={editBlocked || submitPending}
+            title={editBlocked ? '当前只读，暂不可提交审核' : '提交审核'}
             onClick={onSubmitReview}
           >
             提交审核
           </button>
         )}
 
-        {activeItem && activeItem.status === 'in_review' && (
-          <button
-            type="button"
-            className="mp-btn mp-btn-danger h-8 px-3"
-            disabled={editBlocked || reviewPending}
-            onClick={onMarkNeedsChanges}
-          >
-            需修改
-          </button>
+        {activeItem && isInReview && (
+          <>
+            <button
+              type="button"
+              className="mp-btn mp-btn-danger h-8 px-3"
+              disabled={!canReviewActions || reviewPending}
+              title={!canReviewActions ? '租约由他人/其他标签页持有或正在校验，暂不可审核' : '标记为需修改'}
+              onClick={onMarkNeedsChanges}
+            >
+              需修改
+            </button>
+            <button
+              type="button"
+              className="mp-btn mp-btn-primary h-8 px-3"
+              disabled={!canReviewActions || reviewPending || submitPending}
+              title={!canReviewActions ? '租约由他人/其他标签页持有或正在校验，暂不可审核' : '通过审核并继续'}
+              onClick={() => onApprove?.()}
+            >
+              通过
+            </button>
+          </>
         )}
 
         {activeItem && (

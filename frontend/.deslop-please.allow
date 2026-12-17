@@ -1,0 +1,4 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+shallow-module maapetit-telemetry-frontend/src/api
+wide-directory src/features/labeling/workbench/ui/

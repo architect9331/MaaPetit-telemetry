@@ -20,10 +20,12 @@ from app.services.dataset_common import (
     _clean_unit_confidence,
     _mask_token_for,
 )
+from app.services.dataset.items import _serialize_item
 from app.services.dataset.leases import (
     _lock_item_row,
-    _serialize_item,
     lock_conflict_response,
+)
+from app.services.dataset.locking import (
     normalize_actor,
     normalize_session_id,
     owns_active_lock,
@@ -32,11 +34,27 @@ from app.services.imaging import (
     rasterize_polygons_to_mask,
     validate_brush_masks,
     validate_polygons,
+    validate_region_ids,
     validate_yolo_boxes,
 )
 
 
 MACHINE_ANNOTATION_SOURCES = frozenset({"ai_mcp", "preannotation"})
+
+# Human review protection states: once an item is waiting for review or has
+# been approved, annotation writes (human or machine) and rollbacks must be
+# rejected server-side. Review decisions remain the only way to change state.
+PROTECTED_ANNOTATION_STATUSES = frozenset({"approved", "in_review"})
+
+
+async def _annotation_protected_response(
+    db: AsyncSession, item: DatasetItem
+) -> tuple[int, dict[str, Any]]:
+    return 409, {
+        "ok": False,
+        "error": "human_annotation_protected",
+        "item": await _serialize_item(db, item),
+    }
 
 
 def _valid_class_ids(ds: Dataset) -> set[int]:
@@ -113,19 +131,14 @@ async def submit_annotation(
 
     now = utcnow()
     clean_sid = normalize_session_id(session_id)
-    # Machine submissions must always report the human-protection guardrail before
-    # lock state: an approved / in-review item is protected regardless of who holds
-    # its annotation lease, and MCP callers rely on this specific error code.
-    if (
-        source in MACHINE_ANNOTATION_SOURCES
-        and item.status in ("approved", "in_review")
-        and not force_overwrite
-    ):
-        return 409, {
-            "ok": False,
-            "error": "human_annotation_protected",
-            "item": await _serialize_item(db, item),
-        }
+    # Approved / in-review items are protected from annotation writes for every
+    # source (human, MCP and preannotation). Check protection before lock state:
+    # a protected item is read-only regardless of who holds its annotation lease,
+    # and MCP callers rely on this specific error code. `force_overwrite` only
+    # bypasses base_version conflicts on editable items, never human review
+    # protection.
+    if item.status in PROTECTED_ANNOTATION_STATUSES:
+        return await _annotation_protected_response(db, item)
 
     blocked = await lock_conflict_response(
         db,
@@ -214,6 +227,9 @@ async def submit_annotation(
                 item_width=item_w,
                 item_height=item_h,
             )
+        # Stable region ids are one annotation-wide namespace: a polygon and a
+        # brush mask cannot share an id, including preserved existing brushes.
+        validate_region_ids(clean_polys, clean_brush_masks)
     except (ValueError, TypeError) as exc:
         return 400, {"ok": False, "error": f"invalid_annotation: {exc}"}
 
@@ -461,6 +477,13 @@ async def rollback_annotation(
         return 404, {"ok": False, "error": "dataset_not_found"}
 
     now = utcnow()
+    # Rollback rewrites the current annotation and pushes the item back into
+    # review, so it must never be able to alter an item already awaiting review
+    # or approved. Report the protection guardrail before lock conflicts for
+    # the same reason as submit_annotation.
+    if item.status in PROTECTED_ANNOTATION_STATUSES:
+        return await _annotation_protected_response(db, item)
+
     blocked = await lock_conflict_response(
         db,
         item,
@@ -497,6 +520,7 @@ async def rollback_annotation(
             item_width=item_w,
             item_height=item_h,
         )
+        validate_region_ids(list(ann.polygons or []), clean_brush_masks)
     except (ValueError, TypeError) as exc:
         return 400, {"ok": False, "error": f"invalid_annotation: {exc}"}
 

@@ -3,6 +3,16 @@ import type { RefObject } from 'react';
 import type { WorkbenchState } from '../session';
 import { computeTransform } from './geometry';
 
+export const MIN_CANVAS_ZOOM = 0.25;
+export const MAX_CANVAS_ZOOM = 32;
+const WHEEL_ZOOM_FACTOR = 1.12;
+
+/** Pure wheel-zoom step shared with tests; clamped to the 25%–3200% design range. */
+export function computeWheelZoom(zoom: number, deltaY: number): number {
+  const factor = deltaY < 0 ? WHEEL_ZOOM_FACTOR : 1 / WHEEL_ZOOM_FACTOR;
+  return Math.max(MIN_CANVAS_ZOOM, Math.min(MAX_CANVAS_ZOOM, zoom * factor));
+}
+
 /** Wheel zoom anchored to the pointer (non-passive so scroll doesn't bubble). */
 export function useCanvasViewport({
   state,
@@ -25,8 +35,7 @@ export function useCanvasViewport({
       const img = imgRef.current;
       if (!img) return;
       const rect = cvs.getBoundingClientRect();
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-      const nextZoom = Math.max(0.25, Math.min(8, zoom * factor));
+      const nextZoom = computeWheelZoom(zoom, e.deltaY);
       if (nextZoom === zoom) return;
 
       const tfOld = computeTransform(rect.width, rect.height, img.naturalWidth, img.naturalHeight, zoom, pan);

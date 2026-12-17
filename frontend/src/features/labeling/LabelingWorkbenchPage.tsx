@@ -13,7 +13,9 @@ import {
   useWorkbenchImageListHeight,
 } from './workbench/ui';
 import {
+  getAnnotationReadOnlyInfo,
   getItemLeaseState,
+  getReviewReadiness,
   getTabSessionId,
   useWorkbenchLease,
   useWorkbenchState,
@@ -154,15 +156,44 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     lockOwnerDisplay,
     isSameUserOtherTab,
     leaseState,
+    leaseInvalid,
+    needsRevalidation,
   } = session;
 
-  // Retained snapshots whose server lease claim is still unverified (or that were deliberately
-  // released / are in_review or approved) are read-only across every interaction path. Page-backed
-  // items handed off to review/approved also settle in the released phase until reselected.
-  const readOnly = lockedByOther || retainedReadOnly || leaseState === 'released';
+  // Unified annotation read-only derivation: lock/other-tab, retained verification, released lease
+  // (including heartbeat invalidation) and blocked statuses (in_review / approved) all disable
+  // annotation writes. Review actions are derived separately below so in_review stays reviewable.
+  const readOnlyInfo = getAnnotationReadOnlyInfo({
+    status: activeItem?.status,
+    lockedByOther,
+    retainedReadOnly,
+    leaseState,
+  });
+  const readOnly = readOnlyInfo.readOnly;
+  const statusBlocked = readOnlyInfo.statusBlocked;
+  const isInReview = activeItem?.status === 'in_review';
   const canvasReady = imgLoadState === 'ready';
+  // A review lease may be held by us (`leased`) or deliberately absent with no visible lock
+  // (`released`, e.g. right after our own submit); claiming/verifying/locked/retained-unverified/
+  // needsRevalidation cannot be reviewed until resolved.
+  const { canReview } = getReviewReadiness({
+    status: activeItem?.status,
+    canvasReady,
+    lockedByOther,
+    retainedReadOnly,
+    leaseState,
+    needsRevalidation,
+    leaseInvalid,
+  });
+  const navigationLockedByOther = readOnly && !canReview;
   const editBlocked = readOnly || (activeItem !== undefined && !canvasReady);
   const interactionBlocked = readOnly;
+
+  // Draft saving is blocked only by a real other-lock or a protected status. Transient lease
+  // states (`needsRevalidation`, retained verification, released) stay annotation read-only, but
+  // dirty drafts must still be safely flushable/guarded instead of silently dropped on leave.
+  const saveBlocked = lockedByOther || statusBlocked;
+  const leaseHeld = activeItem ? session.isLeaseHeldFor(activeItem.id) : false;
 
   draftRuntime.syncRenderSnapshot({
     activeItem,
@@ -170,7 +201,10 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     draft,
     isDirty,
     autoSave,
-    lockedByOther: readOnly,
+    lockedByOther,
+    saveBlocked,
+    needsRevalidation,
+    leaseHeld,
     datasetId,
   });
 
@@ -230,6 +264,14 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     patchClassesInCache,
   });
   const { historyQ, releaseMut, submitMut, reviewMut, rollbackMut, updateClassesMut, createOrFindClass } = mutations;
+  // Annotation editability and review actions are separate: an in_review item is annotation
+  // read-only but can still be approved/rejected while its review context is ready. Keep the
+  // toolbar/Space guard aligned with verifyAndNext's navigation guard (`navigationLockedByOther`).
+  const verifyBlocked =
+    !activeItem ||
+    submitMut.isPending ||
+    reviewMut.isPending ||
+    (isInReview ? !canReview : editBlocked);
 
   const { handleSubmitError } = useAutosave({
     state,
@@ -242,11 +284,13 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
 
   const { saveDraftNow } = useDraftActions({
     activeItem,
-    lockedByOther: readOnly,
+    lockedByOther: saveBlocked,
+    needsRevalidation,
     submitMut,
     handleSubmitError,
     draftAccess,
     notify,
+    getActivationEpoch: () => draftRuntime.activationEpochRef.current,
     isStrokeActive: () => draftRuntime.strokeActiveRef.current,
   });
 
@@ -304,7 +348,8 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     clientSessionId,
     isDirty,
     autoSave,
-    lockedByOther: readOnly,
+    lockedByOther: navigationLockedByOther,
+    draftLockedByOther: lockedByOther,
     canvasReady,
     submitMut,
     reviewMut,
@@ -346,6 +391,7 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     classes: dataset?.classes,
     isSeg,
     lockedByOther: readOnly,
+    verifyBlocked,
     canvasReady,
     editing,
     commands: { saveDraftNow, goPrev, goNext, claimNextAndSelect, verifyAndNext, actualSize },
@@ -373,6 +419,8 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     isDirty,
     autoSave,
     lockedByOther: readOnly,
+    draftLockedByOther: lockedByOther,
+    canReview,
     navigate,
     qc,
     submitMut,
@@ -473,23 +521,40 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     editing.openPickerForShape(target, clientX, clientY, false, canEditActions);
   };
 
-  const modeHint = lockedByOther
-    ? isSameUserOtherTab
-      ? '只读模式：当前图片已在另一标签页编辑，点击上方「在此标签页接管」即可编辑 · Shift/Alt+拖拽可平移画布'
-      : `只读模式：当前图片正由 @${lockOwnerDisplay} 编辑，点击上方「领下一张空闲图」继续标注`
-    : retainedReadOnly
-      ? '只读模式：正在校验当前保留样本的编辑租约，或该样本已提交/审核，暂不可编辑'
-      : isSeg
-      ? tool === 'draw'
-        ? '画区域模式：左键逐点描边，点起点或双击/Enter 闭合 · Backspace 退一点 · B 画笔 · E 编辑'
-        : tool === 'brush'
-          ? `画笔模式：选中未锁定的可见画笔区域时继续绘制，否则新建区域 · 大小 ${brushSize}px ([ / ]) · Shift+E 橡皮 · Shift+1 1:1`
-          : tool === 'eraser'
-            ? `橡皮模式：仅擦除当前选中的未锁定画笔区域 · 大小 ${brushSize}px ([ / ]) · B 画笔`
-            : '编辑模式：拖拽顶点/框体移动；选中多边形边点击插点；Alt+点击顶点删除(≥3)；Shift/Alt+拖拽平移 · W 画区域 · B 画笔'
-      : tool === 'draw'
-        ? '画框模式：按住拖拽或两次点击画框 · E 切换编辑 · Shift/Alt+拖拽平移 · A/D 切图 · Space 通过'
-        : '编辑模式：拖拽框体移动或拖拽 8 个角边点缩放 · 右键/双击改标签 · W 继续画框 · Shift/Alt+拖拽平移';
+  const modeHint =
+    activeItem?.status === 'approved'
+      ? '只读模式：样本已通过，仅可查看标注 · Shift/Alt+拖拽可平移画布'
+      : lockedByOther
+        ? isSameUserOtherTab
+          ? '只读模式：当前图片已在另一标签页编辑，点击上方「在此标签页接管」即可编辑 · Shift/Alt+拖拽可平移画布'
+          : `只读模式：当前图片正由 @${lockOwnerDisplay} 编辑，点击上方「领下一张空闲图」继续标注`
+        : statusBlocked
+          ? isInReview
+        ? canReview
+          ? '只读模式：样本待审核，标注编辑已禁用 · 使用「通过」或「需修改」完成审核 · Shift/Alt+拖拽可平移画布'
+          : '只读模式：样本待审核，标注编辑已禁用 · 审核租约由他人/其他标签页持有或正在校验，暂不可审核 · Shift/Alt+拖拽可平移画布'
+        : '只读模式：样本已通过，仅可查看标注 · Shift/Alt+拖拽可平移画布'
+      : retainedReadOnly
+        ? needsRevalidation
+          ? '只读模式：保留样本租约校验失败，正在重新校验，暂不可编辑 · Shift/Alt+拖拽可平移画布'
+          : '只读模式：正在校验当前保留样本的编辑租约，或该样本已提交/审核，暂不可编辑 · Shift/Alt+拖拽可平移画布'
+        : leaseState === 'released'
+          ? leaseInvalid
+            ? '只读模式：样本不存在或租约已失效，暂不可编辑或审核 · Shift/Alt+拖拽可平移画布'
+            : needsRevalidation
+              ? '只读模式：租约校验失败，正在重新校验，暂不可编辑 · Shift/Alt+拖拽可平移画布'
+              : '只读模式：当前样本编辑租约已释放，重新选择样本后可继续编辑 · Shift/Alt+拖拽可平移画布'
+          : isSeg
+        ? tool === 'draw'
+          ? '画区域模式：左键逐点描边，点起点或双击/Enter 闭合 · Backspace 退一点 · B 画笔 · E 编辑'
+          : tool === 'brush'
+            ? `画笔模式：选中未锁定的可见画笔区域时继续绘制，否则新建区域 · 大小 ${brushSize}px ([ / ]) · Shift+E 橡皮 · Shift+1 1:1`
+            : tool === 'eraser'
+              ? `橡皮模式：仅擦除当前选中的未锁定画笔区域 · 大小 ${brushSize}px ([ / ]) · B 画笔`
+              : '编辑模式：拖拽顶点/框体移动；选中多边形边点击插点；Alt+点击顶点删除(≥3)；Shift/Alt+拖拽平移 · W 画区域 · B 画笔'
+        : tool === 'draw'
+          ? '画框模式：按住拖拽或两次点击画框 · E 切换编辑 · Shift/Alt+拖拽平移 · A/D 切图 · Space 通过'
+          : '编辑模式：拖拽框体移动或拖拽 8 个角边点缩放 · 右键/双击改标签 · W 继续画框 · Shift/Alt+拖拽平移';
 
   return (
     <div className="mp-workbench h-[calc(100vh-var(--topbar-h))] flex flex-col bg-[var(--bg-deep)] select-none">
@@ -507,6 +572,11 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
         submitPending={submitMut.isPending}
         reviewPending={reviewMut.isPending}
         lockedByOther={lockedByOther}
+        statusReadOnly={statusBlocked}
+        retainedReadOnly={retainedReadOnly}
+        releasedReadOnly={leaseState === 'released'}
+        needsRevalidation={needsRevalidation}
+        canReview={canReview}
         isSameUserOtherTab={isSameUserOtherTab}
         lockOwnerDisplay={lockOwnerDisplay}
         toastMsg={toastMsg}
@@ -521,6 +591,7 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
         onUndo={editing.undo}
         onRedo={editing.redo}
         onSubmitReview={() => void submitForReview()}
+        onApprove={() => void verifyAndNext()}
         onMarkNeedsChanges={() => void markNeedsChanges()}
         onOpenHistory={() => state.setHistoryOpen(true)}
         onOpenShortcuts={() => state.setShortcutsOpen(true)}
@@ -534,6 +605,7 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
           currentIdx={currentIdx}
           itemsLength={items.length}
           editBlocked={editBlocked}
+          verifyBlocked={verifyBlocked}
           tool={tool}
           isDirty={isDirty}
           hasActiveItem={Boolean(activeItem)}
@@ -585,7 +657,7 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
           onDelete={() => {
             if (selectedTarget !== null) editing.deleteShape(selectedTarget);
           }}
-          onZoomIn={() => setZoom((z) => Math.min(8, Number((z * 1.2).toFixed(2))))}
+          onZoomIn={() => setZoom((z) => Math.min(32, Number((z * 1.2).toFixed(2))))}
           onZoomOut={() => setZoom((z) => Math.max(0.25, Number((z / 1.2).toFixed(2))))}
           onActualSize={actualSize}
           onFit={() => {
@@ -643,7 +715,10 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
             defaultClass={defaultClass}
             onDefaultClassChange={setDefaultClass}
             autoSave={autoSave}
-            onAutoSaveChange={setAutoSave}
+            onAutoSaveChange={(checked) => {
+              if (readOnly) return;
+              setAutoSave(checked);
+            }}
             onOpenClassesModal={() => state.setClassesModalOpen(true)}
             isSeg={isSeg}
             shapesCount={shapesCount}
@@ -705,9 +780,17 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
         lockedByOther={readOnly}
         submitPending={submitMut.isPending}
         updateClassesPending={updateClassesMut.isPending}
-        createOrFindClass={createOrFindClass}
-        updateClasses={async (opts) => updateClassesMut.mutateAsync(opts)}
-        rollbackMutate={(ver) => rollbackMut.mutate(ver)}
+        createOrFindClass={async (rawLabel) => {
+          if (readOnly) return null;
+          return createOrFindClass(rawLabel);
+        }}
+        updateClasses={async (opts) => {
+          if (readOnly) return;
+          await updateClassesMut.mutateAsync(opts);
+        }}
+        rollbackMutate={(ver) => {
+          if (!readOnly) rollbackMut.mutate(ver);
+        }}
         editing={editing}
         conflict={conflict}
         onHistoryClose={() => state.setHistoryOpen(false)}

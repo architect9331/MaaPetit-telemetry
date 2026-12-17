@@ -19,6 +19,8 @@ export function useWorkbenchHeaderActions({
   isDirty,
   autoSave,
   lockedByOther,
+  draftLockedByOther = lockedByOther,
+  canReview = true,
   navigate,
   qc,
   submitMut,
@@ -37,7 +39,12 @@ export function useWorkbenchHeaderActions({
   clientSessionId: string;
   isDirty: boolean;
   autoSave: boolean;
+  /** Annotation read-only state (lock/verification/status). Does not gate review actions. */
   lockedByOther: boolean;
+  /** Actual other-lock that makes the dirty-draft guard inapplicable (defaults to lockedByOther). */
+  draftLockedByOther?: boolean;
+  /** Review actions are allowed for the current in_review item (lease held or safely reviewable). */
+  canReview?: boolean;
   navigate: NavigateFunction;
   qc: QueryClient;
   submitMut: AnnotationMutations['submitMut'];
@@ -52,7 +59,12 @@ export function useWorkbenchHeaderActions({
 
   const leaveTo = useCallback(
     async (path: string) => {
-      if (isDirty && autoSave && activeItem && !lockedByOther) {
+      if (isDirty && activeItem && !draftLockedByOther) {
+        if (!autoSave) {
+          // Match tab/filter/page/claim switching: never silently drop an unsaved draft.
+          notify('当前有未保存修改，请先保存或放弃后再离开');
+          return;
+        }
         const ok = await saveDraftNow(false);
         if (!ok) return;
       } else if (activeItem) {
@@ -60,11 +72,11 @@ export function useWorkbenchHeaderActions({
       }
       navigate(path);
     },
-    [activeItem, autoSave, isDirty, lockedByOther, navigate, releaseCurrentIfClean, saveDraftNow],
+    [activeItem, autoSave, draftLockedByOther, isDirty, navigate, notify, releaseCurrentIfClean, saveDraftNow],
   );
 
   const takeoverSameTab = useCallback(async () => {
-    if (!activeItem) return;
+    if (!activeItem || activeItem.status === 'approved') return;
     try {
       const res = await api.claimItem({
         itemId: activeItem.id,
@@ -80,7 +92,7 @@ export function useWorkbenchHeaderActions({
   }, [activeItem, adoptLease, clientSessionId, datasetId, isDirty, notify, qc]);
 
   const forceTakeover = useCallback(async () => {
-    if (!activeItem) return;
+    if (!activeItem || activeItem.status === 'approved') return;
     try {
       await releaseMut.mutateAsync({ id: activeItem.id, force: true });
     } catch (err) {
@@ -119,6 +131,8 @@ export function useWorkbenchHeaderActions({
   ]);
 
   const submitForReview = useCallback(async () => {
+    if (!activeItem || lockedByOther) return;
+    if (activeItem.status === 'in_review' || activeItem.status === 'approved') return;
     const filter = state.statusFilter;
     // Keep the last canvas snapshot until the next item is adopted only when the submitted item
     // will leave the active filtered queue.
@@ -146,16 +160,24 @@ export function useWorkbenchHeaderActions({
     advanceToNextAvailable,
     draftAccess,
     handleSubmitError,
+    lockedByOther,
     notify,
     state.statusFilter,
     submitMut,
   ]);
 
   const markNeedsChanges = useCallback(async () => {
+    if (!activeItem || activeItem.status !== 'in_review' || !canReview) return;
+    if (reviewMut.isPending) return;
     const filter = state.statusFilter;
     const leavingFilter = Boolean(activeItem && filter && filter !== 'rejected');
     try {
-      const res = await reviewMut.mutateAsync({ decision: 'rejected', preserveRetained: leavingFilter });
+      const res = await reviewMut.mutateAsync({
+        itemId: activeItem.id,
+        expectedStatus: activeItem.status,
+        decision: 'rejected',
+        preserveRetained: leavingFilter,
+      });
       notify('已标记为需修改');
       const nextStatus = res.item?.status ?? 'rejected';
       if (activeItem && filter && filter !== nextStatus) {
@@ -168,6 +190,7 @@ export function useWorkbenchHeaderActions({
   }, [
     activeItem,
     advanceToNextAvailable,
+    canReview,
     handleSubmitError,
     notify,
     reviewMut,

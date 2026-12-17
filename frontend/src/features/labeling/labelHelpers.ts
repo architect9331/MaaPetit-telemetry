@@ -384,15 +384,48 @@ function samePolygon(a: SegPolygon, b: SegPolygon): boolean {
   return a.points.every(([ax, ay], i) => Math.hypot(ax - b.points[i][0], ay - b.points[i][1]) < 0.015);
 }
 
+function samePolygonContent(a: SegPolygon, b: SegPolygon): boolean {
+  if (a.cls !== b.cls || a.conf !== b.conf || a.points.length !== b.points.length) return false;
+  return a.points.every(([ax, ay], i) => ax === b.points[i][0] && ay === b.points[i][1]);
+}
+
+/**
+ * Merge server and local polygons deterministically:
+ *  - Same stable id: identical content dedupes (server clone kept); differing content is a local
+ *    edit and replaces the matching server entry in place, preserving server order and additions.
+ *  - No matching id: geometry-equal duplicates are skipped (existing tolerance dedupe), otherwise
+ *    local-only regions are appended. Duplicate server ids keep the first occurrence so the result
+ *    never emits repeated ids.
+ */
 export function mergePolygons(serverPolys: SegPolygon[], localPolys: SegPolygon[]): SegPolygon[] {
   const clonePoly = (p: SegPolygon): SegPolygon => ({
     ...p,
     points: p.points.map(([x, y]) => [x, y] as [number, number]),
   });
-  const merged = serverPolys.map(clonePoly);
+  const merged: SegPolygon[] = [];
+  const idToIndex = new Map<string, number>();
+  for (const sp of serverPolys) {
+    if (sp.id && idToIndex.has(sp.id)) continue;
+    const copy = clonePoly(sp);
+    if (copy.id) idToIndex.set(copy.id, merged.length);
+    merged.push(copy);
+  }
   for (const lp of localPolys) {
+    if (lp.id) {
+      const existingIdx = idToIndex.get(lp.id);
+      if (existingIdx !== undefined) {
+        if (!samePolygonContent(merged[existingIdx], lp)) {
+          merged[existingIdx] = clonePoly(lp);
+        }
+        continue;
+      }
+    }
     const dup = merged.some((sp) => samePolygon(sp, lp));
-    if (!dup) merged.push(clonePoly(lp));
+    if (!dup) {
+      const copy = clonePoly(lp);
+      if (copy.id) idToIndex.set(copy.id, merged.length);
+      merged.push(copy);
+    }
   }
   return merged;
 }
@@ -418,26 +451,63 @@ function cloneBrushMask(brush: BrushMask): BrushMask {
   return { ...brush, mask: { ...brush.mask } };
 }
 
+function sameBrushContent(a: BrushMask, b: BrushMask): boolean {
+  return (
+    a.cls === b.cls &&
+    a.conf === b.conf &&
+    a.mask.format === b.mask.format &&
+    a.mask.width === b.mask.width &&
+    a.mask.height === b.mask.height &&
+    a.mask.data === b.mask.data
+  );
+}
+
 /**
- * Merge server and local brush regions: dedupe by stable id first, then by mask/cls geometry.
- * Server entries win when both sides carry the same identity; local-only regions are appended.
+ * Merge server and local brush regions deterministically:
+ *  - Same stable id: identical mask/class dedupes (server clone kept); a local edit replaces the
+ *    matching server entry in place, preserving server order and server-only regions.
+ *  - No matching id: mask/class fingerprint duplicates are skipped, otherwise local-only regions
+ *    are appended. Duplicate server ids keep the first occurrence so the result never emits
+ *    repeated ids.
  */
 export function mergeBrushMasks(serverBrushes: BrushMask[], localBrushes: BrushMask[]): BrushMask[] {
-  const merged = serverBrushes.map(cloneBrushMask);
-  const ids = new Set<string>();
-  const fingerprints = new Set<string>();
-  for (const b of merged) {
-    if (b.id) ids.add(b.id);
-    fingerprints.add(brushMaskFingerprint(b));
+  const merged: BrushMask[] = [];
+  const idToIndex = new Map<string, number>();
+  const fingerprintCounts = new Map<string, number>();
+  const addFingerprint = (fp: string) => {
+    fingerprintCounts.set(fp, (fingerprintCounts.get(fp) ?? 0) + 1);
+  };
+  const removeFingerprint = (fp: string) => {
+    const next = (fingerprintCounts.get(fp) ?? 0) - 1;
+    if (next > 0) fingerprintCounts.set(fp, next);
+    else fingerprintCounts.delete(fp);
+  };
+  for (const sb of serverBrushes) {
+    if (sb.id && idToIndex.has(sb.id)) continue;
+    const copy = cloneBrushMask(sb);
+    if (copy.id) idToIndex.set(copy.id, merged.length);
+    merged.push(copy);
+    addFingerprint(brushMaskFingerprint(copy));
   }
   for (const lb of localBrushes) {
-    if (lb.id && ids.has(lb.id)) continue;
+    if (lb.id) {
+      const existingIdx = idToIndex.get(lb.id);
+      if (existingIdx !== undefined) {
+        if (!sameBrushContent(merged[existingIdx], lb)) {
+          removeFingerprint(brushMaskFingerprint(merged[existingIdx]));
+          const copy = cloneBrushMask(lb);
+          merged[existingIdx] = copy;
+          addFingerprint(brushMaskFingerprint(copy));
+        }
+        continue;
+      }
+    }
     const fp = brushMaskFingerprint(lb);
-    if (fingerprints.has(fp)) continue;
+    if (fingerprintCounts.has(fp)) continue;
     const copy = cloneBrushMask(lb);
+    if (copy.id) idToIndex.set(copy.id, merged.length);
     merged.push(copy);
-    if (copy.id) ids.add(copy.id);
-    fingerprints.add(fp);
+    addFingerprint(fp);
   }
   return merged;
 }

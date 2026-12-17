@@ -17,5 +17,15 @@ export type {
   LeasePhase,
   LeaseTransition,
 } from './leaseMachine';
-export { EMPTY_LEASE_STATE, getItemLeaseState } from './leaseUtils';
+export {
+  EMPTY_LEASE_STATE,
+  getAnnotationReadOnlyInfo,
+  getItemLeaseState,
+  getReviewReadiness,
+} from './leaseUtils';
+export type {
+  AnnotationReadOnlyInfo,
+  AnnotationReadOnlyReason,
+  ReviewReadinessInfo,
+} from './leaseUtils';
 export { getTabSessionId } from './sessionId';

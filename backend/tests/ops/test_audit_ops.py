@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import io
-import time
+from types import SimpleNamespace
 
 from PIL import Image
 import pytest
 
+from app.core import security as security_module
 from app.core.security import sign_token
+from app.services import auth_identity as auth_identity_module
+from app.services import github_service as github_service_module
 from app.services.auth_service import SESSION_COOKIE, STATE_COOKIE, issue_download_sig
 from app.services.github_service import GitHubService
+
+FROZEN_NOW = 1_800_000_000.0
+
+
+def _freeze_clock(monkeypatch) -> float:
+    """Inject one deterministic wall clock into token sign/verify paths."""
+    fake_time = SimpleNamespace(time=lambda: FROZEN_NOW)
+    for module in (security_module, auth_identity_module, github_service_module):
+        monkeypatch.setattr(module, "time", fake_time)
+    return FROZEN_NOW
 
 
 def _png_bytes(color: tuple[int, int, int] = (40, 140, 220)) -> bytes:
@@ -25,9 +38,10 @@ def _valid_state(settings) -> str:
 
 
 @pytest.mark.asyncio
-async def test_oauth_callback_rejects_missing_and_mismatched_state(test_env):
+async def test_oauth_callback_rejects_missing_and_mismatched_state(test_env, monkeypatch):
     client = test_env["client"]
     settings = test_env["settings"]
+    now = _freeze_clock(monkeypatch)
 
     # Sanity: the login endpoint issues a signed state token in a cookie.
     r_login = await client.get("/auth/github/login", follow_redirects=False)
@@ -79,7 +93,7 @@ async def test_oauth_callback_rejects_missing_and_mismatched_state(test_env):
     assert r_tampered.json()["detail"] == "invalid_oauth_state"
 
     # (5) matching but forged state signed with a foreign secret.
-    forged = sign_token("not-the-session-secret", {"nonce": "x", "exp": int(time.time()) + 60})
+    forged = sign_token("not-the-session-secret", {"nonce": "x", "exp": int(now) + 60})
     r_forged = await client.get(
         f"/auth/github/callback?code=abc&state={forged}",
         cookies={STATE_COOKIE: forged},
@@ -89,7 +103,7 @@ async def test_oauth_callback_rejects_missing_and_mismatched_state(test_env):
     assert r_forged.json()["detail"] == "invalid_oauth_state"
 
     # (6) matching state but expired.
-    expired = sign_token(settings.session_secret, {"nonce": "x", "exp": int(time.time()) - 5})
+    expired = sign_token(settings.session_secret, {"nonce": "x", "exp": int(now) - 5})
     r_expired = await client.get(
         f"/auth/github/callback?code=abc&state={expired}",
         cookies={STATE_COOKIE: expired},
@@ -110,10 +124,11 @@ async def test_oauth_callback_rejects_missing_and_mismatched_state(test_env):
 
 
 @pytest.mark.asyncio
-async def test_signed_download_rejects_tampered_and_expired_signatures(test_env):
+async def test_signed_download_rejects_tampered_and_expired_signatures(test_env, monkeypatch):
     client = test_env["client"]
     settings = test_env["settings"]
     cookie_for = test_env["cookie_for"]
+    now = _freeze_clock(monkeypatch)
 
     owner_cookies = cookie_for("architect9331", "owner")
 
@@ -150,7 +165,7 @@ async def test_signed_download_rejects_tampered_and_expired_signatures(test_env)
     # Signature minted with a foreign secret.
     forged = sign_token(
         "not-the-session-secret",
-        {"k": "sample", "t": sample_tok, "u": "architect9331", "exp": int(time.time()) + 600},
+        {"k": "sample", "t": sample_tok, "u": "architect9331", "exp": int(now) + 600},
     )
     r_forged = await client.get(f"/api/mcp/download?sig={forged}")
     assert r_forged.status_code == 403
@@ -159,7 +174,7 @@ async def test_signed_download_rejects_tampered_and_expired_signatures(test_env)
     # Expired but otherwise correctly signed signature.
     expired = sign_token(
         settings.session_secret,
-        {"k": "sample", "t": sample_tok, "u": "architect9331", "exp": int(time.time()) - 10},
+        {"k": "sample", "t": sample_tok, "u": "architect9331", "exp": int(now) - 10},
     )
     r_expired = await client.get(f"/api/mcp/download?sig={expired}")
     assert r_expired.status_code == 403

@@ -101,6 +101,7 @@ async def test_pg_concurrent_submit_base_version_conflict(test_env):
             f"/api/datasets/items/{item_id}/annotations",
             json={
                 "boxes": [{"cls": 0, "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.2}],
+                "as_draft": True,
                 "base_version": 0,
                 "client_session_id": "tab-cas",
                 "note": f"writer-{i}",
@@ -246,7 +247,9 @@ async def test_pg_claim_next_status_after_id_skips_locked_rows(test_env):
     assert wrapped.json()["item"]["id"] == first_id
 
 
-async def _seed_in_review_item(test_env, dataset_id: str) -> int:
+async def _seed_in_review_item(
+    test_env, dataset_id: str, *, status: str = "in_review"
+) -> int:
     [item_id] = await seed_dataset_items(
         test_env, dataset_id, 1, with_sha256=True
     )
@@ -254,7 +257,7 @@ async def _seed_in_review_item(test_env, dataset_id: str) -> int:
     async with app.state.session_factory() as db:
         item = await db.get(DatasetItem, item_id)
         assert item is not None
-        item.status = "in_review"
+        item.status = status
         item.annotation_version = 1
         annotation = Annotation(
             item_id=item.id,
@@ -425,7 +428,9 @@ async def test_pg_review_version_conflict_during_concurrent_submit(
 ):
     client = test_env["client"]
     owner = test_env["cookie_for"]("architect9331", "owner")
-    item_id = await _seed_in_review_item(test_env, "pg_review_version_race_ds")
+    item_id = await _seed_in_review_item(
+        test_env, "pg_review_version_race_ds", status="annotating"
+    )
 
     submit_paused = asyncio.Event()
     release_submit = asyncio.Event()
@@ -453,6 +458,7 @@ async def test_pg_review_version_conflict_during_concurrent_submit(
             json={
                 "boxes": [],
                 "polygons": [],
+                "as_draft": True,
                 "base_version": 1,
                 "client_session_id": "writer-tab",
                 "note": "v2",
@@ -466,7 +472,7 @@ async def test_pg_review_version_conflict_during_concurrent_submit(
             json={
                 "decision": "approved",
                 "base_version": 1,
-                "expected_status": "in_review",
+                "expected_status": "annotating",
                 "client_session_id": "reviewer-tab",
             },
             cookies=owner,
@@ -487,5 +493,5 @@ async def test_pg_review_version_conflict_during_concurrent_submit(
     assert review_body["server_version"] == 2
     assert review_body["base_version"] == 1
     assert review_body["item"]["id"] == item_id
-    assert review_body["item"]["status"] == "in_review"
+    assert review_body["item"]["status"] == "annotating"
     assert calls == 2

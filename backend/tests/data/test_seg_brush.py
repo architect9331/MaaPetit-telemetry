@@ -19,8 +19,11 @@ from app.services.imaging import (
     MAX_BRUSH_MASKS,
     decode_rle_runs,
     encode_rle_runs,
+    parse_yolo_txt,
     validate_brush_masks,
     validate_polygons,
+    validate_region_ids,
+    validate_yolo_boxes,
 )
 from tests.helpers import MAINTAINER_LOGIN, cookies_for, seed_dataset_items
 
@@ -223,6 +226,236 @@ def test_polygon_region_id_preserved_and_validated():
             )
 
 
+def test_region_ids_unique_within_and_across_types_and_legacy_missing_ids():
+    points = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]
+
+    def poly(poly_id: str | None = None) -> dict:
+        item: dict = {"cls": 1, "points": points}
+        if poly_id is not None:
+            item["id"] = poly_id
+        return item
+
+    # Duplicate polygon ids are rejected; legacy records without ids are not
+    # treated as duplicates of each other.
+    with pytest.raises(ValueError, match="duplicate region id"):
+        validate_polygons([poly("dup"), poly("dup")], {1})
+    legacy_polys = validate_polygons([poly(), poly()], {1})
+    assert all("id" not in p for p in legacy_polys)
+
+    # Duplicate brush ids are rejected; legacy id-less brushes remain valid.
+    with pytest.raises(ValueError, match="duplicate region id"):
+        validate_brush_masks(
+            [_brush(1, 3, 2, brush_id="dup"), _brush(2, 3, 2, brush_id="dup")],
+            {1, 2},
+            item_width=3,
+            item_height=2,
+        )
+    legacy_brushes = validate_brush_masks(
+        [_brush(1, 3, 2), _brush(2, 3, 2)],
+        {1, 2},
+        item_width=3,
+        item_height=2,
+    )
+    assert all("id" not in b for b in legacy_brushes)
+    validate_region_ids(legacy_polys, legacy_brushes)
+
+    # Polygons and brush masks share one id namespace.
+    clean_polys = validate_polygons([poly("shared-id")], {1})
+    clean_brushes = validate_brush_masks(
+        [_brush(1, 3, 2, brush_id="shared-id")],
+        {1},
+        item_width=3,
+        item_height=2,
+    )
+    with pytest.raises(ValueError, match="duplicate region id"):
+        validate_region_ids(clean_polys, clean_brushes)
+
+    # Missing ids stay compatible when only one side has an id.
+    validate_region_ids(clean_polys, legacy_brushes)
+    validate_region_ids(legacy_polys, clean_brushes)
+
+    # Invalid ids are also rejected by the global uniqueness helper.
+    with pytest.raises(ValueError):
+        validate_region_ids([{"id": ""}], [])
+    with pytest.raises(ValueError):
+        validate_region_ids([], [{"id": "bad id"}])
+
+
+def test_annotation_class_ids_require_json_integers():
+    points = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]
+    bad_shapes = ("0", " 0 ", "01", 0.0, 1.5, -1, 256, True, None, [0], {})
+
+    for bad in bad_shapes:
+        with pytest.raises(ValueError):
+            validate_yolo_boxes(
+                [{"cls": bad, "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.2}],
+                {0, 1},
+            )
+        with pytest.raises(ValueError):
+            validate_polygons([{"cls": bad, "points": points}], {0, 1})
+        with pytest.raises(ValueError):
+            validate_brush_masks(
+                [{**_brush(1, 3, 2), "cls": bad}],
+                {0, 1},
+                item_width=3,
+                item_height=2,
+            )
+
+    # The YOLO text-file parser keeps its documented legacy numeric tolerance.
+    assert parse_yolo_txt("1.0 0.5 0.5 0.2 0.2\n")[0]["cls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_region_id_uniqueness_and_class_shapes_return_400(test_env):
+    client = test_env["client"]
+    maintainer = cookies_for(test_env, MAINTAINER_LOGIN, "maintainer")
+    [item_id] = await seed_dataset_items(
+        test_env,
+        "id_shape_seg_ds",
+        1,
+        task_type="seg",
+        classes=SEG_CLASSES,
+    )
+
+    # Legacy payloads with multiple missing ids remain valid and are preserved.
+    legacy_polys = [
+        {"cls": 1, "points": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]},
+        {"cls": 2, "points": [[0.2, 0.2], [0.6, 0.2], [0.6, 0.6]]},
+    ]
+    legacy_brushes = [_brush(2, brush_id=None), _brush(3, brush_id=None)]
+    r_legacy = await client.post(
+        f"/api/datasets/items/{item_id}/annotations",
+        json={"polygons": legacy_polys, "brush_masks": legacy_brushes, "as_draft": True},
+        cookies=maintainer,
+    )
+    assert r_legacy.status_code == 200, r_legacy.text
+    assert r_legacy.json()["version"] == 1
+    legacy_item = r_legacy.json()["item"]
+    assert all("id" not in p for p in legacy_item["polygons"])
+    assert all("id" not in b for b in legacy_item["brush_masks"])
+
+    def poly_with_id(region_id: str) -> dict:
+        return {**POLYGON_1[0], "id": region_id}
+
+    bad_payloads = [
+        # Duplicate polygon stable id.
+        {"polygons": [poly_with_id("dup-poly"), poly_with_id("dup-poly")]},
+        # Duplicate brush stable id.
+        {
+            "brush_masks": [
+                _brush(2, brush_id="dup-brush"),
+                _brush(3, brush_id="dup-brush"),
+            ]
+        },
+        # Cross-type duplicate stable id.
+        {
+            "polygons": [poly_with_id("shared-id")],
+            "brush_masks": [_brush(2, brush_id="shared-id")],
+        },
+        # Empty / malformed stable ids.
+        {"polygons": [poly_with_id("")]},
+        {"polygons": [poly_with_id("bad id")]},
+        {"brush_masks": [_brush(2, brush_id="")]},
+        {"brush_masks": [_brush(2, brush_id="bad/id")]},
+        # Invalid class id shapes on polygons and brushes.
+        {"polygons": [{**POLYGON_1[0], "cls": "1"}]},
+        {"polygons": [{**POLYGON_1[0], "cls": 1.0}]},
+        {"polygons": [{**POLYGON_1[0], "cls": -1}]},
+        {"polygons": [{**POLYGON_1[0], "cls": True}]},
+        {"polygons": [{**POLYGON_1[0], "cls": 256}]},
+        {"brush_masks": [{**_brush(2), "cls": "2"}]},
+        {"brush_masks": [{**_brush(2), "cls": 2.0}]},
+        {"brush_masks": [{**_brush(2), "cls": -1}]},
+        {"brush_masks": [{**_brush(2), "cls": True}]},
+        {"brush_masks": [{**_brush(2), "cls": 256}]},
+    ]
+    for bad in bad_payloads:
+        r_bad = await client.post(
+            f"/api/datasets/items/{item_id}/annotations",
+            json={"polygons": legacy_polys, **bad, "as_draft": True},
+            cookies=maintainer,
+        )
+        assert r_bad.status_code == 400, (bad, r_bad.text)
+        assert r_bad.json()["error"].startswith("invalid_annotation:")
+
+    # Cross-type duplicate against a preserved existing brush also fails.
+    r_brush = await client.post(
+        f"/api/datasets/items/{item_id}/annotations",
+        json={
+            "polygons": legacy_polys,
+            "brush_masks": [_brush(2, brush_id="persist-brush")],
+            "as_draft": True,
+        },
+        cookies=maintainer,
+    )
+    assert r_brush.status_code == 200, r_brush.text
+    assert r_brush.json()["version"] == 2
+    r_cross_preserved = await client.post(
+        f"/api/datasets/items/{item_id}/annotations",
+        json={"polygons": [poly_with_id("persist-brush")], "as_draft": True},
+        cookies=maintainer,
+    )
+    assert r_cross_preserved.status_code == 400, r_cross_preserved.text
+    assert r_cross_preserved.json()["error"].startswith("invalid_annotation:")
+
+    # Bulk preannotation import goes through the same submit validation.
+    r_pre = await client.post(
+        "/api/datasets/id_shape_seg_ds/preannotations/import",
+        json={
+            "items": [
+                {
+                    "item_id": item_id,
+                    "polygons": [poly_with_id("pre-dup")],
+                    "brush_masks": [_brush(2, brush_id="pre-dup")],
+                }
+            ]
+        },
+        cookies=maintainer,
+    )
+    assert r_pre.status_code == 200, r_pre.text
+    assert r_pre.json()["saved"] == 0
+    assert r_pre.json()["errors"][0]["item_id"] == item_id
+    assert r_pre.json()["errors"][0]["error"].startswith("invalid_annotation:")
+
+    # YOLO boxes share the same strict class id parser.
+    [box_item_id] = await seed_dataset_items(
+        test_env,
+        "id_shape_yolo_ds",
+        1,
+        task_type="yolo",
+        classes=[
+            {"id": 0, "name": "fish", "label": "鱼影"},
+            {"id": 1, "name": "reef", "label": "礁石"},
+        ],
+    )
+    for bad_cls in ("0", 0.0, -1, True, 256):
+        r_box_bad = await client.post(
+            f"/api/datasets/items/{box_item_id}/annotations",
+            json={
+                "boxes": [
+                    {
+                        "cls": bad_cls,
+                        "cx": 0.5,
+                        "cy": 0.5,
+                        "w": 0.2,
+                        "h": 0.2,
+                    }
+                ],
+                "as_draft": True,
+            },
+            cookies=maintainer,
+        )
+        assert r_box_bad.status_code == 400, (bad_cls, r_box_bad.text)
+        assert r_box_bad.json()["error"].startswith("invalid_annotation:")
+
+    history = (
+        await client.get(
+            f"/api/datasets/items/{item_id}/annotations", cookies=maintainer
+        )
+    ).json()
+    assert [e["version"] for e in history["history"]] == [2, 1]
+
+
 # --------------------------------------------------------------------------- #
 # Composite rasterization, preserve vs clear, serialization, invalid -> 400
 # --------------------------------------------------------------------------- #
@@ -256,6 +489,7 @@ async def test_brush_submit_composite_preserve_null_clear_and_invalid(test_env):
             "polygons": polygon_v1,
             "brush_masks": [brush_a, brush_b],
             "note": "v1 brushes",
+            "as_draft": True,
         },
         cookies=maintainer,
     )
@@ -295,7 +529,7 @@ async def test_brush_submit_composite_preserve_null_clear_and_invalid(test_env):
     # is rasterized underneath them.
     r2 = await client.post(
         f"/api/datasets/items/{item_id}/annotations",
-        json={"polygons": POLYGON_2, "note": "v2 preserve omitted"},
+        json={"polygons": POLYGON_2, "note": "v2 preserve omitted", "as_draft": True},
         cookies=maintainer,
     )
     assert r2.status_code == 200, r2.text
@@ -316,7 +550,7 @@ async def test_brush_submit_composite_preserve_null_clear_and_invalid(test_env):
     # Explicit JSON null is the same as omitted: preserve.
     r3 = await client.post(
         f"/api/datasets/items/{item_id}/annotations",
-        json={"polygons": POLYGON_2, "brush_masks": None, "note": "v3 preserve null"},
+        json={"polygons": POLYGON_2, "brush_masks": None, "note": "v3 preserve null", "as_draft": True},
         cookies=maintainer,
     )
     assert r3.status_code == 200, r3.text
@@ -328,7 +562,7 @@ async def test_brush_submit_composite_preserve_null_clear_and_invalid(test_env):
     # Explicit [] clears all brushes; the mask is polygon-only again.
     r4 = await client.post(
         f"/api/datasets/items/{item_id}/annotations",
-        json={"polygons": POLYGON_2, "brush_masks": [], "note": "v4 clear"},
+        json={"polygons": POLYGON_2, "brush_masks": [], "note": "v4 clear", "as_draft": True},
         cookies=maintainer,
     )
     assert r4.status_code == 200, r4.text
@@ -429,7 +663,7 @@ async def test_brush_rollback_audit_and_class_in_use(test_env):
     brush_v1 = _brush(2, painted={(32, 32)}, brush_id="keep-me", conf=0.7)
     r1 = await client.post(
         f"/api/datasets/items/{item_id}/annotations",
-        json={"polygons": POLYGON_1, "brush_masks": [brush_v1]},
+        json={"polygons": POLYGON_1, "brush_masks": [brush_v1], "as_draft": True},
         cookies=maintainer,
     )
     assert r1.status_code == 200, r1.text
@@ -438,7 +672,7 @@ async def test_brush_rollback_audit_and_class_in_use(test_env):
     brush_v2 = _brush(3, painted={(10, 10)})
     r2 = await client.post(
         f"/api/datasets/items/{item_id}/annotations",
-        json={"polygons": [], "brush_masks": [brush_v2]},
+        json={"polygons": [], "brush_masks": [brush_v2], "as_draft": True},
         cookies=maintainer,
     )
     assert r2.status_code == 200, r2.text

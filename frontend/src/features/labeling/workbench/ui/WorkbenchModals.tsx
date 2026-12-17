@@ -92,6 +92,22 @@ export function WorkbenchModals({
   saveAndSwitch: () => Promise<void>;
   notify: (msg: string) => void;
 }) {
+  const readOnly = lockedByOther;
+  const safeCreateOrFindClass = async (rawLabel: string): Promise<number | null> => {
+    if (readOnly) return null;
+    return createOrFindClass(rawLabel);
+  };
+  const safeUpdateClasses = async (opts: {
+    classes: DatasetClassSpec[];
+    baseClassesVersion?: number;
+  }): Promise<unknown> => {
+    if (readOnly) return undefined;
+    return updateClasses(opts);
+  };
+  const safeRollback = (ver: number) => {
+    if (readOnly) return;
+    rollbackMutate(ver);
+  };
   return (
     <>
       <LabelPickerPopover
@@ -104,7 +120,7 @@ export function WorkbenchModals({
         pickerInputRef={pickerInputRef}
         updateClassesPending={updateClassesPending}
         defaultClass={defaultClass}
-        createOrFindClass={createOrFindClass}
+        createOrFindClass={safeCreateOrFindClass}
         assignShapeClass={editing.assignShapeClass}
         cancelNewPicker={editing.cancelNewPicker}
         duplicateShape={editing.duplicateShape}
@@ -116,8 +132,8 @@ export function WorkbenchModals({
         open={historyOpen}
         onClose={onHistoryClose}
         history={history}
-        lockedByOther={lockedByOther}
-        onRollback={rollbackMutate}
+        lockedByOther={readOnly}
+        onRollback={safeRollback}
       />
 
       <ShortcutsModal open={shortcutsOpen} onClose={onShortcutsClose} isSeg={isSeg} />
@@ -132,8 +148,9 @@ export function WorkbenchModals({
         classEdits={classEdits}
         setClassEdits={setClassEdits}
         updateClassesPending={updateClassesPending}
-        createOrFindClass={createOrFindClass}
-        updateClasses={updateClasses}
+        createOrFindClass={safeCreateOrFindClass}
+        updateClasses={safeUpdateClasses}
+        readOnly={readOnly}
         notify={notify}
         defaultClass={defaultClass}
         onDefaultClassChange={onDefaultClassChange}
@@ -143,21 +160,29 @@ export function WorkbenchModals({
         conflictModal={conflictModal}
         draft={draft}
         isSeg={isSeg}
-        submitPending={submitPending}
+        submitPending={submitPending || readOnly}
         onClose={onConflictModalClose}
         onAdoptLatest={conflict.adoptLatest}
-        onMergeAndSave={() => void conflict.mergeAndSave()}
-        onMergeToCanvas={() => void conflict.mergeToCanvas()}
-        onOverwrite={() => void conflict.overwrite()}
+        onMergeAndSave={() => {
+          if (!readOnly) void conflict.mergeAndSave();
+        }}
+        onMergeToCanvas={() => {
+          if (!readOnly) void conflict.mergeToCanvas();
+        }}
+        onOverwrite={() => {
+          if (!readOnly) void conflict.overwrite();
+        }}
       />
 
       <UnsavedSwitchModal
         open={pendingSwitchOpen}
         activeItemName={activeItem?.name}
-        submitPending={submitPending}
+        submitPending={submitPending || readOnly}
         onClose={onPendingSwitchClose}
         onDiscard={discardPendingSwitch}
-        onSaveAndSwitch={() => void saveAndSwitch()}
+        onSaveAndSwitch={() => {
+          if (!readOnly) void saveAndSwitch();
+        }}
       />
     </>
   );

@@ -10,13 +10,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.db.base import utcnow
-from app.db.models import Annotation, Dataset, DatasetItem
+from app.db.models import Dataset, DatasetItem
 from app.services.auth_service import record_audit
 from app.services.dataset_common import (
     INT32_MAX,
     INT32_MIN,
     _as_utc,
-    _mask_token_for,
+)
+from app.services.dataset.items import _serialize_item
+from app.services.dataset.locking import (
+    _check_lock_conflict,
+    available_lock_condition,
+    normalize_actor,
+    normalize_session_id,
+)
+# Predicates historically exposed from ``leases`` remain importable here.
+from app.services.dataset.locking import (
+    is_lock_active as is_lock_active,
+    own_lock_condition as own_lock_condition,
+    owns_active_lock as owns_active_lock,
 )
 
 # Legacy claim-next priority order; the tuple order is significant (rejected
@@ -31,108 +43,6 @@ CLAIMABLE_STATUSES: tuple[str, ...] = tuple(
     status for status, _priority in CLAIMABLE_STATUS_PRIORITY
 )
 _PRIORITY_BY_STATUS: dict[str, int] = dict(CLAIMABLE_STATUS_PRIORITY)
-
-
-def normalize_actor(actor: Any) -> str:
-    """Canonical lock owner form: trimmed, lower-cased login."""
-    return str(actor or "").strip().lower()
-
-
-def normalize_session_id(session_id: Any) -> str:
-    """Canonical client session id (bounded to the column width)."""
-    return str(session_id or "").strip()[:64]
-
-
-def own_lock_condition(actor: str, session_id: str = "") -> Any:
-    """SQL predicate matching locks this caller may continue holding.
-
-    Blank session ids only match legacy locks stored with a blank session id;
-    they never wildcard another tab's lock.
-    """
-    actor_l = normalize_actor(actor)
-    clean_sid = normalize_session_id(session_id)
-    session_cond = DatasetItem.lock_session_id == ""
-    if clean_sid:
-        session_cond = or_(session_cond, DatasetItem.lock_session_id == clean_sid)
-    return (DatasetItem.lock_owner == actor_l) & session_cond
-
-
-def available_lock_condition(
-    actor: str = "",
-    session_id: str = "",
-    now: datetime | None = None,
-) -> Any:
-    """Single SQL predicate for items available to a caller."""
-    current = now or utcnow()
-    return or_(
-        DatasetItem.lock_owner == "",
-        DatasetItem.lock_expires_at.is_(None),
-        DatasetItem.lock_expires_at <= current,
-        own_lock_condition(actor, session_id),
-    )
-
-
-def is_lock_active(item: DatasetItem, now: datetime | None = None) -> bool:
-    """Python lock predicate matching ``available_lock_condition``.
-
-    A lock is active only when an owner is present and the expiry is in the
-    future. A missing/empty owner or a NULL expiry means no active lock; this
-    matches the SQL availability predicate (``lock_owner == '' OR
-    lock_expires_at IS NULL OR lock_expires_at <= now``).
-    """
-    if not item.lock_owner or item.lock_expires_at is None:
-        return False
-    current = now or utcnow()
-    return _as_utc(item.lock_expires_at) > current
-
-
-def _serialize_item_payload(
-    item: DatasetItem, ann: Annotation | None
-) -> dict[str, Any]:
-    """Serialize one dataset item (shared by item listing and lease mutations)."""
-    now = utcnow()
-    lock_active = is_lock_active(item, now)
-    mask_token = ""
-    if ann and ann.mask_rel_path:
-        mask_token = ann.mask_token or _mask_token_for(ann.mask_rel_path)
-
-    return {
-        "id": item.id,
-        "dataset_id": item.dataset_id,
-        "token": item.token,
-        "image_token": item.token,
-        "mask_token": mask_token,
-        "name": item.filename,
-        "split": item.split,
-        "width": item.width,
-        "height": item.height,
-        "status": item.status,
-        "lock_owner": item.lock_owner if lock_active else "",
-        "lock_session_id": item.lock_session_id if lock_active else "",
-        "lock_expires_at": int(_as_utc(item.lock_expires_at).timestamp())
-        if (lock_active and item.lock_expires_at)
-        else 0,
-        "boxes": ann.boxes if ann else [],
-        "box_count": len(ann.boxes) if ann else 0,
-        "polygons": ann.polygons if ann else [],
-        "polygon_count": len(ann.polygons) if ann else 0,
-        "brush_masks": (ann.brush_masks or []) if ann else [],
-        "brush_count": len(ann.brush_masks or []) if ann else 0,
-        "annotation_version": int(
-            getattr(item, "annotation_version", 0) or (ann.version if ann else 0)
-        ),
-        "annotation_source": ann.source if ann else "",
-        "annotation_author": ann.author if ann else "",
-        "review_note": item.review_note,
-        "reviewed_by": item.reviewed_by,
-    }
-
-
-async def _serialize_item(db: AsyncSession, item: DatasetItem) -> dict[str, Any]:
-    ann: Annotation | None = None
-    if item.current_annotation_id:
-        ann = await db.get(Annotation, item.current_annotation_id)
-    return _serialize_item_payload(item, ann)
 
 
 async def _lock_item_row(db: AsyncSession, item_id: int) -> DatasetItem | None:
@@ -153,44 +63,6 @@ async def _lock_item_row(db: AsyncSession, item_id: int) -> DatasetItem | None:
             )
         ).scalar_one_or_none()
     return await db.get(DatasetItem, item_id, populate_existing=True)
-
-
-def _check_lock_conflict(
-    item: DatasetItem,
-    now: datetime,
-    actor: str,
-    session_id: str = "",
-) -> tuple[bool, bool]:
-    """Return (has_conflict, same_user_other_tab).
-
-    A missing/empty `client_session_id` must NOT be treated as "matches any
-    session" — that let a caller silently overwrite a lock held by the same
-    account in another tab (or by an MCP agent).
-    """
-    if not is_lock_active(item, now):
-        return False, False
-    actor_l = normalize_actor(actor)
-    if item.lock_owner != actor_l:
-        return True, False
-    clean_sid = normalize_session_id(session_id)
-    if item.lock_session_id and item.lock_session_id != clean_sid:
-        return True, True
-    return False, False
-
-
-def owns_active_lock(
-    item: DatasetItem,
-    actor: str,
-    now: datetime | None = None,
-    session_id: str = "",
-) -> bool:
-    """True when ``item`` is actively leased to this exact actor + session."""
-    current = now or utcnow()
-    return bool(
-        is_lock_active(item, current)
-        and item.lock_owner == normalize_actor(actor)
-        and item.lock_session_id == normalize_session_id(session_id)
-    )
 
 
 def lock_conflict_payload(

@@ -23,6 +23,7 @@ export function useKeyboardShortcuts({
   classes,
   isSeg,
   lockedByOther,
+  verifyBlocked = false,
   canvasReady,
   editing,
   commands,
@@ -59,7 +60,10 @@ export function useKeyboardShortcuts({
   >;
   classes: DatasetClassSpec[] | undefined;
   isSeg: boolean;
+  /** Annotation editing unavailable (locked/other-tab/status read-only/canvas not ready). */
   lockedByOther: boolean;
+  /** Review/verify action blocked; separate from annotation `lockedByOther`. */
+  verifyBlocked?: boolean;
   canvasReady: boolean;
   editing: ShapeEditing;
   commands: WorkbenchShortcutCommands;
@@ -279,7 +283,7 @@ export function useKeyboardShortcuts({
         void claimNextAndSelect();
       } else if (e.key === ' ') {
         e.preventDefault();
-        void verifyAndNext();
+        if (!verifyBlocked) void verifyAndNext();
       } else if (!editingBlocked && e.key === 'Enter' && drawingPoly.length >= 3) {
         e.preventDefault();
         finishPolygon();
@@ -313,7 +317,7 @@ export function useKeyboardShortcuts({
         }
       } else if (e.key === '+' || e.key === '=') {
         e.preventDefault();
-        setZoom((z) => Math.min(8, Number((z * 1.2).toFixed(2))));
+        setZoom((z) => Math.min(32, Number((z * 1.2).toFixed(2))));
       } else if (e.key === '-') {
         e.preventDefault();
         setZoom((z) => Math.max(0.25, Number((z / 1.2).toFixed(2))));
@@ -372,5 +376,6 @@ export function useKeyboardShortcuts({
     twoClickAnchor,
     undo,
     verifyAndNext,
+    verifyBlocked,
   ]);
 }

@@ -4,7 +4,7 @@ import { isItemLocked, isNotFound, lockConflictData } from '../../../../api/erro
 import type { DatasetItem } from '../../../../api/types';
 import type { ActiveBuffer, LeaseEvent, LeaseMachineState, LeasePhase } from './leaseMachine';
 import { createLeaseMachineState, isStatusBlocked, reduceLease } from './leaseMachine';
-import { getItemLeaseState } from './leaseUtils';
+import { getAnnotationReadOnlyInfo, getItemLeaseState } from './leaseUtils';
 import type { LockState } from '../types';
 
 export interface UseWorkbenchLeaseOptions {
@@ -51,9 +51,16 @@ export function useWorkbenchLease({
   const lastKnownSelectedItemRef = useRef<DatasetItem | null>(null);
   const prevDatasetIdRef = useRef(datasetId);
 
+  // When polling drops the selected item from the current page, retain its last page-backed
+  // snapshot immediately (not one render later), so activation never flickers through undefined
+  // and bumps the draft activation epoch for the same item.
   const retainedItem =
-    selectedId !== null && !pageActiveItem && retainedSnapshot?.id === selectedId
-      ? retainedSnapshot
+    selectedId !== null && !pageActiveItem && clearedRetainedIdRef.current !== selectedId
+      ? retainedSnapshot?.id === selectedId
+        ? retainedSnapshot
+        : lastKnownSelectedItemRef.current?.id === selectedId
+          ? lastKnownSelectedItemRef.current
+          : undefined
       : undefined;
   const activeItem: DatasetItem | undefined = pageActiveItem ?? retainedItem;
   const isRetainedActive = Boolean(retainedItem && !pageActiveItem);
@@ -68,18 +75,42 @@ export function useWorkbenchLease({
   const claimedItemIdRef = useRef<number | null>(null);
   const intentionallyReleasedRef = useRef<Set<number>>(new Set());
   const reclaimInFlightRef = useRef(false);
+  // Claim request ownership: monotonically increasing token plus a lease-state epoch. Async claim
+  // replies from an older request/activation must never overwrite a newer lease decision.
+  const claimAttemptSeqRef = useRef(0);
+  const leaseEpochRef = useRef(0);
+  const pollAttemptRef = useRef(0);
+  const revalidationAttemptRef = useRef(0);
   const patchPageItemRef = useRef(patchPageItem);
   patchPageItemRef.current = patchPageItem;
   const onServerVersionRef = useRef(onServerVersion);
   onServerVersionRef.current = onServerVersion;
 
   const commitMachine = useCallback((next: LeaseMachineState) => {
+    const prev = machineRef.current;
+    const ownershipChanged =
+      prev.hasLease !== next.hasLease ||
+      prev.claimedItemId !== next.claimedItemId ||
+      prev.needsRevalidation !== next.needsRevalidation ||
+      prev.leaseInvalid !== next.leaseInvalid ||
+      prev.retainedVerifiedId !== next.retainedVerifiedId ||
+      prev.buffer.activeItem?.id !== next.buffer.activeItem?.id ||
+      prev.buffer.backing !== next.buffer.backing ||
+      prev.buffer.leaseState !== next.buffer.leaseState ||
+      prev.intentionallyReleased !== next.intentionallyReleased ||
+      prev.lockState !== next.lockState;
+    if (ownershipChanged) leaseEpochRef.current += 1;
     machineRef.current = next;
     hasLeaseRef.current = next.hasLease;
     claimedItemIdRef.current = next.claimedItemId;
     intentionallyReleasedRef.current = next.intentionallyReleased;
     reclaimInFlightRef.current = next.reclaimInFlight;
     setMachine(next);
+  }, []);
+
+  const beginClaimAttempt = useCallback(() => {
+    claimAttemptSeqRef.current += 1;
+    return { id: claimAttemptSeqRef.current, epoch: leaseEpochRef.current };
   }, []);
 
   const applyEvent = useCallback(
@@ -225,17 +256,35 @@ export function useWorkbenchLease({
 
   // --- Active buffer sync: claim on select / verify retained snapshots ---
   useEffect(() => {
+    const heldBefore = hasLeaseRef.current ? claimedItemIdRef.current : null;
     const result = applyEvent({
       type: 'activate',
       item: activeItem,
       backing: isRetainedActive ? 'retained' : 'page',
     });
+    // Any local lease the transition dropped (approved target, retained/blocked snapshot, cleared
+    // selection) must also be released on the server instead of lingering for the full TTL.
+    if (heldBefore !== null) {
+      const stillHeld = result.state.hasLease && result.state.claimedItemId === heldBefore;
+      const verifyingSame =
+        result.state.buffer.leaseState === 'verifying' && activeItemId === heldBefore;
+      if (!stillHeld && !verifyingSame) {
+        void api.releaseItem({ itemId: heldBefore, clientSessionId }).catch(() => {});
+      }
+    }
     if (!result.effects.length || activeItemId === null) return;
     const itemId = activeItemId;
     const isRetained = isRetainedActive;
+    const attempt = beginClaimAttempt();
     let cancelled = false;
 
     const adoptClaimResult = (item: DatasetItem | undefined, retained: boolean) => {
+      // Never lease an approved item (or a retained snapshot that became review-blocked).
+      if (item && (item.status === 'approved' || (retained && isStatusBlocked(item.status)))) {
+        patchItem(item);
+        void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
+        return;
+      }
       applyEvent({ type: 'claimSucceeded', itemId, retained });
       if (item) {
         if (!isDirtyRef.current) {
@@ -248,27 +297,33 @@ export function useWorkbenchLease({
     void api
       .claimItem({ itemId, clientSessionId })
       .then((res) => {
-        if (cancelled) {
-          // The effect re-ran (or the item unmounted) before the claim resolved. If we are still
-          // on this item with the same session, adopt the just-granted lease; otherwise release it
-          // so it is not stranded for the full 180s TTL.
-          const stillCurrent =
-            mountedRef.current &&
-            currentItemIdRef.current === itemId &&
-            clientSessionIdRef.current === clientSessionId;
-          const alreadyLeased = hasLeaseRef.current && claimedItemIdRef.current === itemId;
-          if (!alreadyLeased) {
-            const view = currentLeaseViewRef.current;
-            const nowRetained = view.isRetained && view.activeItemId === itemId;
-            const nowBlocked = nowRetained && view.blocked;
-            const releasedNow = intentionallyReleasedRef.current.has(itemId);
-            if (stillCurrent && !releasedNow && !nowBlocked) {
-              adoptClaimResult(res.item, nowRetained);
-            } else {
-              if (claimedItemIdRef.current === itemId) applyEvent({ type: 'clearLease', itemId });
-              applyEvent({ type: 'retainedSnapshotCleared', itemId });
-              void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
-            }
+        const stillCurrent =
+          mountedRef.current &&
+          currentItemIdRef.current === itemId &&
+          clientSessionIdRef.current === clientSessionId;
+        const alreadyLeased = hasLeaseRef.current && claimedItemIdRef.current === itemId;
+        const newerAttempt = attempt.id !== claimAttemptSeqRef.current;
+        const attemptStale = attempt.epoch !== leaseEpochRef.current;
+        if (cancelled || newerAttempt || attemptStale) {
+          // The activation effect re-ran, a newer claim owns the item, or lease ownership moved on
+          // while this claim was in flight. Never overwrite the newer decision; adopt only when
+          // this is still a valid, wanted grant and no newer request is handling it.
+          if (alreadyLeased) return;
+          if (stillCurrent && newerAttempt) return;
+          const view = currentLeaseViewRef.current;
+          const viewMatches = view.activeItemId === itemId;
+          const nowRetained = view.isRetained && viewMatches;
+          const nowApproved =
+            (viewMatches && view.status === 'approved') || res.item?.status === 'approved';
+          const nowBlockedRetained =
+            nowRetained && (view.blocked || isStatusBlocked(res.item?.status));
+          const releasedNow = intentionallyReleasedRef.current.has(itemId);
+          if (stillCurrent && !releasedNow && !nowApproved && !nowBlockedRetained) {
+            adoptClaimResult(res.item, nowRetained);
+          } else {
+            if (claimedItemIdRef.current === itemId) applyEvent({ type: 'clearLease', itemId });
+            applyEvent({ type: 'retainedSnapshotCleared', itemId });
+            void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
           }
           return;
         }
@@ -284,6 +339,14 @@ export function useWorkbenchLease({
       })
       .catch((err) => {
         if (cancelled) return;
+        if (
+          attempt.id !== claimAttemptSeqRef.current ||
+          attempt.epoch !== leaseEpochRef.current ||
+          (hasLeaseRef.current && claimedItemIdRef.current === itemId)
+        ) {
+          // A newer claim/lease owns the active item; an old failure must not clear it.
+          return;
+        }
         const locked = isItemLocked(err);
         applyEvent({
           type: 'claimFailed',
@@ -305,6 +368,7 @@ export function useWorkbenchLease({
     isRetainedActive,
     clientSessionId,
     applyEvent,
+    beginClaimAttempt,
     notifyLeaseError,
     patchItem,
   ]);
@@ -329,38 +393,72 @@ export function useWorkbenchLease({
 
     applyEvent({ type: 'clearLock' });
     // Never auto-reclaim an item whose lease we deliberately released (submit / reject /
-    // rollback) or one that is awaiting review/approved — otherwise polling re-locks it right
-    // after the user handed it off.
+    // rollback), one awaiting review/approved, or one currently being revalidated. Without the
+    // revalidation guard, poll auto-reclaim and guarded revalidation could race two claimItem POSTs.
+    const machineNow = machineRef.current;
     const autoClaimAllowed =
-      !isStatusBlocked(activeStatus) && !intentionallyReleasedRef.current.has(itemId);
-    if (!owner && !hasLeaseRef.current && !reclaimInFlightRef.current && autoClaimAllowed) {
+      !isStatusBlocked(activeStatus) &&
+      !machineNow.leaseInvalid &&
+      !intentionallyReleasedRef.current.has(itemId);
+    const revalidationPending =
+      machineNow.needsRevalidation || revalidationAttemptRef.current !== 0;
+    const phase = machineNow.buffer.leaseState;
+    if (
+      !owner &&
+      !hasLeaseRef.current &&
+      !reclaimInFlightRef.current &&
+      !revalidationPending &&
+      phase !== 'claiming' &&
+      phase !== 'verifying' &&
+      autoClaimAllowed
+    ) {
       let cancelled = false;
-      applyEvent({ type: 'reclaimStarted' });
-      const adoptPollResult = (item: DatasetItem | undefined) => {
+      applyEvent({ type: 'reclaimStarted', itemId });
+      const attempt = beginClaimAttempt();
+      pollAttemptRef.current = attempt.id;
+      const adoptPollResult = (item: DatasetItem | undefined, patch = true) => {
+        if (item && isStatusBlocked(item.status)) {
+          if (patch) patchItem(item);
+          void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
+          return;
+        }
         applyEvent({ type: 'claimSucceeded', itemId, retained: false });
         if (item) {
           if (!isDirtyRef.current) onServerVersionRef.current?.(itemId, item.annotation_version || 0, 'max');
-          patchItem(item);
+          if (patch) patchItem(item);
         }
       };
       void api
         .claimItem({ itemId, clientSessionId })
         .then((res) => {
-          if (cancelled) {
-            // A poll updating lock fields (e.g. it already seeing our claim) re-ran this effect
-            // while the claim was in flight. Adopt the lease if we are still on the same item and
-            // session; otherwise release the just-acquired lock instead of leaking it for 180s.
-            const stillCurrent =
-              mountedRef.current &&
-              currentItemIdRef.current === itemId &&
-              clientSessionIdRef.current === clientSessionId;
-            const alreadyLeased = hasLeaseRef.current && claimedItemIdRef.current === itemId;
+          const stillCurrent =
+            mountedRef.current &&
+            currentItemIdRef.current === itemId &&
+            clientSessionIdRef.current === clientSessionId;
+          const alreadyLeased = hasLeaseRef.current && claimedItemIdRef.current === itemId;
+          const newerAttempt = attempt.id !== claimAttemptSeqRef.current;
+          const epochChanged = attempt.epoch !== leaseEpochRef.current;
+          if (cancelled || newerAttempt || epochChanged) {
+            // A poll updating lock fields may re-run this effect while the claim is in flight, or
+            // a newer claim/revalidation may have taken ownership. Never overwrite a newer lease
+            // decision; release only a grant that is no longer wanted.
+            if (alreadyLeased) return;
+            if (stillCurrent && newerAttempt) return;
+            const view = currentLeaseViewRef.current;
+            const scopeBlocked =
+              (view.activeItemId === itemId && isStatusBlocked(view.status)) ||
+              isStatusBlocked(res.item?.status);
+            if (stillCurrent && machineRef.current.needsRevalidation) return;
+            if (stillCurrent && !intentionallyReleasedRef.current.has(itemId) && !scopeBlocked) {
+              adoptPollResult(res.item, !newerAttempt && !epochChanged);
+            } else {
+              void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
+            }
+            return;
+          }
+          if (!mountedRef.current || currentItemIdRef.current !== itemId || clientSessionIdRef.current !== clientSessionId) {
             if (!alreadyLeased) {
-              if (stillCurrent && !intentionallyReleasedRef.current.has(itemId)) {
-                adoptPollResult(res.item);
-              } else {
-                void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
-              }
+              void api.releaseItem({ itemId, clientSessionId }).catch(() => {});
             }
             return;
           }
@@ -368,6 +466,15 @@ export function useWorkbenchLease({
         })
         .catch((err) => {
           if (cancelled) return;
+          if (
+            attempt.id !== claimAttemptSeqRef.current ||
+            attempt.epoch !== leaseEpochRef.current ||
+            (hasLeaseRef.current && claimedItemIdRef.current === itemId)
+          ) {
+            // Stale poll failure: a newer claim/lease already succeeded or superseded this attempt.
+            return;
+          }
+          if (!mountedRef.current || currentItemIdRef.current !== itemId || clientSessionIdRef.current !== clientSessionId) return;
           if (isItemLocked(err)) {
             applyEvent({
               type: 'claimFailed',
@@ -388,7 +495,10 @@ export function useWorkbenchLease({
           notifyLeaseError(err);
         })
         .finally(() => {
-          applyEvent({ type: 'reclaimFinished' });
+          if (pollAttemptRef.current === attempt.id) {
+            pollAttemptRef.current = 0;
+            applyEvent({ type: 'reclaimFinished', itemId });
+          }
         });
       return () => {
         cancelled = true;
@@ -404,6 +514,7 @@ export function useWorkbenchLease({
     isRetainedActive,
     meLogin,
     applyEvent,
+    beginClaimAttempt,
     notifyLeaseError,
     patchItem,
   ]);
@@ -411,42 +522,233 @@ export function useWorkbenchLease({
   // --- 60-second heartbeat to renew active 180s lease while tab is visible ---
   useEffect(() => {
     if (!activeItemId) return;
+    const itemId = activeItemId;
+    const sid = clientSessionId;
+    let cancelled = false;
     const timer = window.setInterval(() => {
       if (
+        cancelled ||
+        !mountedRef.current ||
+        currentItemIdRef.current !== itemId ||
+        clientSessionIdRef.current !== sid ||
         !hasLeaseRef.current ||
-        claimedItemIdRef.current !== activeItemId ||
+        claimedItemIdRef.current !== itemId ||
         document.visibilityState !== 'visible'
       ) {
         return;
       }
+      const epochAtSend = leaseEpochRef.current;
       void api
-        .claimItem({ itemId: activeItemId, clientSessionId })
+        .claimItem({ itemId, clientSessionId: sid })
         .then(() => {
-          if (claimedItemIdRef.current === activeItemId) {
-            applyEvent({ type: 'heartbeatSucceeded', itemId: activeItemId });
+          if (
+            cancelled ||
+            epochAtSend !== leaseEpochRef.current ||
+            !mountedRef.current ||
+            currentItemIdRef.current !== itemId ||
+            clientSessionIdRef.current !== sid ||
+            claimedItemIdRef.current !== itemId
+          ) {
+            return;
           }
+          applyEvent({ type: 'heartbeatSucceeded', itemId });
         })
         .catch((err) => {
+          if (
+            cancelled ||
+            epochAtSend !== leaseEpochRef.current ||
+            !mountedRef.current ||
+            currentItemIdRef.current !== itemId ||
+            clientSessionIdRef.current !== sid ||
+            claimedItemIdRef.current !== itemId
+          ) {
+            return;
+          }
           if (isItemLocked(err)) {
             applyEvent({
               type: 'heartbeatFailed',
-              itemId: activeItemId,
+              itemId,
               failure: 'locked',
               lock: lockConflictData(err),
             });
             return;
           }
-          // Non-409 renewal failure: drop the lease belief so editing stops, and notify.
+          // Non-409 renewal failure: invalidate the lease belief so editing stops immediately
+          // (read-only `released` phase) and queue a guarded revalidation retry.
           applyEvent({
             type: 'heartbeatFailed',
-            itemId: activeItemId,
+            itemId,
             failure: isNotFound(err) ? 'not_found' : 'network',
           });
           notifyLeaseError(err);
         });
     }, 60_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [activeItemId, clientSessionId, applyEvent, notifyLeaseError]);
+
+  // --- Guarded revalidation after a transient heartbeat failure ---
+  useEffect(() => {
+    if (!machine.needsRevalidation || activeItemId === null) return;
+    const itemId = activeItemId;
+    const sid = clientSessionId;
+    let active = true;
+    let inFlight = false;
+    let timer: number | null = null;
+    let activeAttemptId = 0;
+
+    const clearActiveAttempt = () => {
+      if (activeAttemptId !== 0 && revalidationAttemptRef.current === activeAttemptId) {
+        revalidationAttemptRef.current = 0;
+      }
+      activeAttemptId = 0;
+    };
+
+    const schedule = (delay: number) => {
+      if (!active) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        attempt();
+      }, delay);
+    };
+
+    const attempt = () => {
+      if (!active || inFlight || !mountedRef.current) return;
+      if (revalidationAttemptRef.current !== 0) return;
+      if (currentItemIdRef.current !== itemId || clientSessionIdRef.current !== sid) return;
+      if (!machineRef.current.needsRevalidation) return;
+      if (intentionallyReleasedRef.current.has(itemId)) return;
+      const view = currentLeaseViewRef.current;
+      if (view.activeItemId !== itemId || view.status === 'approved') return;
+      if (document.visibilityState !== 'visible') {
+        schedule(5_000);
+        return;
+      }
+      inFlight = true;
+      const claimAttempt = beginClaimAttempt();
+      activeAttemptId = claimAttempt.id;
+      revalidationAttemptRef.current = claimAttempt.id;
+      void api
+        .claimItem({ itemId, clientSessionId: sid })
+        .then((res) => {
+          inFlight = false;
+          clearActiveAttempt();
+          const sameScope =
+            mountedRef.current &&
+            currentItemIdRef.current === itemId &&
+            clientSessionIdRef.current === sid;
+          const stillActive = sameScope && activeItemRef.current?.id === itemId;
+          const responseItem = res.item;
+          const currentView = currentLeaseViewRef.current;
+          const explicitReject =
+            !sameScope ||
+            !stillActive ||
+            intentionallyReleasedRef.current.has(itemId) ||
+            responseItem?.status === 'approved' ||
+            currentView.status === 'approved' ||
+            (currentView.isRetained && currentView.activeItemId === itemId && isStatusBlocked(currentView.status));
+          const alreadyHeld = sameScope && hasLeaseRef.current && claimedItemIdRef.current === itemId;
+          if (explicitReject) {
+            if (responseItem && sameScope && stillActive) patchItem(responseItem);
+            if (!alreadyHeld) {
+              const newerAttempt = claimAttempt.id !== claimAttemptSeqRef.current;
+              const rejectingByState =
+                intentionallyReleasedRef.current.has(itemId) ||
+                responseItem?.status === 'approved' ||
+                currentView.status === 'approved' ||
+                (currentView.isRetained && currentView.activeItemId === itemId && isStatusBlocked(currentView.status));
+              if (!(newerAttempt && sameScope && stillActive && !rejectingByState)) {
+                void api.releaseItem({ itemId, clientSessionId: sid }).catch(() => {});
+              }
+            }
+            return;
+          }
+          if (alreadyHeld) {
+            // Another guarded path already restored this lease; ignore the duplicate grant.
+            return;
+          }
+          const superseded =
+            !active ||
+            claimAttempt.id !== claimAttemptSeqRef.current ||
+            claimAttempt.epoch !== leaseEpochRef.current;
+          const retainedNow = currentView.isRetained && currentView.activeItemId === itemId;
+          applyEvent({ type: 'claimSucceeded', itemId, retained: retainedNow });
+          if (responseItem && !superseded) {
+            if (!isDirtyRef.current) {
+              onServerVersionRef.current?.(itemId, responseItem.annotation_version || 0, 'max');
+            }
+            patchItem(responseItem);
+          }
+        })
+        .catch((err) => {
+          inFlight = false;
+          clearActiveAttempt();
+          if (!active || !mountedRef.current) return;
+          if (currentItemIdRef.current !== itemId || clientSessionIdRef.current !== sid) return;
+          if (!machineRef.current.needsRevalidation) return;
+          if (hasLeaseRef.current && claimedItemIdRef.current === itemId) return;
+          if (
+            claimAttempt.id !== claimAttemptSeqRef.current ||
+            claimAttempt.epoch !== leaseEpochRef.current
+          ) {
+            // A newer lease decision superseded this attempt; do not let its failure clear it.
+            return;
+          }
+          if (isItemLocked(err)) {
+            applyEvent({
+              type: 'claimFailed',
+              itemId,
+              backing: currentLeaseViewRef.current.isRetained ? 'retained' : 'page',
+              failure: 'locked',
+              lock: lockConflictData(err),
+            });
+            return;
+          }
+          if (isNotFound(err)) {
+            // Deleted/missing item is terminal: stop retrying and stay read-only (`released`).
+            applyEvent({
+              type: 'claimFailed',
+              itemId,
+              backing: currentLeaseViewRef.current.isRetained ? 'retained' : 'page',
+              failure: 'not_found',
+            });
+            notifyLeaseError(err);
+            return;
+          }
+          notifyLeaseError(err);
+          schedule(5_000);
+        });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      attempt();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    schedule(5_000);
+    return () => {
+      active = false;
+      clearActiveAttempt();
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [
+    machine.needsRevalidation,
+    activeItemId,
+    clientSessionId,
+    applyEvent,
+    beginClaimAttempt,
+    isRetainedActive,
+    notifyLeaseError,
+    patchItem,
+  ]);
 
   // --- Public commands ---
   const markIntentionalRelease = useCallback(
@@ -459,6 +761,13 @@ export function useWorkbenchLease({
   const clearLease = useCallback(
     (itemId?: number) => {
       applyEvent({ type: 'clearLease', itemId });
+    },
+    [applyEvent],
+  );
+
+  const markLeaseInvalid = useCallback(
+    (itemId: number) => {
+      applyEvent({ type: 'markLeaseInvalid', itemId });
     },
     [applyEvent],
   );
@@ -570,6 +879,12 @@ export function useWorkbenchLease({
     leaseState: machine.buffer.leaseState,
   };
   const leaseState: LeasePhase = machine.buffer.leaseState;
+  const annotationReadOnlyInfo = getAnnotationReadOnlyInfo({
+    status: activeItem?.status,
+    lockedByOther,
+    retainedReadOnly,
+    leaseState,
+  });
 
   return {
     // Active buffer + derived item
@@ -586,11 +901,17 @@ export function useWorkbenchLease({
     isSameUserOtherTab,
     lockState,
     hasLease: machine.hasLease,
+    needsRevalidation: machine.needsRevalidation,
+    leaseInvalid: machine.leaseInvalid,
+    annotationReadOnly: annotationReadOnlyInfo.readOnly,
+    annotationReadOnlyReasons: annotationReadOnlyInfo.reasons,
+    statusBlocked: annotationReadOnlyInfo.statusBlocked,
     // Commands
     patchItem,
     clearRetainedSnapshot,
     markIntentionalRelease,
     clearLease,
+    markLeaseInvalid,
     markLeaseHeld,
     markLockedByOther,
     clearLockState,

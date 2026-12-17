@@ -244,6 +244,12 @@ export function useBrushPainting({
   const continueStroke = (norm: [number, number]) => {
     const s = strokeRef.current;
     if (!s) return;
+    if (lockedByOther || s.entry.itemId !== activeItemId) {
+      // Lease lost / item switched mid-stroke: drop the live bitmap instead of painting on.
+      abortStroke();
+      drawRef.current();
+      return;
+    }
     const x = norm[0] * s.width;
     const y = norm[1] * s.height;
     const dirty = paintBrushLine(
@@ -267,6 +273,13 @@ export function useBrushPainting({
   const endStroke = () => {
     const s = strokeRef.current;
     if (!s) return;
+    if (lockedByOther || s.entry.itemId !== activeItemId) {
+      // Never commit a stroke whose lease/read-only state invalidated mid-gesture; clean up the
+      // offscreen bitmap cache and let the committed draft RLE stand.
+      abortStroke();
+      drawRef.current();
+      return;
+    }
     strokeRef.current = null;
     cancelScheduledDraw();
 

@@ -158,18 +158,19 @@ async def test_curation_and_annotation_lifecycle(test_env):
     )
     assert r_bad.status_code == 400
 
-    # Valid YOLO annotation v1 & v2 + rollback to v1 + human review approved
+    # Valid YOLO draft annotation v1 & v2 + rollback to v1 + human review approved.
+    # Drafts keep the item editable; submitted / approved items are protected from writes.
     assert (
         await client.post(
             f"/api/datasets/items/{yolo_item['id']}/annotations",
-            json={"boxes": [{"cls": 0, "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.3}], "note": "v1"},
+            json={"boxes": [{"cls": 0, "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.3}], "note": "v1", "as_draft": True},
             cookies=l3_cookies,
         )
     ).status_code == 200
     assert (
         await client.post(
             f"/api/datasets/items/{yolo_item['id']}/annotations",
-            json={"boxes": [{"cls": 0, "cx": 0.4, "cy": 0.4, "w": 0.1, "h": 0.1}], "note": "v2"},
+            json={"boxes": [{"cls": 0, "cx": 0.4, "cy": 0.4, "w": 0.1, "h": 0.1}], "note": "v2", "as_draft": True},
             cookies=l3_cookies,
         )
     ).status_code == 200
@@ -199,7 +200,7 @@ async def test_curation_and_annotation_lifecycle(test_env):
     # Seg polygon annotation -> rasterizes single-channel PNG mask with pixel value == class_id (1)
     r_seg_ann = await client.post(
         f"/api/datasets/items/{seg_item['id']}/annotations",
-        json={"polygons": [{"cls": 1, "points": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]}], "auto_approve": True},
+        json={"polygons": [{"cls": 1, "points": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]}], "as_draft": True},
         cookies=l3_cookies,
     )
     assert r_seg_ann.status_code == 200
@@ -230,7 +231,7 @@ async def test_curation_and_annotation_lifecycle(test_env):
 
     r_seg_new_cls = await client.post(
         f"/api/datasets/items/{seg_item['id']}/annotations",
-        json={"polygons": [{"cls": 2, "points": [[0.2, 0.2], [0.6, 0.2], [0.6, 0.6], [0.2, 0.6]]}]},
+        json={"polygons": [{"cls": 2, "points": [[0.2, 0.2], [0.6, 0.2], [0.6, 0.6], [0.2, 0.6]]}], "as_draft": True},
         cookies=l3_cookies,
     )
     assert r_seg_new_cls.status_code == 200

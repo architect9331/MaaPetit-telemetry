@@ -77,6 +77,39 @@ jobs:
           TEST_DATABASE_URL: postgresql+asyncpg://maapetit:maapetit@127.0.0.1:5432/maapetit_test
         run: uv --directory backend run --python 3.12 pytest -v
 
+  deslop:
+    name: Deslop Architecture Debt Gate
+    runs-on: ubuntu-latest
+    env:
+      DESLOP_VERSION: v0.3.0
+      DESLOP_TARBALL: deslop-please-x86_64-unknown-linux-musl-v0.3.0.tar.gz
+      # sha256 of the release tarball above (not the extracted binary).
+      DESLOP_SHA256: e14473cc75c707dbfb277cecebc336ba88de27412dfc534da69b24513ac98676
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deslop-please v0.3.0 (musl)
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/deslop-please"
+          tarball="$RUNNER_TEMP/$DESLOP_TARBALL"
+          mkdir -p "$install_dir"
+          curl -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/deterministic-machines/deslop-please/releases/download/$DESLOP_VERSION/$DESLOP_TARBALL"
+          echo "$DESLOP_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$install_dir"
+          "$install_dir/deslop-please" --version
+          echo "DESLOP_PLEASE_BIN=$install_dir/deslop-please" >> "$GITHUB_ENV"
+      - name: Check backend diagnostics (Python)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          "$DESLOP_PLEASE_BIN" --lang python --allow .deslop-please.allow --json
+      - name: Check frontend diagnostics (TypeScript)
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          "$DESLOP_PLEASE_BIN" --lang typescript --allow .deslop-please.allow --json
+
   frontend:
     name: Frontend Tests, Typecheck & Build
     runs-on: ubuntu-latest

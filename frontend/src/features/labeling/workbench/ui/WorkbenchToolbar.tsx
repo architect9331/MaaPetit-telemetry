@@ -8,6 +8,7 @@ export function WorkbenchToolbar({
   currentIdx,
   itemsLength,
   editBlocked,
+  verifyBlocked,
   tool,
   isDirty,
   hasActiveItem,
@@ -40,6 +41,8 @@ export function WorkbenchToolbar({
   currentIdx: number;
   itemsLength: number;
   editBlocked: boolean;
+  /** Blocks review/verify only (in_review is annotation-read-only yet still reviewable). */
+  verifyBlocked: boolean;
   tool: ToolMode;
   isDirty: boolean;
   hasActiveItem: boolean;
@@ -171,7 +174,7 @@ export function WorkbenchToolbar({
         label="通过"
         shortcut="Space"
         accent
-        disabled={!hasActiveItem || editBlocked || submitPending || reviewPending}
+        disabled={!hasActiveItem || verifyBlocked || submitPending || reviewPending}
         onClick={onVerify}
       />
 

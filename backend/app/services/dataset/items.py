@@ -15,13 +15,64 @@ from app.db.models import Annotation, Dataset, DatasetItem
 from app.services.dataset_common import (
     INT32_MAX,
     _IN_CHUNK,
+    _as_utc,
     _chunked,
+    _mask_token_for,
 )
 from app.services.dataset.datasets import _dataset_dict
-from app.services.dataset.leases import (
-    _serialize_item_payload,
+from app.services.dataset.locking import (
     available_lock_condition,
+    is_lock_active,
 )
+
+
+def _serialize_item_payload(
+    item: DatasetItem, ann: Annotation | None
+) -> dict[str, Any]:
+    """Serialize one dataset item (shared by item listing and lease mutations)."""
+    now = utcnow()
+    lock_active = is_lock_active(item, now)
+    mask_token = ""
+    if ann and ann.mask_rel_path:
+        mask_token = ann.mask_token or _mask_token_for(ann.mask_rel_path)
+
+    return {
+        "id": item.id,
+        "dataset_id": item.dataset_id,
+        "token": item.token,
+        "image_token": item.token,
+        "mask_token": mask_token,
+        "name": item.filename,
+        "split": item.split,
+        "width": item.width,
+        "height": item.height,
+        "status": item.status,
+        "lock_owner": item.lock_owner if lock_active else "",
+        "lock_session_id": item.lock_session_id if lock_active else "",
+        "lock_expires_at": int(_as_utc(item.lock_expires_at).timestamp())
+        if (lock_active and item.lock_expires_at)
+        else 0,
+        "boxes": ann.boxes if ann else [],
+        "box_count": len(ann.boxes) if ann else 0,
+        "polygons": ann.polygons if ann else [],
+        "polygon_count": len(ann.polygons) if ann else 0,
+        "brush_masks": (ann.brush_masks or []) if ann else [],
+        "brush_count": len(ann.brush_masks or []) if ann else 0,
+        "annotation_version": int(
+            getattr(item, "annotation_version", 0) or (ann.version if ann else 0)
+        ),
+        "annotation_source": ann.source if ann else "",
+        "annotation_author": ann.author if ann else "",
+        "review_note": item.review_note,
+        "reviewed_by": item.reviewed_by,
+    }
+
+
+async def _serialize_item(db: AsyncSession, item: DatasetItem) -> dict[str, Any]:
+    ann: Annotation | None = None
+    if item.current_annotation_id:
+        ann = await db.get(Annotation, item.current_annotation_id)
+    return _serialize_item_payload(item, ann)
 
 
 async def query_dataset_items(
