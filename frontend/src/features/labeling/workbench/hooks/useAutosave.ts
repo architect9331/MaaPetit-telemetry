@@ -45,10 +45,29 @@ export function useAutosave({
   const handleSubmitError = useCallback(
     (err: unknown, intent: 'draft' | 'review' | 'approve'): boolean => {
       if (err instanceof ApiError && err.status === 409) {
+        const refreshAfterStatusConflict = (item: DatasetItem) => {
+          setConflictModal(null);
+          patchItemInCacheRef.current(item);
+          qc.invalidateQueries({ queryKey: ['dataset-items', item.dataset_id || latestSaveRef.current.datasetId] });
+          notify('样本状态已变更，已刷新最新数据，请确认后再操作');
+        };
+        if (err.data?.error === 'status_conflict' && err.data?.item) {
+          // Another session reviewed the item: never open the merge/overwrite modal here, since
+          // overwriting would silently revert an already-approved item by writing a new version.
+          refreshAfterStatusConflict(err.data.item as DatasetItem);
+          return true;
+        }
         if (err.data?.error === 'version_conflict' && err.data?.item) {
+          const serverVersion = Number(err.data.server_version ?? err.data.item.annotation_version ?? 0);
+          if (serverVersion === loadedVersionRef.current) {
+            // Same version reported as conflicting (stale/legacy backend): a merge modal would be
+            // self-contradictory, so refresh and ask the user to confirm instead.
+            refreshAfterStatusConflict(err.data.item as DatasetItem);
+            return true;
+          }
           setConflictModal({
             baseVersion: loadedVersionRef.current,
-            serverVersion: Number(err.data.server_version ?? err.data.item.annotation_version ?? 0),
+            serverVersion,
             serverItem: err.data.item as DatasetItem,
             intent,
           });
@@ -68,7 +87,17 @@ export function useAutosave({
       }
       return false;
     },
-    [claimedItemIdRef, hasLeaseRef, loadedVersionRef, notify, setConflictModal, setLockState],
+    [
+      claimedItemIdRef,
+      hasLeaseRef,
+      latestSaveRef,
+      loadedVersionRef,
+      notify,
+      patchItemInCacheRef,
+      qc,
+      setConflictModal,
+      setLockState,
+    ],
   );
 
   const releaseKeepalive = useCallback(
@@ -364,7 +393,15 @@ export function useAutosave({
           sameUserOtherTab: Boolean(err.data?.same_user_other_tab),
           expiresAt: Number(err.data?.lock_expires_at || 0),
         });
+        return null;
       }
+      // 404/500/network (or unexpected 409): clear stale lease state instead of silently
+      // swallowing the failure, and tell the user so they can retry.
+      hasLeaseRef.current = false;
+      claimedItemIdRef.current = null;
+      notify(
+        err instanceof ApiError && err.message ? `恢复编辑锁失败：${err.message}` : '恢复编辑锁失败，请检查网络后重试',
+      );
       return null;
     });
     if (!res) return;
@@ -398,6 +435,7 @@ export function useAutosave({
     latestSaveRef,
     me.login,
     mountedRef,
+    notify,
     patchItemInCacheRef,
     qc,
     setLockState,

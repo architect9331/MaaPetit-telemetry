@@ -52,7 +52,7 @@ export function AnnotationPanel({
   onDelete: (idx: number) => void;
 }) {
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-y-auto border-b border-[var(--border)]">
+    <div className="flex-1 min-h-0 flex flex-col overflow-y-auto">
       <div className="p-3 border-b border-[var(--border)] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <label className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text)] cursor-pointer shrink-0">

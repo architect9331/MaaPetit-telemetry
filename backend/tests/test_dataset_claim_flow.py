@@ -177,10 +177,14 @@ async def test_review_rejects_stale_status_or_annotation_version(test_env):
     )
     assert stale_status.status_code == 409
     stale_status_body = stale_status.json()
-    assert stale_status_body["error"] == "version_conflict"
+    assert stale_status_body["error"] == "status_conflict"
+    assert stale_status_body["expected_status"] == "in_review"
+    assert stale_status_body["server_status"] == "approved"
     assert stale_status_body["server_version"] == 1
-    assert stale_status_body["base_version"] == 1
     assert stale_status_body["item"]["id"] == ids[1]
+    # A status-only conflict must not look like annotation content drift, which
+    # is what clients use to decide whether to open the merge dialog.
+    assert "base_version" not in stale_status_body
 
 
 async def _seed_reviewable_item(
@@ -209,6 +213,58 @@ async def _seed_reviewable_item(
         item.current_annotation_id = annotation.id
         await db.commit()
     return ids[0]
+
+
+@pytest.mark.asyncio
+async def test_review_status_conflict_without_base_version(test_env):
+    client = test_env["client"]
+    owner = test_env["cookie_for"]("architect9331", "owner")
+    item_id = await _seed_reviewable_item(
+        test_env, "review_status_only_ds", status="approved", version=2
+    )
+
+    res = await client.post(
+        f"/api/datasets/items/{item_id}/review",
+        json={"decision": "approved", "expected_status": "in_review"},
+        cookies=owner,
+    )
+    assert res.status_code == 409
+    body = res.json()
+    assert body["ok"] is False
+    assert body["error"] == "status_conflict"
+    assert body["expected_status"] == "in_review"
+    assert body["server_status"] == "approved"
+    assert body["server_version"] == 2
+    assert body["item"]["id"] == item_id
+    assert "base_version" not in body
+
+
+@pytest.mark.asyncio
+async def test_review_status_conflict_takes_precedence_over_version_conflict(test_env):
+    client = test_env["client"]
+    owner = test_env["cookie_for"]("architect9331", "owner")
+    item_id = await _seed_reviewable_item(
+        test_env, "review_both_conflicts_ds", status="approved", version=2
+    )
+
+    res = await client.post(
+        f"/api/datasets/items/{item_id}/review",
+        json={
+            "decision": "approved",
+            "base_version": 1,
+            "expected_status": "in_review",
+        },
+        cookies=owner,
+    )
+    assert res.status_code == 409
+    body = res.json()
+    assert body["ok"] is False
+    assert body["error"] == "status_conflict"
+    assert body["expected_status"] == "in_review"
+    assert body["server_status"] == "approved"
+    assert body["server_version"] == 2
+    assert body["item"]["id"] == item_id
+    assert "base_version" not in body
 
 
 @pytest.mark.asyncio

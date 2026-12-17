@@ -51,7 +51,6 @@ interface DragSession {
   pointerId: number;
   startY: number;
   startHeight: number;
-  lastHeight: number;
 }
 
 export interface WorkbenchImageListHeight {
@@ -133,7 +132,6 @@ export function useWorkbenchImageListHeight(datasetId: string): WorkbenchImageLi
         pointerId: event.pointerId,
         startY: event.clientY,
         startHeight,
-        lastHeight: startHeight,
       };
       lastHeightRef.current = startHeight;
       setDesiredHeight(startHeight);
@@ -151,25 +149,41 @@ export function useWorkbenchImageListHeight(datasetId: string): WorkbenchImageLi
         drag.startHeight - (event.clientY - drag.startY),
         containerHeight,
       );
-      drag.lastHeight = next;
       lastHeightRef.current = next;
       setDesiredHeight(next);
     },
     [containerHeight],
   );
 
-  const finishDrag = useCallback(
+  const endDrag = useCallback((event: PointerEvent<HTMLDivElement>): DragSession | null => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    dragRef.current = null;
+    setDragging(false);
+    return drag;
+  }, []);
+
+  const onPointerUp = useCallback(
     (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      dragRef.current = null;
-      setDragging(false);
+      const drag = endDrag(event);
+      if (!drag) return;
       writeStoredHeight(datasetId, lastHeightRef.current);
     },
-    [datasetId],
+    [datasetId, endDrag],
+  );
+
+  const onPointerCancel = useCallback(
+    (event: PointerEvent<HTMLDivElement>) => {
+      const drag = endDrag(event);
+      if (!drag) return;
+      // Cancelled drags roll back to the starting height and must not be persisted.
+      lastHeightRef.current = drag.startHeight;
+      setDesiredHeight(drag.startHeight);
+    },
+    [endDrag],
   );
 
   const onKeyDown = useCallback(
@@ -204,11 +218,11 @@ export function useWorkbenchImageListHeight(datasetId: string): WorkbenchImageLi
       'aria-valuenow': Math.round(height ?? 0),
       onPointerDown,
       onPointerMove,
-      onPointerUp: finishDrag,
-      onPointerCancel: finishDrag,
+      onPointerUp,
+      onPointerCancel,
       onKeyDown,
     }),
-    [containerHeight, finishDrag, height, onKeyDown, onPointerDown, onPointerMove],
+    [containerHeight, height, onKeyDown, onPointerCancel, onPointerDown, onPointerMove, onPointerUp],
   );
 
   return { containerRef, height, dragging, separatorProps };

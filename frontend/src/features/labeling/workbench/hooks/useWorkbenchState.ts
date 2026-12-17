@@ -63,6 +63,9 @@ export function useWorkbenchState(initialItemId: number | null) {
   const [classError, setClassError] = useState('');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [lockState, setLockState] = useState<LockState | null>(null);
+  // Item id whose retained off-page snapshot passed the server lease verification (claimItem).
+  // Retained snapshots are read-only until they appear here; cleared on release / failed verify.
+  const [retainedLeaseVerifiedId, setRetainedLeaseVerifiedId] = useState<number | null>(null);
   const [conflictModal, setConflictModal] = useState<ConflictModalState | null>(null);
 
   useEffect(() => {
@@ -152,6 +155,8 @@ export function useWorkbenchState(initialItemId: number | null) {
     setToastMsg,
     lockState,
     setLockState,
+    retainedLeaseVerifiedId,
+    setRetainedLeaseVerifiedId,
     conflictModal,
     setConflictModal,
   };

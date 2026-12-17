@@ -28,6 +28,12 @@ import { useConflictResolution } from './workbench/hooks/useConflictResolution';
 
 export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   const { datasetId = '' } = useParams();
+  // App's route does not key the workbench by datasetId. Remount the inner workbench on dataset
+  // change so selection latches, retained snapshots, refs and queries reset completely.
+  return <LabelingWorkbenchInner key={datasetId} me={me} datasetId={datasetId} />;
+}
+
+function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: string }) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -103,6 +109,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     activeItem,
     retainedItem,
     isRetainedActive,
+    retainedReadOnly,
     clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,
@@ -112,6 +119,10 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     patchItemInCache,
     clsLabelOf,
   } = useWorkbenchDataset({ state, refs, datasetId, me, clientSessionId, notify, qc });
+
+  // Retained snapshots whose server lease claim is still unverified (or that were deliberately
+  // released / are in_review or approved) are read-only across every interaction path.
+  const readOnly = lockedByOther || retainedReadOnly;
 
   const { imgRef, maskImgRef } = useImageLoader({ state, refs, activeItem });
   useCanvasViewport({ state, refs, imgRef, activeItemId: activeItem?.id ?? null });
@@ -135,7 +146,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   });
   const { historyQ, releaseMut, submitMut, reviewMut, rollbackMut, updateClassesMut, createOrFindClass } = mutations;
 
-  useLeaseSync({ state, refs, activeItem, isRetained: isRetainedActive, me, clientSessionId });
+  useLeaseSync({ state, refs, activeItem, isRetained: isRetainedActive, me, clientSessionId, notify });
   const { handleSubmitError } = useAutosave({
     state,
     refs,
@@ -145,7 +156,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     clearRetainedSnapshot,
   });
 
-  const editing = useShapeEditing({ state, refs, imgRef, isSeg, lockedByOther, canvasReady });
+  const editing = useShapeEditing({ state, refs, imgRef, isSeg, lockedByOther: readOnly, canvasReady });
 
   const drawCanvas = useCanvasDrawing({
     state,
@@ -153,7 +164,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     imgRef,
     maskImgRef,
     isSeg,
-    lockedByOther,
+    lockedByOther: readOnly,
     clsLabelOf,
   });
 
@@ -169,7 +180,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     clientSessionId,
     isDirty,
     autoSave,
-    lockedByOther,
+    lockedByOther: readOnly,
     canvasReady,
     submitMut,
     reviewMut,
@@ -197,7 +208,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     state,
     refs,
     isSeg,
-    lockedByOther,
+    lockedByOther: readOnly,
     canvasReady,
     editing,
     drawCanvas,
@@ -207,7 +218,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     state,
     classes: dataset?.classes,
     isSeg,
-    lockedByOther,
+    lockedByOther: readOnly,
     canvasReady,
     editing,
     navigation: { saveDraftNow, goPrev, goNext, claimNextAndSelect, verifyAndNext },
@@ -239,7 +250,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     hasLease: refs.hasLeaseRef.current,
     isDirty,
     autoSave,
-    lockedByOther,
+    lockedByOther: readOnly,
     datasetId,
     status: activeItem?.status || '',
   };
@@ -252,7 +263,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     clientSessionId,
     isDirty,
     autoSave,
-    lockedByOther,
+    lockedByOther: readOnly,
     navigate,
     qc,
     patchItemInCache,
@@ -285,11 +296,11 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     });
   };
   const selectShapeRow = (idx: number) => {
-    if (!lockedByOther) setTool('edit');
+    if (!readOnly) setTool('edit');
     setSelectedIdx(idx);
   };
   const openShapePickerFromList = (idx: number, clientX: number, clientY: number, canEditActions: boolean) => {
-    if (lockedByOther) return;
+    if (readOnly) return;
     setTool('edit');
     setSelectedIdx(idx);
     editing.openPickerForShape(idx, clientX, clientY, false, canEditActions);
@@ -299,7 +310,9 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
     ? isSameUserOtherTab
       ? '只读模式：当前图片已在另一标签页编辑，点击上方「在此标签页接管」即可编辑 · Alt+拖拽可平移画布'
       : `只读模式：当前图片正由 @${lockOwnerDisplay} 编辑，点击上方「领下一张空闲图」继续标注`
-    : isSeg
+    : retainedReadOnly
+      ? '只读模式：正在校验当前保留样本的编辑租约，或该样本已提交/审核，暂不可编辑'
+      : isSeg
       ? tool === 'draw'
         ? '画区域模式：左键逐点描边，点起点或双击/Enter 闭合 · Backspace 退一点 · E 切换编辑'
         : '编辑模式：拖拽顶点调整轮廓或中心移动 · 右键/双击改标签 · W 继续画区域'
@@ -440,7 +453,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
             draft={draft}
             hiddenSet={hiddenSet}
             selectedIdx={selectedIdx}
-            lockedByOther={lockedByOther}
+            lockedByOther={readOnly}
             clsLabelOf={clsLabelOf}
             onToggleHideAll={toggleHideAll}
             onToggleHidden={toggleHidden}
@@ -471,7 +484,6 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
             height={imageListHeight.height}
             selectedId={selectedId}
             pageOffset={pageOffset}
-            currentIdx={currentIdx}
             totalMatched={totalMatched}
             statusFilter={statusFilter}
             meLogin={me.login}
@@ -493,7 +505,7 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
         isSeg={isSeg}
         activeItem={activeItem}
         history={historyQ.data?.history || []}
-        lockedByOther={lockedByOther}
+        lockedByOther={readOnly}
         submitPending={submitMut.isPending}
         updateClassesPending={updateClassesMut.isPending}
         createOrFindClass={createOrFindClass}
