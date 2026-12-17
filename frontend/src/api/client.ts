@@ -1,5 +1,6 @@
 import type {
   AccessRequestInfo,
+  BrushMask,
   DashboardData,
   DatasetClassSpec,
   DatasetInfo,
@@ -15,12 +16,86 @@ import type {
   YoloBox,
 } from './types';
 
+export interface DatasetLocateInfo {
+  item_id: number;
+  found: boolean;
+  index: number | null;
+  offset: number | null;
+  page: number | null;
+  limit: number;
+  total_matched?: number;
+}
+
 export interface DatasetItemsResponse {
   ok: boolean;
   dataset: DatasetInfo;
   total_all: number;
   total_matched: number;
   items: DatasetItem[];
+  offset?: number;
+  limit?: number;
+  /** Locate metadata returned when `locate_item_id` is supplied. */
+  locate?: DatasetLocateInfo | null;
+  [key: string]: unknown;
+}
+
+export interface DatasetItemsQuery {
+  datasetId: string;
+  split?: string;
+  status?: string;
+  q?: string;
+  offset?: number;
+  limit?: number;
+  signal?: AbortSignal;
+  availableOnly?: boolean;
+  clientSessionId?: string;
+  locateItemId?: number;
+}
+
+export interface ClaimItemOptions {
+  itemId: number;
+  clientSessionId?: string;
+  takeoverOwn?: boolean;
+}
+
+export interface ClaimNextItemOptions {
+  datasetId: string;
+  clientSessionId?: string;
+  excludeItemId?: number;
+  /** Optional queue status to claim within; omitted keeps the legacy prioritized behavior. */
+  status?: string;
+  /** Optional cursor: claim the next available item with id after this one, wrapping at the end. */
+  afterId?: number;
+}
+
+export interface ClaimNextItemResponse {
+  ok: boolean;
+  empty: boolean;
+  item: DatasetItem | null;
+  wrapped?: boolean;
+  offset?: number;
+  locate_offset?: number;
+}
+
+export interface ReleaseItemOptions {
+  itemId: number;
+  clientSessionId?: string;
+  force?: boolean;
+}
+
+export interface ReviewItemOptions {
+  itemId: number;
+  decision: 'approved' | 'rejected';
+  note?: string;
+  clientSessionId?: string;
+  baseVersion?: number;
+  expectedStatus?: string;
+}
+
+export interface RollbackAnnotationOptions {
+  itemId: number;
+  version: number;
+  clientSessionId?: string;
 }
 
 export class ApiError extends Error {
@@ -159,42 +234,57 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ classes, base_classes_version: baseClassesVersion }),
     }),
-  datasetItems: (
-    datasetId: string,
+  datasetItems: ({
+    datasetId,
     split = '',
     status = '',
     q = '',
     offset = 0,
     limit = 60,
-    signal?: AbortSignal,
+    signal,
     availableOnly = false,
     clientSessionId = '',
-  ) => {
+    locateItemId,
+  }: DatasetItemsQuery) => {
     const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
     if (split) qs.set('split', split);
     if (status) qs.set('status', status);
     if (q) qs.set('q', q);
     if (availableOnly) qs.set('available_only', 'true');
     if (clientSessionId) qs.set('client_session_id', clientSessionId);
+    if (locateItemId !== undefined) qs.set('locate_item_id', String(locateItemId));
     return request<DatasetItemsResponse>(
       `/api/datasets/${encodeURIComponent(datasetId)}/items?${qs.toString()}`,
       { signal },
     );
   },
-  claimItem: (itemId: number, clientSessionId = '', takeoverOwn = false) =>
+  claimItem: ({ itemId, clientSessionId = '', takeoverOwn = false }: ClaimItemOptions) =>
     request<{ ok: boolean; item: DatasetItem }>(`/api/datasets/items/${itemId}/claim`, {
       method: 'POST',
       body: JSON.stringify({ client_session_id: clientSessionId, takeover_own: takeoverOwn }),
     }),
-  claimNextItem: (datasetId: string, clientSessionId = '', excludeItemId?: number) =>
-    request<{ ok: boolean; empty: boolean; item: DatasetItem | null }>(
+  claimNextItem: ({
+    datasetId,
+    clientSessionId = '',
+    excludeItemId,
+    status,
+    afterId,
+  }: ClaimNextItemOptions) => {
+    const body: Record<string, unknown> = {
+      client_session_id: clientSessionId,
+      exclude_item_id: excludeItemId ?? null,
+    };
+    if (status !== undefined) body.status = status;
+    if (afterId !== undefined) body.after_id = afterId;
+    return request<ClaimNextItemResponse>(
       `/api/datasets/${encodeURIComponent(datasetId)}/claim-next`,
       {
         method: 'POST',
-        body: JSON.stringify({ client_session_id: clientSessionId, exclude_item_id: excludeItemId ?? null }),
+        body: JSON.stringify(body),
       },
-    ),
-  releaseItem: (itemId: number, clientSessionId = '', force = false) =>
+    );
+  },
+  releaseItem: ({ itemId, clientSessionId = '', force = false }: ReleaseItemOptions) =>
     request<{ ok: boolean; item: DatasetItem }>(`/api/datasets/items/${itemId}/release`, {
       method: 'POST',
       body: JSON.stringify({ client_session_id: clientSessionId, force }),
@@ -204,6 +294,8 @@ export const api = {
     body: {
       boxes?: YoloBox[];
       polygons?: SegPolygon[];
+      /** Full mask list for seg datasets; omit/null preserves existing server brushes, [] clears. */
+      brush_masks?: BrushMask[];
       note?: string;
       as_draft?: boolean;
       auto_approve?: boolean;
@@ -219,19 +311,19 @@ export const api = {
     ),
   annotationHistory: (itemId: number) =>
     request<{ ok: boolean; item: DatasetItem; history: Array<Record<string, any>> }>(`/api/datasets/items/${itemId}/annotations`),
-  rollbackAnnotation: (itemId: number, version: number, clientSessionId = '') =>
+  rollbackAnnotation: ({ itemId, version, clientSessionId = '' }: RollbackAnnotationOptions) =>
     request<{ ok: boolean; version?: number; item: DatasetItem }>(`/api/datasets/items/${itemId}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ version, client_session_id: clientSessionId }),
     }),
-  reviewItem: (
-    itemId: number,
-    decision: 'approved' | 'rejected',
+  reviewItem: ({
+    itemId,
+    decision,
     note = '',
     clientSessionId = '',
-    baseVersion?: number,
-    expectedStatus?: string,
-  ) =>
+    baseVersion,
+    expectedStatus,
+  }: ReviewItemOptions) =>
     request<{ ok: boolean; item: DatasetItem }>(`/api/datasets/items/${itemId}/review`, {
       method: 'POST',
       body: JSON.stringify({

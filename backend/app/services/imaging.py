@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import math
 import os
@@ -65,7 +67,20 @@ MAX_TOTAL_POLYGON_POINTS = 10000
 MAX_YOLO_TXT_LINES = 10000
 MAX_YOLO_TXT_CHARS = 2_000_000
 
+# Brush-mask limits. A brush mask is a client-supplied RLE payload stored inside
+# an annotation; every limit is enforced before decoding/rasterizing so a hostile
+# payload cannot allocate or spin unbounded CPU/memory.
+MAX_BRUSH_MASKS = 200
+MAX_BRUSH_DIMENSION = 65535
+MAX_BRUSH_PIXELS_PER_MASK = MAX_IMAGE_PIXELS
+MAX_TOTAL_BRUSH_PIXELS = 100_000_000
+MAX_BRUSH_RUNS_PER_MASK = 100_000
+MAX_TOTAL_BRUSH_RUNS = 500_000
+MAX_BRUSH_ENCODED_BYTES_PER_MASK = 1_000_000
+MAX_TOTAL_BRUSH_ENCODED_BYTES = 2_000_000
+
 _INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_REGION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _parse_class_id(value: Any, label: str) -> int:
@@ -179,9 +194,246 @@ def validate_polygons(polygons: list[dict[str, Any]], valid_class_ids: set[int])
                 raise ValueError(f"polygon[{i}] point ({x}, {y}) out of [0,1] bounds")
             norm_pts.append([round(x, 6), round(y, 6)])
         item: dict[str, Any] = {"cls": cls_id, "points": norm_pts}
+        poly_id = p.get("id")
+        if poly_id is not None:
+            if not isinstance(poly_id, str) or not _REGION_ID_RE.fullmatch(poly_id):
+                raise ValueError(
+                    f"polygon[{i}] id must match [A-Za-z0-9_-]{{1,64}}"
+                )
+            item["id"] = poly_id
         conf = _parse_conf(p.get("conf"), f"polygon[{i}]")
         if conf is not None:
             item["conf"] = conf
+        cleaned.append(item)
+    return cleaned
+
+
+def _parse_brush_dimension(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be a positive integer")
+    if value <= 0 or value > MAX_BRUSH_DIMENSION:
+        raise ValueError(f"{label} out of range (1..{MAX_BRUSH_DIMENSION})")
+    return value
+
+
+def _parse_brush_class_id(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} invalid class id")
+    return value
+
+
+def encode_rle_runs(runs: list[int]) -> str:
+    """Encode alternating run lengths as base64 unsigned LEB128.
+
+    Runs alternate starting with background (0). A zero-length run is valid and
+    required for masks whose very first pixel is foreground (``[0, n, ...]``).
+    """
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("rle runs must be a non-empty list")
+    encoded = bytearray()
+    for run in runs:
+        if isinstance(run, bool) or not isinstance(run, int) or run < 0:
+            raise ValueError("rle run lengths must be non-negative integers")
+        value = run
+        while True:
+            byte = value & 0x7F
+            value >>= 7
+            if value:
+                encoded.append(byte | 0x80)
+            else:
+                encoded.append(byte)
+                break
+    return base64.b64encode(bytes(encoded)).decode("ascii")
+
+
+def _decode_brush_base64(data: Any, *, max_bytes: int) -> bytes:
+    if not isinstance(data, str) or not data:
+        raise ValueError("rle data must be a non-empty base64 string")
+    max_chars = ((max_bytes + 2) // 3) * 4
+    if len(data) > max_chars:
+        raise ValueError("rle data too large")
+    if len(data) % 4:
+        raise ValueError("rle data must be canonical base64")
+    try:
+        raw = base64.b64decode(data.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+        raise ValueError("rle data must be canonical base64") from exc
+    if not raw:
+        raise ValueError("rle data must not be empty")
+    if len(raw) > max_bytes:
+        raise ValueError("rle data too large")
+    # Reject non-canonical encodings (bad padding bits, stray whitespace, etc.).
+    if base64.b64encode(raw).decode("ascii") != data:
+        raise ValueError("rle data must be canonical base64")
+    return raw
+
+
+def _decode_rle_payload(
+    data: Any,
+    *,
+    total_pixels: int,
+    max_runs: int,
+    max_encoded_bytes: int,
+) -> tuple[list[int], int]:
+    raw = _decode_brush_base64(data, max_bytes=max_encoded_bytes)
+    runs: list[int] = []
+    total = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        if len(runs) >= max_runs:
+            raise ValueError(f"too many rle runs (max {max_runs})")
+        start = i
+        shift = 0
+        value = 0
+        while True:
+            if shift > 28:
+                raise ValueError("rle varint is too long")
+            if i >= n:
+                raise ValueError("truncated rle varint")
+            byte = raw[i]
+            i += 1
+            value |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                break
+            shift += 7
+        # An overlong LEB128 encoding is malformed even if it decodes to the
+        # same number; the canonical encoding uses the fewest bytes.
+        if i - start > 1 and raw[i - 1] == 0:
+            raise ValueError("non-canonical rle varint")
+        if value > total_pixels:
+            raise ValueError("rle run exceeds total pixel count")
+        total += value
+        if total > total_pixels:
+            raise ValueError("rle runs exceed width*height")
+        runs.append(value)
+    if total != total_pixels:
+        raise ValueError("rle runs must sum to width*height")
+    return runs, len(raw)
+
+
+def decode_rle_runs(
+    data: str,
+    *,
+    width: int,
+    height: int,
+    max_runs: int = MAX_BRUSH_RUNS_PER_MASK,
+    max_encoded_bytes: int = MAX_BRUSH_ENCODED_BYTES_PER_MASK,
+) -> list[int]:
+    """Decode and strictly validate an RLE brush mask's base64 run list."""
+    w = _parse_brush_dimension(width, "mask width")
+    h = _parse_brush_dimension(height, "mask height")
+    total_pixels = w * h
+    if total_pixels > MAX_BRUSH_PIXELS_PER_MASK:
+        raise ValueError(
+            f"brush mask too large (max {MAX_BRUSH_PIXELS_PER_MASK} pixels)"
+        )
+    runs, _raw_size = _decode_rle_payload(
+        data,
+        total_pixels=total_pixels,
+        max_runs=max_runs,
+        max_encoded_bytes=max_encoded_bytes,
+    )
+    return runs
+
+
+def validate_brush_masks(
+    brush_masks: list[dict[str, Any]],
+    valid_class_ids: set[int],
+    *,
+    item_width: int = 0,
+    item_height: int = 0,
+) -> list[dict[str, Any]]:
+    """Validate semantic-segmentation brush masks and return canonical records."""
+    if not isinstance(brush_masks, list):
+        raise ValueError("brush_masks must be a list")
+    if len(brush_masks) > MAX_BRUSH_MASKS:
+        raise ValueError(f"too many brush masks (max {MAX_BRUSH_MASKS})")
+
+    known_width = int(item_width) if item_width and int(item_width) > 0 else 0
+    known_height = int(item_height) if item_height and int(item_height) > 0 else 0
+    cleaned: list[dict[str, Any]] = []
+    common_dims: tuple[int, int] | None = None
+    total_pixels = 0
+    total_runs = 0
+    total_encoded = 0
+
+    for i, raw in enumerate(brush_masks):
+        if not isinstance(raw, dict):
+            raise ValueError(f"brush_mask[{i}] must be an object")
+        label = f"brush_mask[{i}]"
+        if "cls" not in raw:
+            raise ValueError(f"{label} missing class id")
+        cls_id = _parse_brush_class_id(raw["cls"], label)
+        if cls_id not in valid_class_ids:
+            raise ValueError(f"{label} unknown class id {cls_id}")
+
+        item: dict[str, Any] = {}
+        if raw.get("id") is not None:
+            brush_id = raw["id"]
+            if not isinstance(brush_id, str) or not _REGION_ID_RE.fullmatch(brush_id):
+                raise ValueError(f"{label} id must match [A-Za-z0-9_-]{{1,64}}")
+            item["id"] = brush_id
+        item["cls"] = cls_id
+        conf = _parse_conf(raw.get("conf"), label)
+        if conf is not None:
+            item["conf"] = conf
+
+        mask = raw.get("mask")
+        if not isinstance(mask, dict):
+            raise ValueError(f"{label} mask must be an object")
+        if mask.get("format") != "rle":
+            raise ValueError(f"{label} mask format must be 'rle'")
+        width = _parse_brush_dimension(mask.get("width"), f"{label} mask width")
+        height = _parse_brush_dimension(mask.get("height"), f"{label} mask height")
+        if known_width and width != known_width:
+            raise ValueError(
+                f"{label} mask width {width} does not match item width {known_width}"
+            )
+        if known_height and height != known_height:
+            raise ValueError(
+                f"{label} mask height {height} does not match item height {known_height}"
+            )
+        dims = (width, height)
+        if common_dims is None:
+            common_dims = dims
+        elif dims != common_dims:
+            raise ValueError("all brush masks must share the same dimensions")
+
+        pixels = width * height
+        if pixels > MAX_BRUSH_PIXELS_PER_MASK:
+            raise ValueError(
+                f"{label} mask too large (max {MAX_BRUSH_PIXELS_PER_MASK} pixels)"
+            )
+        total_pixels += pixels
+        if total_pixels > MAX_TOTAL_BRUSH_PIXELS:
+            raise ValueError(
+                f"brush masks cover too many pixels (max {MAX_TOTAL_BRUSH_PIXELS})"
+            )
+
+        runs, raw_size = _decode_rle_payload(
+            mask.get("data"),
+            total_pixels=pixels,
+            max_runs=MAX_BRUSH_RUNS_PER_MASK,
+            max_encoded_bytes=MAX_BRUSH_ENCODED_BYTES_PER_MASK,
+        )
+        total_runs += len(runs)
+        if total_runs > MAX_TOTAL_BRUSH_RUNS:
+            raise ValueError(
+                f"too many total brush mask runs (max {MAX_TOTAL_BRUSH_RUNS})"
+            )
+        total_encoded += raw_size
+        if total_encoded > MAX_TOTAL_BRUSH_ENCODED_BYTES:
+            raise ValueError(
+                f"brush mask data too large (max {MAX_TOTAL_BRUSH_ENCODED_BYTES} bytes)"
+            )
+
+        item["mask"] = {
+            "format": "rle",
+            "width": width,
+            "height": height,
+            "data": mask["data"],
+        }
         cleaned.append(item)
     return cleaned
 
@@ -191,8 +443,14 @@ def rasterize_polygons_to_mask(
     height: int,
     polygons: list[dict[str, Any]],
     out_path: Path,
+    brush_masks: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Render semantic segmentation polygons into a single-channel ('L') PNG where pixel value == class_id."""
+    """Render semantic segmentation polygons then brush masks into a single-channel ('L') PNG.
+
+    Pixel value == class_id. Polygons are painted in order first, then brush masks
+    in order. For a brush mask, pixel 1 paints its ``cls``; pixel 0 leaves the
+    underlying polygon/earlier brush untouched (eraser zeros are transparent).
+    """
     w = max(1, int(width))
     h = max(1, int(height))
     mask = Image.new("L", (w, h), 0)
@@ -202,6 +460,28 @@ def rasterize_polygons_to_mask(
         pts = [(float(x) * w, float(y) * h) for x, y in poly["points"]]
         if len(pts) >= 3:
             draw.polygon(pts, fill=cls_id)
+
+    for brush in brush_masks or []:
+        if not isinstance(brush, dict):
+            raise ValueError("brush mask must be an object")
+        info = brush.get("mask")
+        if not isinstance(info, dict):
+            raise ValueError("brush mask metadata missing")
+        mw = _parse_brush_dimension(info.get("width"), "mask width")
+        mh = _parse_brush_dimension(info.get("height"), "mask height")
+        runs = decode_rle_runs(info.get("data"), width=mw, height=mh)
+        cls_id = max(0, min(255, int(brush["cls"])))
+        bits = bytearray(mw * mh)
+        pos = 0
+        for run_idx, run in enumerate(runs):
+            if run_idx % 2 == 1 and run:
+                bits[pos : pos + run] = b"\xff" * run
+            pos += run
+        overlay = Image.frombytes("L", (mw, mh), bytes(bits))
+        if (mw, mh) != (w, h):
+            overlay = overlay.resize((w, h), Image.Resampling.NEAREST)
+        mask.paste(cls_id, mask=overlay)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:

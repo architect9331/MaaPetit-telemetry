@@ -14,7 +14,7 @@ from app.core.rbac import tier_rank
 from app.core.security import sha256_hex
 from app.db.base import utcnow
 from app.db.models import CatalogOverride, McpToken, User
-from app.mcp.tools import expand_effective_scopes, normalize_requested_scopes
+from app.core.scopes import expand_effective_scopes, normalize_requested_scopes
 from app.services.auth_core import (
     DEFAULT_MCP_POLICY,
     _as_utc,

@@ -16,10 +16,11 @@ from app.core.rbac import ASSIGNABLE_TIERS, tier_rank
 from app.db.base import Base, utcnow
 from app.db.models import AccessRequest, AccessRoster, BlockedUser, McpToken
 from app.db.session import create_engine_and_sessionmaker
-from app.services.dataset_service import import_legacy_datasets, sync_samples_dir
+from app.services.dataset_curation import sync_samples_dir
+from app.services.dataset_legacy import import_legacy_datasets
 from app.services.github_service import GitHubService
 from app.services.telemetry_service import ingest_telemetry_dir
-from app.mcp.tools import normalize_requested_scopes
+from app.core.scopes import normalize_requested_scopes
 
 
 def _dt_from_epoch(ts: int | float | None) -> datetime | None:

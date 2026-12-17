@@ -1,30 +1,46 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import type { MeResponse } from '../../api/types';
-import { getStatusMeta, getTabSessionId } from './labelHelpers';
-import { WorkbenchHeader } from './workbench/WorkbenchHeader';
-import { WorkbenchToolbar } from './workbench/WorkbenchToolbar';
-import { WorkbenchCanvas } from './workbench/WorkbenchCanvas';
-import { AnnotationPanel } from './workbench/AnnotationPanel';
-import { ImageListDock } from './workbench/ImageListDock';
-import { WorkbenchModals } from './workbench/WorkbenchModals';
-import { useWorkbenchState } from './workbench/hooks/useWorkbenchState';
-import { useWorkbenchRefs } from './workbench/useWorkbenchRefs';
-import { useWorkbenchDataset } from './workbench/hooks/useWorkbenchDataset';
-import { useImageLoader } from './workbench/hooks/useImageLoader';
-import { useCanvasViewport } from './workbench/hooks/useCanvasViewport';
-import { useAnnotationMutations } from './workbench/hooks/useAnnotationMutations';
-import { useLeaseSync } from './workbench/hooks/useLeaseSync';
-import { useAutosave } from './workbench/hooks/useAutosave';
-import { useWorkbenchNavigation } from './workbench/hooks/useWorkbenchNavigation';
-import { useWorkbenchImageListHeight } from './workbench/hooks/useWorkbenchImageListHeight';
-import { useWorkbenchHeaderActions } from './workbench/hooks/useWorkbenchHeaderActions';
-import { useShapeEditing } from './workbench/hooks/useShapeEditing';
-import { useCanvasDrawing } from './workbench/hooks/useCanvasDrawing';
-import { usePointerInteraction } from './workbench/hooks/usePointerInteraction';
-import { useKeyboardShortcuts } from './workbench/hooks/useKeyboardShortcuts';
-import { useConflictResolution } from './workbench/hooks/useConflictResolution';
+import { getStatusMeta } from './labelHelpers';
+import {
+  AnnotationPanel,
+  ImageListDock,
+  WorkbenchCanvas,
+  WorkbenchHeader,
+  WorkbenchModals,
+  WorkbenchToolbar,
+  useWorkbenchImageListHeight,
+} from './workbench/ui';
+import {
+  getItemLeaseState,
+  getTabSessionId,
+  useWorkbenchLease,
+  useWorkbenchState,
+} from './workbench/session';
+import { useWorkbenchDataset } from './workbench/dataset';
+import {
+  allRegionKeys,
+  isTargetLocked,
+  useAnnotationMutations,
+  useAutosave,
+  useConflictResolution,
+  useDraftActions,
+  useDraftRuntime,
+  useDraftSync,
+} from './workbench/draft';
+import {
+  useBrushPainting,
+  useCanvasDrawing,
+  useCanvasRefs,
+  useCanvasStateSync,
+  useCanvasViewport,
+  useImageLoader,
+  usePointerInteraction,
+  useShapeEditing,
+} from './workbench/canvas';
+import { useWorkbenchHeaderActions, useWorkbenchNavigation } from './workbench/navigation';
+import { useKeyboardShortcuts } from './workbench/shortcuts';
 
 export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
   const { datasetId = '' } = useParams();
@@ -41,15 +57,21 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
   const rawItem = Number(searchParams.get('item'));
   const initialItemId = Number.isFinite(rawItem) && rawItem > 0 ? rawItem : null;
   const clientSessionId = useMemo(() => getTabSessionId(), []);
+  const pickerInputRef = useRef<HTMLInputElement | null>(null);
 
   const state = useWorkbenchState(initialItemId);
-  const refs = useWorkbenchRefs(clientSessionId);
+  const draftRuntime = useDraftRuntime(clientSessionId);
+  const draftAccess = draftRuntime.access;
   const {
     statusFilter,
     pageOffset,
     selectedId,
+    pendingLocateId,
+    pendingSwitchId,
     tool,
     setTool,
+    brushSize,
+    setBrushSize,
     useDefaultLabel,
     setUseDefaultLabel,
     defaultClass,
@@ -69,12 +91,16 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     undoStack,
     redoStack,
     isDirty,
-    selectedIdx,
-    setSelectedIdx,
+    selectedTarget,
+    setSelectedTarget,
+    setHoverTarget,
     setHoverHandle,
     setHoverVertex,
-    hiddenSet,
-    setHiddenSet,
+    setHoverEdge,
+    hiddenKeys,
+    setHiddenKeys,
+    lockedKeys,
+    setLockedKeys,
     setTwoClickAnchor,
     drawingPoly,
     setDrawingPoly,
@@ -83,8 +109,17 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     setCursorLocal,
     canvasCursor,
     toastMsg,
+    setToastMsg,
+    historyOpen,
+    shortcutsOpen,
+    classesModalOpen,
+    classError,
+    newClassInput,
+    classEdits,
+    conflictModal,
+    labelPicker,
+    pickerInput,
   } = state;
-  const setToastMsg = state.setToastMsg;
 
   const notify = useCallback(
     (msg: string) => {
@@ -93,46 +128,97 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     [setToastMsg],
   );
 
-  useEffect(() => {
-    refs.mountedRef.current = true;
-    return () => {
-      refs.mountedRef.current = false;
-    };
-  }, [refs.mountedRef]);
+  const { dataset, items, isSeg, totalMatched, hasItemsPage, currentIdx, pageActiveItem, patchItemInCache, patchClassesInCache, clsLabelOf } =
+    useWorkbenchDataset({ state, datasetId, clientSessionId, qc });
 
-  const {
-    dataset,
+  const session = useWorkbenchLease({
+    datasetId,
+    clientSessionId,
+    meLogin: me.login,
+    selectedId,
+    setSelectedId: state.setSelectedId,
+    pendingLocateId,
+    pageActiveItem,
     items,
-    isSeg,
-    totalMatched,
-    currentIdx,
+    hasItemsPage,
+    isDirty,
+    notify,
+    patchPageItem: patchItemInCache,
+    onServerVersion: draftRuntime.noteServerVersion,
+  });
+  const {
     activeItem,
     retainedItem,
-    isRetainedActive,
     retainedReadOnly,
-    clearRetainedSnapshot,
     lockedByOther,
     lockOwnerDisplay,
     isSameUserOtherTab,
-    canvasReady,
-    editBlocked,
-    patchItemInCache,
-    clsLabelOf,
-  } = useWorkbenchDataset({ state, refs, datasetId, me, clientSessionId, notify, qc });
+    leaseState,
+  } = session;
 
   // Retained snapshots whose server lease claim is still unverified (or that were deliberately
-  // released / are in_review or approved) are read-only across every interaction path.
-  const readOnly = lockedByOther || retainedReadOnly;
+  // released / are in_review or approved) are read-only across every interaction path. Page-backed
+  // items handed off to review/approved also settle in the released phase until reselected.
+  const readOnly = lockedByOther || retainedReadOnly || leaseState === 'released';
+  const canvasReady = imgLoadState === 'ready';
+  const editBlocked = readOnly || (activeItem !== undefined && !canvasReady);
+  const interactionBlocked = readOnly;
 
-  const { imgRef, maskImgRef } = useImageLoader({ state, refs, activeItem });
-  useCanvasViewport({ state, refs, imgRef, activeItemId: activeItem?.id ?? null });
+  draftRuntime.syncRenderSnapshot({
+    activeItem,
+    dataset,
+    draft,
+    isDirty,
+    autoSave,
+    lockedByOther: readOnly,
+    datasetId,
+  });
+
+  useDraftSync({ state, runtime: draftRuntime, activeItem, isDirty });
+
+  const suppressServerMask =
+    isSeg &&
+    (draft.polygons.length > 0 ||
+      draft.brush_masks.length > 0 ||
+      isDirty ||
+      drawingPoly.length > 0 ||
+      state.liveBrushRef.current !== null ||
+      draftRuntime.strokeActiveRef.current);
+
+  const canvasRefs = useCanvasRefs();
+  const { imgRef, maskImgRef } = useImageLoader({
+    state,
+    refs: canvasRefs,
+    activeItem,
+    suppressMaskOverlay: suppressServerMask,
+  });
+  const actualSize = useCallback(() => {
+    const cvs = canvasRefs.canvasRef.current;
+    if (!cvs || imgRes.w <= 0 || imgRes.h <= 0) return;
+    const rect = cvs.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const baseScale = Math.min(
+      (rect.width - 48) / Math.max(1, imgRes.w),
+      (rect.height - 48) / Math.max(1, imgRes.h),
+    );
+    if (!Number.isFinite(baseScale) || baseScale <= 0) return;
+    const z = Math.max(0.25, Math.min(32, 1 / baseScale));
+    setZoom(Number(z.toFixed(4)));
+    setPan({ x: 0, y: 0 });
+  }, [canvasRefs.canvasRef, imgRes.h, imgRes.w, setPan, setZoom]);
+  useCanvasViewport({
+    state,
+    canvasRef: canvasRefs.canvasRef,
+    imgRef,
+    activeItemId: activeItem?.id ?? null,
+  });
+  useCanvasStateSync({ state, activeItemId: activeItem?.id ?? null, interactionBlocked });
 
   const mutations = useAnnotationMutations({
     state,
-    refs,
+    runtime: draftRuntime,
+    session,
     datasetId,
-    statusFilter,
-    pageOffset,
     activeItem,
     dataset,
     draft,
@@ -140,42 +226,80 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     isSeg,
     qc,
     notify,
-    historyOpen: state.historyOpen,
-    patchItemInCache,
-    clearRetainedSnapshot,
+    historyOpen,
+    patchClassesInCache,
   });
   const { historyQ, releaseMut, submitMut, reviewMut, rollbackMut, updateClassesMut, createOrFindClass } = mutations;
 
-  useLeaseSync({ state, refs, activeItem, isRetained: isRetainedActive, me, clientSessionId, notify });
   const { handleSubmitError } = useAutosave({
     state,
-    refs,
+    runtime: draftRuntime,
+    session,
     me,
     qc,
     notify,
-    clearRetainedSnapshot,
   });
 
-  const editing = useShapeEditing({ state, refs, imgRef, isSeg, lockedByOther: readOnly, canvasReady });
+  const { saveDraftNow } = useDraftActions({
+    activeItem,
+    lockedByOther: readOnly,
+    submitMut,
+    handleSubmitError,
+    draftAccess,
+    notify,
+    isStrokeActive: () => draftRuntime.strokeActiveRef.current,
+  });
+
+  const editing = useShapeEditing({
+    state,
+    canvasRef: canvasRefs.canvasRef,
+    draftAccess,
+    imgRef,
+    isSeg,
+    lockedByOther: readOnly,
+    canvasReady,
+  });
 
   const drawCanvas = useCanvasDrawing({
     state,
-    refs,
+    refs: canvasRefs,
     imgRef,
     maskImgRef,
     isSeg,
     lockedByOther: readOnly,
     clsLabelOf,
+    classes: dataset?.classes,
+    activeItemId: activeItem?.id ?? null,
+    itemWidth: activeItem?.width,
+    itemHeight: activeItem?.height,
+    suppressServerMask,
+  });
+
+  const brush = useBrushPainting({
+    state,
+    draftAccess,
+    strokeActiveRef: draftRuntime.strokeActiveRef,
+    activeItemId: activeItem?.id ?? null,
+    itemWidth: activeItem?.width,
+    itemHeight: activeItem?.height,
+    imgRef,
+    lockedByOther: readOnly,
+    canvasReady,
+    editing,
+    drawCanvas,
+    notify,
   });
 
   const imageListHeight = useWorkbenchImageListHeight(datasetId);
   const navigation = useWorkbenchNavigation({
     state,
-    refs,
+    session,
+    draftAccess,
     activeItem,
     items,
     currentIdx,
     totalMatched,
+    hasItemsPage,
     datasetId,
     clientSessionId,
     isDirty,
@@ -185,12 +309,11 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     submitMut,
     reviewMut,
     handleSubmitError,
+    saveDraftNow,
     notify,
     qc,
-    clearRetainedSnapshot,
   });
   const {
-    saveDraftNow,
     switchToItem,
     discardPendingSwitch,
     saveAndSwitch,
@@ -200,18 +323,22 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     goPrev,
     goNext,
     verifyAndNext,
+    advanceToNextAvailable,
     hasPrevPage,
     hasNextPage,
   } = navigation;
 
   const pointer = usePointerInteraction({
     state,
-    refs,
+    dragRef: canvasRefs.dragRef,
+    draftAccess,
     isSeg,
     lockedByOther: readOnly,
     canvasReady,
     editing,
+    brush,
     drawCanvas,
+    activeItemId: activeItem?.id ?? null,
   });
 
   useKeyboardShortcuts({
@@ -221,43 +348,25 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     lockedByOther: readOnly,
     canvasReady,
     editing,
-    navigation: { saveDraftNow, goPrev, goNext, claimNextAndSelect, verifyAndNext },
+    commands: { saveDraftNow, goPrev, goNext, claimNextAndSelect, verifyAndNext, actualSize },
   });
 
   const conflict = useConflictResolution({
     state,
-    refs,
+    runtime: draftRuntime,
+    session,
     isSeg,
     clientSessionId,
     qc,
-    patchItemInCache,
     submitMut,
     handleSubmitError,
     notify,
   });
 
-  // Keep refs in sync with the latest render for event handlers and detached saves.
-  refs.draftRef.current = draft;
-  refs.currentItemIdRef.current = activeItem?.id ?? null;
-  refs.clientSessionIdRef.current = clientSessionId;
-  refs.latestSaveRef.current = {
-    itemId: activeItem?.id ?? null,
-    taskType: dataset?.task_type,
-    boxes: draft.boxes,
-    polygons: draft.polygons,
-    baseVersion: refs.loadedVersionRef.current,
-    clientSessionId,
-    hasLease: refs.hasLeaseRef.current,
-    isDirty,
-    autoSave,
-    lockedByOther: readOnly,
-    datasetId,
-    status: activeItem?.status || '',
-  };
-
   const { leaveTo, takeoverSameTab, forceTakeover, submitForReview, markNeedsChanges } = useWorkbenchHeaderActions({
     state,
-    refs,
+    session,
+    draftAccess,
     activeItem,
     datasetId,
     clientSessionId,
@@ -266,59 +375,121 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
     lockedByOther: readOnly,
     navigate,
     qc,
-    patchItemInCache,
     submitMut,
     reviewMut,
     releaseMut,
     handleSubmitError,
-    navigation,
+    saveDraftNow,
+    advanceToNextAvailable,
     notify,
   });
 
-  const shapesCount = isSeg ? draft.polygons.length : draft.boxes.length;
-  const allHidden = shapesCount > 0 && hiddenSet.size >= shapesCount;
+  useEffect(() => {
+    if (dataset?.classes && dataset.classes.length > 0) {
+      if (!dataset.classes.some((c) => c.id === defaultClass)) {
+        setDefaultClass(dataset.classes[0].id);
+      }
+    }
+  }, [dataset, defaultClass, setDefaultClass]);
+
+  useEffect(() => {
+    if (labelPicker) {
+      const timer = window.setTimeout(() => pickerInputRef.current?.focus(), 16);
+      return () => window.clearTimeout(timer);
+    }
+  }, [labelPicker]);
+
+  useEffect(() => {
+    if (classesModalOpen && dataset) {
+      const next: Record<number, string> = {};
+      dataset.classes.forEach((c) => {
+        next[c.id] = c.label || c.name;
+      });
+      state.setClassEdits(next);
+      state.setClassError('');
+      state.setNewClassInput('');
+    }
+    // The modal initialization intentionally reacts to open + dataset identity only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [classesModalOpen, dataset]);
+
+  const itemLeases = useMemo(() => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const leases: Record<number, ReturnType<typeof getItemLeaseState>> = {};
+    for (const item of items) {
+      leases[item.id] = getItemLeaseState(item, me.login, clientSessionId, nowSeconds);
+    }
+    if (retainedItem) {
+      leases[retainedItem.id] = getItemLeaseState(retainedItem, me.login, clientSessionId, nowSeconds);
+    }
+    return leases;
+  }, [clientSessionId, items, me.login, retainedItem]);
+
+  const shapesCount = isSeg ? draft.polygons.length + draft.brush_masks.length : draft.boxes.length;
+  const regionKeys = allRegionKeys(draft);
+  const allHidden = shapesCount > 0 && regionKeys.length > 0 && regionKeys.every((k) => hiddenKeys.has(k));
   const statusMeta = getStatusMeta(activeItem?.status);
-  const selectedBox = !isSeg && selectedIdx !== null ? draft.boxes[selectedIdx] : undefined;
+  const selectedBox =
+    !isSeg && selectedTarget?.kind === 'box' ? draft.boxes[selectedTarget.idx] : undefined;
+  const selectedEditable =
+    selectedTarget !== null && !readOnly && !isTargetLocked(selectedTarget, lockedKeys);
 
   const toggleHideAll = () => {
     if (allHidden) {
-      setHiddenSet(new Set());
+      setHiddenKeys(new Set());
     } else {
-      setHiddenSet(new Set(Array.from({ length: shapesCount }, (_, i) => i)));
+      setHiddenKeys(new Set(allRegionKeys(draft)));
     }
   };
-  const toggleHidden = (idx: number) => {
-    setHiddenSet((s) => {
+  const toggleHidden = (key: string) => {
+    setHiddenKeys((s) => {
       const next = new Set(s);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
-  const selectShapeRow = (idx: number) => {
-    if (!readOnly) setTool('edit');
-    setSelectedIdx(idx);
+  const toggleLocked = (key: string) => {
+    setLockedKeys((s) => {
+      const next = new Set(s);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   };
-  const openShapePickerFromList = (idx: number, clientX: number, clientY: number, canEditActions: boolean) => {
-    if (readOnly) return;
+  const selectShapeRow = (target: NonNullable<typeof selectedTarget>) => {
+    if (!readOnly) setTool('edit');
+    setSelectedTarget(target);
+  };
+  const openShapePickerFromList = (
+    target: NonNullable<typeof selectedTarget>,
+    clientX: number,
+    clientY: number,
+    canEditActions: boolean,
+  ) => {
+    if (readOnly || isTargetLocked(target, lockedKeys)) return;
     setTool('edit');
-    setSelectedIdx(idx);
-    editing.openPickerForShape(idx, clientX, clientY, false, canEditActions);
+    setSelectedTarget(target);
+    editing.openPickerForShape(target, clientX, clientY, false, canEditActions);
   };
 
   const modeHint = lockedByOther
     ? isSameUserOtherTab
-      ? '只读模式：当前图片已在另一标签页编辑，点击上方「在此标签页接管」即可编辑 · Alt+拖拽可平移画布'
+      ? '只读模式：当前图片已在另一标签页编辑，点击上方「在此标签页接管」即可编辑 · Shift/Alt+拖拽可平移画布'
       : `只读模式：当前图片正由 @${lockOwnerDisplay} 编辑，点击上方「领下一张空闲图」继续标注`
     : retainedReadOnly
       ? '只读模式：正在校验当前保留样本的编辑租约，或该样本已提交/审核，暂不可编辑'
       : isSeg
       ? tool === 'draw'
-        ? '画区域模式：左键逐点描边，点起点或双击/Enter 闭合 · Backspace 退一点 · E 切换编辑'
-        : '编辑模式：拖拽顶点调整轮廓或中心移动 · 右键/双击改标签 · W 继续画区域'
+        ? '画区域模式：左键逐点描边，点起点或双击/Enter 闭合 · Backspace 退一点 · B 画笔 · E 编辑'
+        : tool === 'brush'
+          ? `画笔模式：选中未锁定的可见画笔区域时继续绘制，否则新建区域 · 大小 ${brushSize}px ([ / ]) · Shift+E 橡皮 · Shift+1 1:1`
+          : tool === 'eraser'
+            ? `橡皮模式：仅擦除当前选中的未锁定画笔区域 · 大小 ${brushSize}px ([ / ]) · B 画笔`
+            : '编辑模式：拖拽顶点/框体移动；选中多边形边点击插点；Alt+点击顶点删除(≥3)；Shift/Alt+拖拽平移 · W 画区域 · B 画笔'
       : tool === 'draw'
-        ? '画框模式：按住拖拽或两次点击画框 · E 切换编辑 · A/D 切图 · Space 通过'
-        : '编辑模式：拖拽框体移动或拖拽 8 个角边点缩放 · 右键/双击改标签 · W 继续画框';
+        ? '画框模式：按住拖拽或两次点击画框 · E 切换编辑 · Shift/Alt+拖拽平移 · A/D 切图 · Space 通过'
+        : '编辑模式：拖拽框体移动或拖拽 8 个角边点缩放 · 右键/双击改标签 · W 继续画框 · Shift/Alt+拖拽平移';
 
   return (
     <div className="mp-workbench h-[calc(100vh-var(--topbar-h))] flex flex-col bg-[var(--bg-deep)] select-none">
@@ -366,7 +537,8 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
           tool={tool}
           isDirty={isDirty}
           hasActiveItem={Boolean(activeItem)}
-          selectedIdx={selectedIdx}
+          hasSelection={selectedEditable}
+          brushSize={brushSize}
           submitPending={submitMut.isPending}
           reviewPending={reviewMut.isPending}
           showMaskOverlay={showMaskOverlay}
@@ -375,24 +547,47 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
           onClaimNext={() => void claimNextAndSelect()}
           onSelectDrawTool={() => {
             setTool('draw');
+            setHoverTarget(null);
             setHoverHandle(null);
             setHoverVertex(null);
+            setHoverEdge(null);
           }}
           onSelectEditTool={() => {
             setTool('edit');
             setTwoClickAnchor(null);
             setDrawingPoly([]);
+            setHoverEdge(null);
           }}
+          onSelectBrushTool={() => {
+            setTool('brush');
+            setTwoClickAnchor(null);
+            setDrawingPoly([]);
+            setHoverTarget(null);
+            setHoverHandle(null);
+            setHoverVertex(null);
+            setHoverEdge(null);
+          }}
+          onSelectEraserTool={() => {
+            setTool('eraser');
+            setTwoClickAnchor(null);
+            setDrawingPoly([]);
+            setHoverTarget(null);
+            setHoverHandle(null);
+            setHoverVertex(null);
+            setHoverEdge(null);
+          }}
+          onBrushSizeChange={(size) => setBrushSize(Math.max(1, Math.min(100, Math.round(size))))}
           onSave={() => void saveDraftNow()}
           onVerify={() => void verifyAndNext()}
           onDuplicate={() => {
-            if (selectedIdx !== null) editing.duplicateShape(selectedIdx);
+            if (selectedTarget !== null) editing.duplicateShape(selectedTarget);
           }}
           onDelete={() => {
-            if (selectedIdx !== null) editing.deleteShape(selectedIdx);
+            if (selectedTarget !== null) editing.deleteShape(selectedTarget);
           }}
           onZoomIn={() => setZoom((z) => Math.min(8, Number((z * 1.2).toFixed(2))))}
           onZoomOut={() => setZoom((z) => Math.max(0.25, Number((z / 1.2).toFixed(2))))}
+          onActualSize={actualSize}
           onFit={() => {
             setZoom(1);
             setPan({ x: 0, y: 0 });
@@ -402,8 +597,8 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
 
         <WorkbenchCanvas
           activeItem={activeItem}
-          canvasWrapRef={refs.canvasWrapRef}
-          canvasRef={refs.canvasRef}
+          canvasWrapRef={canvasRefs.canvasWrapRef}
+          canvasRef={canvasRefs.canvasRef}
           canvasReady={canvasReady}
           canvasCursor={canvasCursor}
           imgLoadState={imgLoadState}
@@ -417,11 +612,14 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
           onPointerDown={pointer.handlePointerDown}
           onPointerMove={pointer.handlePointerMove}
           onPointerUp={pointer.handlePointerUp}
+          onPointerCancel={pointer.handlePointerCancel}
           onPointerLeave={() => {
             setCursorLocal(null);
             setCursorNorm(null);
+            setHoverTarget(null);
             setHoverHandle(null);
             setHoverVertex(null);
+            setHoverEdge(null);
           }}
           onDoubleClick={pointer.handleDoubleClick}
           onContextMenu={pointer.handleContextMenu}
@@ -451,12 +649,15 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
             shapesCount={shapesCount}
             allHidden={allHidden}
             draft={draft}
-            hiddenSet={hiddenSet}
-            selectedIdx={selectedIdx}
+            imgRes={imgRes}
+            hiddenKeys={hiddenKeys}
+            lockedKeys={lockedKeys}
+            selectedTarget={selectedTarget}
             lockedByOther={readOnly}
             clsLabelOf={clsLabelOf}
             onToggleHideAll={toggleHideAll}
             onToggleHidden={toggleHidden}
+            onToggleLocked={toggleLocked}
             onSelectRow={selectShapeRow}
             onOpenShapePicker={openShapePickerFromList}
             onDuplicate={editing.duplicateShape}
@@ -486,11 +687,9 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
             pageOffset={pageOffset}
             totalMatched={totalMatched}
             statusFilter={statusFilter}
-            meLogin={me.login}
-            clientSessionId={clientSessionId}
+            itemLeases={itemLeases}
             hasPrevPage={hasPrevPage}
             hasNextPage={hasNextPage}
-            fileBtnRefs={refs.fileBtnRefs}
             onStatusFilterChange={(next) => void handleStatusFilterChange(next)}
             onSelectItem={(id) => void switchToItem(id)}
             onChangePage={(offset, select) => void changePage(offset, select)}
@@ -499,8 +698,6 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
       </div>
 
       <WorkbenchModals
-        state={state}
-        refs={refs}
         dataset={dataset}
         isSeg={isSeg}
         activeItem={activeItem}
@@ -513,6 +710,28 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
         rollbackMutate={(ver) => rollbackMut.mutate(ver)}
         editing={editing}
         conflict={conflict}
+        onHistoryClose={() => state.setHistoryOpen(false)}
+        onShortcutsClose={() => state.setShortcutsOpen(false)}
+        onClassesModalClose={() => state.setClassesModalOpen(false)}
+        draft={draft}
+        labelPicker={labelPicker}
+        pickerInput={pickerInput}
+        onPickerInputChange={state.setPickerInput}
+        pickerInputRef={pickerInputRef}
+        defaultClass={defaultClass}
+        onDefaultClassChange={setDefaultClass}
+        historyOpen={historyOpen}
+        shortcutsOpen={shortcutsOpen}
+        classesModalOpen={classesModalOpen}
+        classError={classError}
+        newClassInput={newClassInput}
+        onNewClassInputChange={state.setNewClassInput}
+        classEdits={classEdits}
+        setClassEdits={state.setClassEdits}
+        conflictModal={conflictModal}
+        onConflictModalClose={() => state.setConflictModal(null)}
+        pendingSwitchOpen={pendingSwitchId !== null}
+        onPendingSwitchClose={() => state.setPendingSwitchId(null)}
         discardPendingSwitch={discardPendingSwitch}
         saveAndSwitch={saveAndSwitch}
         notify={notify}

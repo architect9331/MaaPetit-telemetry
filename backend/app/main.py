@@ -141,7 +141,7 @@ async def _run_scheduler_tick(
     sync_releases: bool,
 ) -> None:
     # Imported lazily so module import order stays simple.
-    from app.services.dataset_service import sync_samples_dir
+    from app.services.dataset_curation import sync_samples_dir
     from app.services.telemetry_service import ingest_telemetry_dir
 
     session_factory = app.state.session_factory

@@ -1,17 +1,25 @@
-import type { DatasetItem, SegPolygon, YoloBox } from '../../../api/types';
+import type { BrushMask, DatasetItem, SegPolygon, YoloBox } from '../../../api/types';
 import type { HandleKind } from '../labelHelpers';
 
 export interface LabelState {
   boxes: YoloBox[];
   polygons: SegPolygon[];
+  /** Immutable RLE brush regions; decoded bitmaps are cached outside snapshot history. */
+  brush_masks: BrushMask[];
 }
 
-export type ToolMode = 'draw' | 'edit';
+export type ToolMode = 'draw' | 'edit' | 'brush' | 'eraser';
+
+/** Stable selection identity. Polygons/brushes use persisted ids; boxes stay index-based. */
+export type ShapeTarget =
+  | { kind: 'box'; idx: number }
+  | { kind: 'polygon'; id: string }
+  | { kind: 'brush'; id: string };
 
 export type ImgLoadState = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface LabelPickerState {
-  idx: number;
+  target: ShapeTarget;
   x: number;
   y: number;
   isNew: boolean;
@@ -22,6 +30,14 @@ export interface LockState {
   owner: string;
   sameUserOtherTab: boolean;
   expiresAt: number;
+}
+
+/** Lease badge classification shared by session logic and presentation components. */
+export interface ItemLeaseState {
+  active: boolean;
+  owner: string;
+  otherUser: boolean;
+  otherTab: boolean;
 }
 
 export type ConflictIntent = 'draft' | 'review' | 'approve';
@@ -38,9 +54,9 @@ export interface SaveSnapshot {
   taskType: 'yolo' | 'seg' | undefined;
   boxes: YoloBox[];
   polygons: SegPolygon[];
+  brush_masks: BrushMask[];
   baseVersion: number;
   clientSessionId: string;
-  hasLease: boolean;
   isDirty: boolean;
   autoSave: boolean;
   lockedByOther: boolean;
@@ -60,8 +76,23 @@ export interface HoverHandle {
 }
 
 export interface HoverVertex {
-  polyIdx: number;
+  polygonId: string;
   ptIdx: number;
+}
+
+export interface HoverEdge {
+  polygonId: string;
+  segIdx: number;
+  /** Projected anchor point on the segment, normalized to the image. */
+  point: [number, number];
+}
+
+/** In-progress new brush region preview (not yet committed to the draft/undo stack). */
+export interface LiveBrushPreview {
+  id: string;
+  cls: number;
+  width: number;
+  height: number;
 }
 
 export type DragState =
@@ -81,15 +112,16 @@ export type DragState =
       origDraft: LabelState;
       moved: boolean;
     }
-  | { kind: 'move-vertex'; polyIdx: number; ptIdx: number; origDraft: LabelState; moved: boolean }
+  | { kind: 'move-vertex'; polygonId: string; ptIdx: number; origDraft: LabelState; moved: boolean }
   | {
       kind: 'move-poly';
-      polyIdx: number;
+      polygonId: string;
       start: [number, number];
       origPoly: SegPolygon;
       origDraft: LabelState;
       moved: boolean;
     }
+  | { kind: 'brush-stroke'; targetId: string }
   | { kind: 'pan'; startX: number; startY: number; origPan: { x: number; y: number } };
 
 export type DragStateOrNull = DragState | null;

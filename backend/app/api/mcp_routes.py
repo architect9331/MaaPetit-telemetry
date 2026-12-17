@@ -19,7 +19,8 @@ from app.db.base import utcnow
 from app.db.models import AuditLog, DatasetRelease, McpToken, RawSample, User
 from app.db.session import get_db
 from app.mcp.handler import handle_mcp_jsonrpc
-from app.mcp.tools import MCP_SCOPE_BY_ID, MCP_SCOPES, TOOL_DEFS, expand_effective_scopes
+from app.core.scopes import MCP_SCOPE_BY_ID, MCP_SCOPES, expand_effective_scopes
+from app.mcp.tools import TOOL_DEFS
 from app.services.auth_service import (
     create_access_request,
     create_mcp_token,
@@ -36,7 +37,8 @@ from app.services.auth_service import (
     verify_download_sig,
 )
 from app.services.bundles_service import BundlesService
-from app.services.dataset_service import list_datasets, resolve_dataset_file_info
+from app.services.dataset.datasets import list_datasets
+from app.services.dataset.items import resolve_dataset_file_info
 
 router = APIRouter(tags=["mcp"])
 

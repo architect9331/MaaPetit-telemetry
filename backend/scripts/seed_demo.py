@@ -15,11 +15,11 @@ from app.core.config import FeedbackConfig, Settings
 from app.db.base import Base
 from app.db.session import create_engine_and_sessionmaker
 from app.services.auth_service import mutate_roster
-from app.services.dataset_service import (
-    claim_dataset_item,
-    create_dataset,
+from app.services.dataset.datasets import create_dataset
+from app.services.dataset.leases import claim_dataset_item
+from app.services.dataset.mutations import submit_annotation
+from app.services.dataset_curation import (
     promote_samples_to_dataset,
-    submit_annotation,
     sync_samples_dir,
 )
 from app.services.github_service import GitHubService
@@ -281,7 +281,8 @@ async def seed_demo(demo_dir: Path) -> Path:
             actor_tier="owner",
         )
 
-        from app.services.dataset_service import query_samples, query_dataset_items
+        from app.services.dataset.items import query_dataset_items
+        from app.services.dataset_curation import query_samples
 
         sres = await query_samples(db, limit=10)
         tokens = [it["id"] for it in sres["items"][:3]]

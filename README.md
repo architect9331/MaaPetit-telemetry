@@ -9,7 +9,7 @@
 
 面向 [MaaPetit](https://github.com/architect9331/MaaPetit) 开发者的全栈遥测与视觉数据平台：聚合线上遥测指标与运行诊断信息，提供视觉采样清洗、多人协同打标能力，并通过远程 MCP 服务让 AI Agent 参与数据整理与预标注。
 
-当前仓库为 v3 重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`。
+当前仓库为 v3 模块化重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`。
 
 ## 功能概览
 
@@ -24,9 +24,9 @@
 
 - **采样清洗**：SHA-256 精确去重与 pHash 视觉相似聚类，键盘速审（保留 / 丢弃 / 隔离），保留样本可晋升至 YOLO 或分割数据集。
 - **数据集整理**：按 Split 与标注状态筛选，支持按比例与随机种子自动划分 `train / val / test`、批量调整 Split、审核与移出。
-- **打标工作台**：统一的 LabelImg 风格工作台，支持 YOLO 矩形框与 Seg 多边形分割编辑、标签管理、快捷键、自动保存、版本历史回滚。
+- **打标工作台**：统一的 LabelImg 风格工作台，支持 YOLO 矩形框与 Seg 语义分割编辑：Seg 提供多边形（含顶点增删）与画笔 / 橡皮擦位图掩码（RLE 编码）、区域列表（选择、单条显隐 / 锁定与租约只读态）及数据集类别配色；支持标签管理、快捷键、自动保存、版本历史回滚。
 - **并发保护**：标注独占租约锁（默认 180 秒，带心跳与会话隔离）、`base_version` 乐观锁防覆盖、409 版本冲突合并，以及原子「领空闲图」派单。
-- **导出与快照**：YOLO / Seg 均支持标准训练包、YOLO / YOLO-Seg 文本格式、COCO JSON、仅标注轻量包，以及带 SHA-256 校验的版本快照；原始样本支持 ZIP / CSV 导出。
+- **导出与快照**：YOLO / Seg 均支持标准训练包、YOLO / YOLO-Seg 文本格式、COCO JSON、仅标注轻量包，以及带 SHA-256 校验的版本快照；Seg 合成掩码 PNG 包含多边形与画笔掩码，文本 / COCO 导出保持多边形轮廓；原始样本支持 ZIP / CSV 导出。
 
 ### 远程 MCP 服务
 
@@ -46,9 +46,9 @@
 | --- | --- |
 | 后端 | Python 3.12、FastAPI、SQLAlchemy 2.0（异步）、Alembic、Pydantic Settings、Pillow |
 | 数据库 | PostgreSQL 16（生产）；SQLite `aiosqlite`（本地与测试） |
-| 前端 | React 19、TypeScript、Vite 6、Tailwind CSS 4、React Router 7、TanStack Query、ECharts |
+| 前端 | React 19、TypeScript、Vite 6、Tailwind CSS 4、React Router 7、TanStack Query、ECharts、Vitest |
 | 部署 | Docker 多阶段构建、Docker Compose（PostgreSQL + 一次性迁移服务 + 后端） |
-| CI | GitHub Actions：SQLite 测试、PostgreSQL 16 迁移与测试、前端类型检查与构建 |
+| CI | GitHub Actions：SQLite 测试、PostgreSQL 16 迁移与测试、前端 Vitest 测试与类型检查 / 构建 |
 
 前端遵循 Arc 风格视觉规范，支持深色 / 浅色双主题，详见 [DESIGN.md](DESIGN.md)。
 
@@ -57,16 +57,16 @@
 ```text
 .
 ├── backend/                     # FastAPI 后端服务
-│   ├── alembic/versions/        # 数据库迁移（0001 ~ 0007）
+│   ├── alembic/versions/        # 数据库迁移（0001 ~ 0008）
 │   ├── app/
 │   │   ├── api/                 # REST 路由（auth / telemetry / diagnostics / curation / datasets / mcp / admin）
-│   │   ├── core/                # 配置、RBAC、安全与 CSRF 校验
+│   │   ├── core/                # 配置、RBAC、MCP Scope、安全与 CSRF 校验
 │   │   ├── data/                # 遥测面板目录（静态 JSON）
 │   │   ├── db/                  # 异步 ORM 模型与会话
 │   │   ├── mcp/                 # MCP 工具定义与 JSON-RPC 2.0 分发器
-│   │   └── services/            # 业务逻辑、GitHub / GlitchTip / 反馈桥接、图像处理
+│   │   └── services/            # 业务逻辑与桥接服务；dataset/ 拆分为 datasets / items / leases / mutations
 │   ├── scripts/                 # 旧版数据迁移与演示数据脚本
-│   ├── tests/                   # pytest 异步测试套件
+│   ├── tests/                   # pytest 异步测试（architecture / auth / data / mcp / ops / telemetry / web）
 │   ├── config.example.json      # 配置模板
 │   ├── .env.example             # 环境变量模板
 │   └── Dockerfile
@@ -75,6 +75,7 @@
 │       ├── api/                 # 类型定义与请求封装
 │       ├── components/          # 通用壳层与 UI 组件
 │       ├── features/            # 业务页面（auth / telemetry / diagnostics / curation / labeling / mcp / admin）
+│       │   └── labeling/        # 数据整理页与打标工作台组合根 LabelingWorkbenchPage.tsx；workbench/ 按 session / dataset / navigation / draft / canvas / shortcuts / ui 分层
 │       ├── hooks/
 │       └── styles/              # 设计令牌与主题
 ├── docker-compose.yml
@@ -220,10 +221,15 @@ claude mcp add --transport http maapetit-telemetry "https://<YOUR_DOMAIN>/mcp" \
 cd backend
 uv run --python 3.12 pytest -v
 
-# 前端类型检查与生产构建
+# 前端单元测试（Vitest）
 cd ../frontend
-pnpm run build
+pnpm test
+
+# 前端类型检查与生产构建
+pnpm build
 ```
+
+后端测试按 `architecture / auth / data / mcp / ops / telemetry / web` 分目录组织，其中 `tests/architecture/test_import_boundaries.py` 守卫服务层导入边界；前端 Vitest 测试位于 `frontend/src/features/labeling/workbench/**/__tests__`，覆盖租约状态机 / 同步、冲突分类与工作台导入边界等。
 
 针对真实 PostgreSQL 16（行锁 `FOR UPDATE` / `SKIP LOCKED` 等并发场景），设置 `TEST_DATABASE_URL` 运行测试：
 
@@ -233,7 +239,9 @@ TEST_DATABASE_URL='postgresql+asyncpg://maapetit:<password>@127.0.0.1:5432/maape
   uv run --python 3.12 pytest -v
 ```
 
-CI（`.github/workflows/ci.yml`）包含三个任务：SQLite 下的迁移 SQL 校验、在线 `upgrade / downgrade / upgrade` 与测试（含 Python 语法检查），PostgreSQL 16 下的 `upgrade / downgrade / upgrade` 与测试，以及前端类型检查与构建。
+当前迁移链最新为 `0008_annotation_brush_masks`（为 `annotations` 新增 `brush_masks` 列，默认空数组，兼容旧标注）；本地与 PostgreSQL 环境均通过 `alembic upgrade head` 升级。
+
+CI（`.github/workflows/ci.yml`）包含三个任务：SQLite 下的迁移 SQL 校验、在线 `upgrade / downgrade / upgrade` 与测试（含 Python 语法检查），PostgreSQL 16 下的 `upgrade / downgrade / upgrade` 与测试，以及前端 Vitest 测试、类型检查与构建。
 
 ## 运维脚本
 

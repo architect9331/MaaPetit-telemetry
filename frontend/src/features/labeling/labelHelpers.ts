@@ -1,4 +1,4 @@
-import type { SegPolygon, YoloBox } from '../../api/types';
+import type { BrushMask, DatasetClassSpec, SegPolygon, YoloBox } from '../../api/types';
 
 export interface StatusMeta {
   label: string;
@@ -48,9 +48,60 @@ const PALETTE: ClassColorStyle[] = [
   { stroke: '#4F46E5', fill: 'rgba(79, 70, 229, 0.10)', fillActive: 'rgba(79, 70, 229, 0.22)', tagBg: '#4F46E5' },
 ];
 
-export function getClassColor(clsId: number): ClassColorStyle {
+function clampChannel(v: number, fallback: number): number {
+  if (!Number.isFinite(v)) return fallback;
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+/** Dataset class RGBA (0..255) -> canvas/list styles, with palette fallback. */
+export function getClassColor(clsId: number, classes?: readonly DatasetClassSpec[]): ClassColorStyle {
+  const spec = classes?.find((c) => c.id === clsId);
+  if (spec && Array.isArray(spec.color) && spec.color.length >= 3) {
+    const r = clampChannel(spec.color[0], 59);
+    const g = clampChannel(spec.color[1], 130);
+    const b = clampChannel(spec.color[2], 246);
+    const rawAlpha = spec.color[3];
+    const alphaNorm =
+      typeof rawAlpha === 'number' && Number.isFinite(rawAlpha)
+        ? rawAlpha > 1
+          ? rawAlpha / 255
+          : rawAlpha
+        : 0.63;
+    const alpha = Math.max(0, Math.min(1, alphaNorm));
+    const rgb = `${r}, ${g}, ${b}`;
+    const fillA = Math.min(0.32, Math.max(0.1, alpha * 0.35));
+    const activeA = Math.min(0.5, Math.max(0.2, fillA * 1.8));
+    return {
+      stroke: `rgb(${rgb})`,
+      fill: `rgba(${rgb}, ${fillA})`,
+      fillActive: `rgba(${rgb}, ${activeA})`,
+      tagBg: `rgb(${rgb})`,
+    };
+  }
   const idx = Math.abs(Math.trunc(clsId)) % PALETTE.length;
   return PALETTE[idx];
+}
+
+/** Solid RGB tuple for offscreen brush canvases; mirrors getClassColor's dataset colors. */
+export function getClassColorRgb(
+  clsId: number,
+  classes?: readonly DatasetClassSpec[],
+): [number, number, number] {
+  const spec = classes?.find((c) => c.id === clsId);
+  if (spec && Array.isArray(spec.color) && spec.color.length >= 3) {
+    return [
+      clampChannel(spec.color[0], 59),
+      clampChannel(spec.color[1], 130),
+      clampChannel(spec.color[2], 246),
+    ];
+  }
+  const idx = Math.abs(Math.trunc(clsId)) % PALETTE.length;
+  const hex = PALETTE[idx].tagBg.replace('#', '');
+  return [
+    parseInt(hex.slice(0, 2), 16),
+    parseInt(hex.slice(2, 4), 16),
+    parseInt(hex.slice(4, 6), 16),
+  ];
 }
 
 export interface CanvasTransform {
@@ -188,6 +239,109 @@ export function pointInPolygon(pt: [number, number], points: Array<[number, numb
   return inside;
 }
 
+/** Closest point on segment AB to P (normalized coordinates), used by polygon edge editing. */
+export function projectPointToSegment(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): { t: number; x: number; y: number; dist: number } {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 1e-12 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+  const x = ax + dx * t;
+  const y = ay + dy * t;
+  return { t, x, y, dist: Math.hypot(px - x, py - y) };
+}
+
+export interface PolygonEdgeHit {
+  segIdx: number;
+  point: [number, number];
+  t: number;
+}
+
+/** Hit-test the nearest visible polygon edge in screen pixels; returns the projected anchor. */
+export function hitTestPolygonEdge(
+  poly: SegPolygon,
+  localX: number,
+  localY: number,
+  tf: CanvasTransform,
+  tolerancePx = 8,
+): PolygonEdgeHit | null {
+  const n = poly.points.length;
+  if (n < 3) return null;
+  let best: (PolygonEdgeHit & { distPx: number }) | null = null;
+  for (let i = 0; i < n; i++) {
+    const a = poly.points[i];
+    const b = poly.points[(i + 1) % n];
+    const ax = tf.ox + a[0] * tf.drawW;
+    const ay = tf.oy + a[1] * tf.drawH;
+    const bx = tf.ox + b[0] * tf.drawW;
+    const by = tf.oy + b[1] * tf.drawH;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 1e-9 ? Math.max(0, Math.min(1, ((localX - ax) * dx + (localY - ay) * dy) / len2)) : 0;
+    const projX = ax + dx * t;
+    const projY = ay + dy * t;
+    const distPx = Math.hypot(localX - projX, localY - projY);
+    if (distPx <= tolerancePx && (!best || distPx < best.distPx)) {
+      best = {
+        segIdx: i,
+        t,
+        point: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+        distPx,
+      };
+    }
+  }
+  return best ? { segIdx: best.segIdx, point: best.point, t: best.t } : null;
+}
+
+export const MIN_POLYGON_VERTEX_DISTANCE = 1e-4;
+
+/**
+ * Insert a vertex into the polygon edge `segIdx` at `point`, preserving the polygon id.
+ * Rejects out-of-range segments/points, zero-length inserts and near-duplicate vertices.
+ */
+export function insertPolygonVertexAt(
+  poly: SegPolygon,
+  segIdx: number,
+  point: [number, number],
+  minDistance = MIN_POLYGON_VERTEX_DISTANCE,
+): SegPolygon | null {
+  const n = poly.points.length;
+  if (!Number.isInteger(segIdx) || segIdx < 0 || segIdx >= n) return null;
+  const [px, py] = point;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  if (px < 0 || px > 1 || py < 0 || py > 1) return null;
+  const a = poly.points[segIdx];
+  const b = poly.points[(segIdx + 1) % n];
+  if (
+    Math.hypot(px - a[0], py - a[1]) < minDistance ||
+    Math.hypot(px - b[0], py - b[1]) < minDistance
+  ) {
+    return null;
+  }
+  // Guard against a degenerate/zero-length source edge producing an overlapping vertex.
+  if (Math.hypot(b[0] - a[0], b[1] - a[1]) < minDistance) return null;
+  const nextPoints = poly.points.map(([x, y]) => [x, y] as [number, number]);
+  nextPoints.splice(segIdx + 1, 0, [px, py]);
+  return { ...poly, points: nextPoints };
+}
+
+/** Delete one vertex, enforcing the minimum-3-point polygon invariant. */
+export function deletePolygonVertexAt(poly: SegPolygon, ptIdx: number): SegPolygon | null {
+  if (!Number.isInteger(ptIdx) || ptIdx < 0 || ptIdx >= poly.points.length) return null;
+  if (poly.points.length <= 3) return null;
+  const nextPoints = poly.points
+    .filter((_, i) => i !== ptIdx)
+    .map(([x, y]) => [x, y] as [number, number]);
+  return { ...poly, points: nextPoints };
+}
+
 export function hitTestPolygonBody(polygons: SegPolygon[], hiddenSet: Set<number>, normPt: [number, number]): number {
   for (let i = polygons.length - 1; i >= 0; i--) {
     if (hiddenSet.has(i)) continue;
@@ -196,20 +350,6 @@ export function hitTestPolygonBody(polygons: SegPolygon[], hiddenSet: Set<number
     }
   }
   return -1;
-}
-
-export function getTabSessionId(): string {
-  const key = 'mp_label_tab_id';
-  try {
-    let id = window.sessionStorage.getItem(key);
-    if (!id) {
-      id = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      window.sessionStorage.setItem(key, id);
-    }
-    return id;
-  } catch {
-    return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  }
 }
 
 export function boxIoU(a: YoloBox, b: YoloBox): number {
@@ -239,15 +379,65 @@ export function mergeBoxes(serverBoxes: YoloBox[], localBoxes: YoloBox[]): YoloB
 }
 
 function samePolygon(a: SegPolygon, b: SegPolygon): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
   if (a.cls !== b.cls || a.points.length !== b.points.length) return false;
   return a.points.every(([ax, ay], i) => Math.hypot(ax - b.points[i][0], ay - b.points[i][1]) < 0.015);
 }
 
 export function mergePolygons(serverPolys: SegPolygon[], localPolys: SegPolygon[]): SegPolygon[] {
-  const merged = serverPolys.map((p) => ({ ...p, points: p.points.map(([x, y]) => [x, y] as [number, number]) }));
+  const clonePoly = (p: SegPolygon): SegPolygon => ({
+    ...p,
+    points: p.points.map(([x, y]) => [x, y] as [number, number]),
+  });
+  const merged = serverPolys.map(clonePoly);
   for (const lp of localPolys) {
     const dup = merged.some((sp) => samePolygon(sp, lp));
-    if (!dup) merged.push({ ...lp, points: lp.points.map(([x, y]) => [x, y] as [number, number]) });
+    if (!dup) merged.push(clonePoly(lp));
+  }
+  return merged;
+}
+
+export function brushMaskFingerprint(brush: BrushMask): string {
+  // FNV-1a over class + dimensions + RLE payload; immutable RLE strings make this a cheap
+  // geometry identity for conflict merge deduplication.
+  const data = brush.mask?.data ?? '';
+  const header = `${brush.cls}|${brush.mask?.format ?? ''}|${brush.mask?.width ?? 0}x${brush.mask?.height ?? 0}|`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < header.length; i++) {
+    hash ^= header.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  for (let i = 0; i < data.length; i++) {
+    hash ^= data.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${header}${(hash >>> 0).toString(16)}`;
+}
+
+function cloneBrushMask(brush: BrushMask): BrushMask {
+  return { ...brush, mask: { ...brush.mask } };
+}
+
+/**
+ * Merge server and local brush regions: dedupe by stable id first, then by mask/cls geometry.
+ * Server entries win when both sides carry the same identity; local-only regions are appended.
+ */
+export function mergeBrushMasks(serverBrushes: BrushMask[], localBrushes: BrushMask[]): BrushMask[] {
+  const merged = serverBrushes.map(cloneBrushMask);
+  const ids = new Set<string>();
+  const fingerprints = new Set<string>();
+  for (const b of merged) {
+    if (b.id) ids.add(b.id);
+    fingerprints.add(brushMaskFingerprint(b));
+  }
+  for (const lb of localBrushes) {
+    if (lb.id && ids.has(lb.id)) continue;
+    const fp = brushMaskFingerprint(lb);
+    if (fingerprints.has(fp)) continue;
+    const copy = cloneBrushMask(lb);
+    merged.push(copy);
+    if (copy.id) ids.add(copy.id);
+    fingerprints.add(fp);
   }
   return merged;
 }

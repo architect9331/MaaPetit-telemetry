@@ -40,6 +40,12 @@ VALID_EXPORT_FORMATS: tuple[str, ...] = (
 
 
 def _format_yolo_seg_txt(polygons: list[dict[str, Any]]) -> str:
+    """Format vector labels for YOLO-seg txt.
+
+    Brush masks are raster-only and intentionally excluded here: ``yolo_txt``
+    and COCO exports stay polygon-only. Raster brush data is exported through
+    the composite PNG mask used by ``standard`` and ``labels_only`` archives.
+    """
     lines: list[str] = []
     for p in polygons:
         if not isinstance(p, dict):
@@ -136,6 +142,9 @@ async def _collect_dataset_archive(
         ann = (
             ann_map.get(it.current_annotation_id) if it.current_annotation_id else None
         )
+        # For segmentation tasks the stored mask is the composite raster of
+        # polygons (in order) plus brush masks (in order), so exporting this
+        # single PNG already includes brush strokes for standard/labels_only.
         mask_path: Path | None = None
         if (
             ds.task_type != "yolo"
@@ -553,7 +562,7 @@ async def build_dataset_release(
     )
     published = False
     try:
-        total_cnt, split_counts = await _call_archive_writer(
+        total_cnt, split_counts = await _write_dataset_archive_file(
             db,
             settings,
             ds,
@@ -651,7 +660,7 @@ async def export_dataset_adhoc(
     tmp_path = Path(tmp_f.name)
     tmp_f.close()
     try:
-        total_cnt, split_counts = await _call_archive_writer(
+        total_cnt, split_counts = await _write_dataset_archive_file(
             db,
             settings,
             ds,
@@ -869,16 +878,3 @@ async def export_samples_archive(
     except BaseException:
         await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
         raise
-
-
-async def _call_archive_writer(*args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
-    """Route through the facade so the historical test seam keeps working.
-
-    Existing tests monkeypatch ``app.services.dataset_service._write_dataset_archive_file``;
-    after the domain split the implementation lives here, so resolve the facade
-    attribute dynamically at call time.
-    """
-    from app.services import dataset_service as facade
-
-    writer = getattr(facade, "_write_dataset_archive_file", _write_dataset_archive_file)
-    return await writer(*args, **kwargs)

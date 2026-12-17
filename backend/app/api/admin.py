@@ -31,7 +31,7 @@ from app.db.models import (
     TelemetryIngestCheckpoint,
 )
 from app.db.session import get_db
-from app.mcp.tools import MCP_SCOPES
+from app.core.scopes import MCP_SCOPES
 from app.services.auth_service import (
     get_mcp_policy,
     get_roster_snapshot,
@@ -48,14 +48,14 @@ from app.services.auth_service import (
     update_mcp_token,
     update_repo_access_policy,
 )
-from app.services.dataset_service import (
-    import_legacy_datasets,
-    list_datasets,
+from app.services.dataset.datasets import list_datasets
+from app.services.dataset.leases import release_dataset_item
+from app.services.dataset_curation import (
     purge_quarantined_sample,
-    release_dataset_item,
     sync_samples_dir,
     triage_sample,
 )
+from app.services.dataset_legacy import import_legacy_datasets
 from app.services.feedback_service import FeedbackService
 from app.services.github_service import GitHubService
 from app.services.glitchtip_service import GlitchTipService

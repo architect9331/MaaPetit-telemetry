@@ -41,3 +41,9 @@ CLAUDE*.md
 
 # App data (static catalog) is tracked; only runtime state dirs are ignored
 !backend/app/data/
+
+# Backend domain test package shares the ignored "data/" directory name
+!backend/tests/data/
+!backend/tests/data/**
+backend/tests/data/**/__pycache__/
+backend/tests/data/**/*.py[cod]

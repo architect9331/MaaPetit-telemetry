@@ -42,7 +42,15 @@ export function DatasetOrganizePage() {
   const itemsQ = useQuery({
     queryKey: ['dataset-organize-items', datasetId, splitFilter, statusFilter, debouncedSearchQ, pageOffset],
     queryFn: ({ signal }) =>
-      api.datasetItems(datasetId, splitFilter, statusFilter, debouncedSearchQ.trim(), pageOffset, PAGE_SIZE, signal),
+      api.datasetItems({
+        datasetId,
+        split: splitFilter,
+        status: statusFilter,
+        q: debouncedSearchQ.trim(),
+        offset: pageOffset,
+        limit: PAGE_SIZE,
+        signal,
+      }),
     enabled: Boolean(datasetId),
   });
 

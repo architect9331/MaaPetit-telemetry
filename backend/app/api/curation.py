@@ -17,14 +17,14 @@ from app.core.security import safe_resolve_under
 from app.db.models import RawSample
 from app.db.session import get_db
 from app.services.auth_service import require_permission
-from app.services.dataset_service import (
+from app.services.dataset_curation import (
     batch_triage_samples,
-    export_samples_archive,
     find_sample_duplicates,
     promote_samples_to_dataset,
     query_samples,
     triage_sample,
 )
+from app.services.dataset_export import export_samples_archive
 
 router = APIRouter(prefix="/api/samples", tags=["curation"])
 

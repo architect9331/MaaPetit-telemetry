@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.db.base import utcnow
 from app.db.models import Dataset, DatasetItem, DatasetRelease, McpToken
-from app.mcp.tools import MCP_SCOPE_BY_ID, TOOL_BY_NAME, TOOL_DEFS, expand_effective_scopes
+from app.core.scopes import expand_effective_scopes
+from app.mcp.tools import MCP_SCOPE_BY_ID, TOOL_BY_NAME, TOOL_DEFS
 from app.services.auth_service import (
     create_access_request,
     get_mcp_policy,
@@ -24,15 +25,14 @@ from app.services.auth_service import (
     record_audit,
 )
 from app.services.bundles_service import BundlesService
-from app.services.dataset_service import (
-    claim_dataset_item,
+from app.services.dataset.datasets import list_datasets
+from app.services.dataset.items import query_dataset_items
+from app.services.dataset.leases import claim_dataset_item, release_dataset_item
+from app.services.dataset.mutations import submit_annotation
+from app.services.dataset_curation import (
     find_sample_duplicates,
-    list_datasets,
     promote_samples_to_dataset,
-    query_dataset_items,
     query_samples,
-    release_dataset_item,
-    submit_annotation,
     triage_sample,
 )
 from app.services.feedback_service import FeedbackService
@@ -577,6 +577,14 @@ async def _execute_tool(
             else:
                 results.append({"item_id": iid, "ok": False, "error": "invalid_polygons"})
                 continue
+            brush_raw = entry.get("brush_masks")
+            if brush_raw is None:
+                brush_val: list[Any] | None = None
+            elif isinstance(brush_raw, list):
+                brush_val = brush_raw
+            else:
+                results.append({"item_id": iid, "ok": False, "error": "invalid_brush_masks"})
+                continue
             code, payload = await submit_annotation(
                 db,
                 settings,
@@ -586,6 +594,7 @@ async def _execute_tool(
                 source="ai_mcp",
                 boxes=boxes_val,
                 polygons=polygons_val,
+                brush_masks=brush_val,
                 model_hint=str(entry.get("model_hint") or "mcp-agent"),
                 confidence=entry.get("confidence"),
                 note=str(entry.get("note") or ""),

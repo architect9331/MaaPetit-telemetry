@@ -20,6 +20,10 @@ from app.db.models import Annotation, DatasetItem
 DATASET_ID_RE = re.compile(r"^[a-z0-9_-]{2,40}$")
 
 _IN_CHUNK = 500
+# SQLAlchemy model primary keys are 32-bit integers on PostgreSQL (SERIAL /
+# INTEGER); binding a Python int outside this range raises asyncpg DataError.
+INT32_MIN = -2_147_483_648
+INT32_MAX = 2_147_483_647
 
 
 def _chunked(values: list[Any], size: int) -> list[list[Any]]:

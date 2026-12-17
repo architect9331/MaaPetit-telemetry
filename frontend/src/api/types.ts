@@ -303,9 +303,24 @@ export interface YoloBox {
 }
 
 export interface SegPolygon {
+  id?: string;
   cls: number;
   points: Array<[number, number]>;
   conf?: number;
+}
+
+export interface BrushMaskRle {
+  format: 'rle';
+  width: number;
+  height: number;
+  data: string;
+}
+
+export interface BrushMask {
+  id?: string;
+  cls: number;
+  conf?: number;
+  mask: BrushMaskRle;
 }
 
 export interface DatasetItem {
@@ -326,6 +341,8 @@ export interface DatasetItem {
   box_count: number;
   polygons: SegPolygon[];
   polygon_count: number;
+  brush_masks?: BrushMask[];
+  brush_count?: number;
   annotation_version: number;
   annotation_source: string;
   annotation_author: string;
