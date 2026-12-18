@@ -44,27 +44,36 @@ afterAll(() => {
 
 describe('ShortcutsModal', () => {
   it('lists Seg shortcuts including the M mask toggle', () => {
-    const { getByText, queryByText } = render(
+    const { container, getByText, queryByText } = render(
       <ShortcutsModal open onClose={vi.fn()} isSeg={true} />,
     );
-    expect(getByText('切换至画区域模式')).toBeTruthy();
-    expect(getByText('B')).toBeTruthy();
-    expect(getByText('Shift + E / X')).toBeTruthy();
-    expect(getByText('切换 Seg 掩码')).toBeTruthy();
+    expect(getByText('画区域模式')).toBeTruthy();
+    expect(getByText('画笔模式')).toBeTruthy();
+    expect(getByText('橡皮模式（只擦所选画笔）')).toBeTruthy();
     expect(getByText('M')).toBeTruthy();
+    expect(getByText('切换 Seg 掩码')).toBeTruthy();
+    expect(getByText('点击多边形边')).toBeTruthy();
+    expect(getByText('编辑模式下插入顶点')).toBeTruthy();
     expect(getByText('Alt + H')).toBeTruthy();
+    expect(getByText('显隐所选区域')).toBeTruthy();
     expect(getByText('Alt + L')).toBeTruthy();
+    expect(getByText('锁定 / 解锁所选区域')).toBeTruthy();
     expect(getByText('Shift + 1')).toBeTruthy();
     expect(getByText('F / 0')).toBeTruthy();
     expect(getByText('+ / - / 滚轮')).toBeTruthy();
+    expect(getByText('保存草稿')).toBeTruthy();
+    expect(getByText('适应屏幕')).toBeTruthy();
     expect(queryByText('W')).toBeTruthy();
+    // Slightly wider dialog so the concise two-column list fits without scrolling.
+    const dialog = container.querySelector('dialog');
+    expect(dialog?.getAttribute('style')).toContain('820px');
   });
 
   it('omits Seg-only rows in YOLO mode', () => {
     const { getByText, queryByText } = render(
       <ShortcutsModal open onClose={vi.fn()} isSeg={false} />,
     );
-    expect(getByText('切换至画框模式')).toBeTruthy();
+    expect(getByText('画框模式')).toBeTruthy();
     expect(queryByText('M')).toBeNull();
     expect(queryByText('Shift + E / X')).toBeNull();
     expect(queryByText('Alt + H')).toBeNull();
