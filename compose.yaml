@@ -1,14 +1,15 @@
 x-backend-build: &backend-build
   context: .
-  dockerfile: backend/Dockerfile
+  # Compose 规范仍使用 `dockerfile` 字段；指向 Podman 的 Containerfile。
+  dockerfile: backend/Containerfile
 
 x-database-url: &database-url postgresql+asyncpg://${POSTGRES_USER:-maapetit}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-maapetit_telemetry}
 
 # NOTE on POSTGRES_PASSWORD: Compose substitutes ${...} verbatim and cannot
 # URL-encode a value, so the password is spliced into MP_DATABASE_URL as-is.
 # Use a URL-safe password. If it must contain reserved characters
-# (@ : / ? # % &), percent-encode them and override MP_DATABASE_URL from a
-# docker-compose.override.yml for both the `migrate` and `backend` services.
+# (@ : / ? # % &), percent-encode them and override MP_DATABASE_URL with a
+# compose.override.yaml for both the `migrate` and `backend` services.
 
 services:
   postgres:
@@ -86,11 +87,13 @@ services:
       # empty *directory* at the missing source path, the app then skips the
       # non-file path, and MP_* env vars alone drive the settings (MP_* env vars
       # take precedence over JSON values).
-      # NOTE: the container runs as UID 10001 (see backend/Dockerfile). If you
+      # NOTE: the container runs as UID 10001 (see backend/Containerfile). If you
       # create ./config.json as root with mode 0600 the app cannot read it and
       # fails at startup with PermissionError; keep it readable for UID 10001
       # (e.g. `chown 10001 ./config.json && chmod 600 ./config.json`).
-      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
+      # `:ro,Z` relabels the bind mount for SELinux-enabled hosts (Podman on
+      # Fedora/RHEL); keep the relabel suffix when using Podman on those hosts.
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro,Z
       - telemetry_storage:/var/lib/maapetit-telemetry
 
 volumes:
