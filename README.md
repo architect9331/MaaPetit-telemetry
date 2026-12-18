@@ -9,7 +9,7 @@
 
 面向 [MaaPetit](https://github.com/architect9331/MaaPetit) 开发者的全栈遥测与视觉数据平台：聚合线上遥测指标与运行诊断信息，提供视觉采样清洗、多人协同打标能力，并通过远程 MCP 服务让 AI Agent 参与数据整理与预标注。
 
-当前仓库为 v3 模块化重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`；容器构建与部署使用 `backend/Containerfile` + `compose.yaml`，同时兼容 Docker Compose v2 与 Podman Compose。
+当前仓库为 v3 重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`；容器构建与部署使用 `backend/Containerfile` + `compose.yaml`，同时兼容 Docker Compose v2 与 Podman Compose。
 
 ## 功能概览
 
@@ -83,31 +83,6 @@
 ├── DESIGN.md                    # 前端设计规范
 └── LICENSE                      # AGPL-3.0
 ```
-
-## 模块化架构
-
-### 后端分层
-
-- `app/api/` 只处理协议与鉴权依赖，业务规则集中在 `app/services/`；`core/` 持有配置、RBAC、MCP Scope 与安全校验，`db/` 持有异步 ORM 模型与会话，`mcp/` 负责 MCP 工具与 JSON-RPC 分发。
-- 数据集服务按职责拆分：`services/dataset/datasets.py`（数据集 CRUD / 类别 / 概览）、`items.py`（样本分页、筛选与空闲图领取）、`leases.py`（独占租约与心跳 / 释放）、`mutations.py`（标注写回、审核与并发版本校验）、`locking.py`（行锁与租约辅助逻辑）；公共读写、导出与整理分别保留在 `dataset_common.py`、`dataset_export.py`、`dataset_curation.py`。
-- 标注持久化包含多边形 / 框与 `brush_masks` 位图掩码（RLE 编码，迁移 `0008_annotation_brush_masks`）；写回使用 `base_version` 乐观锁与预期状态校验，冲突返回 409 并区分状态冲突与版本冲突。
-- 架构边界由 `backend/tests/architecture/` 守卫；容器部署中 `migrate` 服务单独执行 `alembic upgrade head`，`backend` 服务设置 `MP_RUN_MIGRATIONS=0`，避免多实例重复迁移。
-
-### 前端工作台分层
-
-`frontend/src/features/labeling/workbench/` 以 `LabelingWorkbenchPage.tsx` 为组合根，按职责拆分：
-
-| 目录 | 职责 |
-| --- | --- |
-| `session/` | 会话 ID、租约状态机（含 `leaseInvalid` 终态）、心跳同步与租约状态 Hook |
-| `dataset/` | 数据集详情查询、缓存键与常量 |
-| `navigation/` | 切图、领取下一张空闲图、通过审核并进入下一张、图片列表与提交审核动作 |
-| `draft/` | 草稿状态、RLE 编解码、保存预检与错误翻译、自动保存、标注写回与版本冲突处理 |
-| `canvas/` | 画布渲染、指针 / 多边形编辑交互、画笔与橡皮绘制、位图缓存与区域几何计算 |
-| `shortcuts/` | 全局键盘快捷键、输入控件 / 弹窗焦点守卫与只读态限制 |
-| `ui/` | 工具栏、右侧标注与图片列表、快捷键弹窗、版本历史、标签选择器与冲突 / 切换确认弹窗 |
-
-模块导入边界由 `workbench/__tests__/importBoundaries.test.ts` 校验；租约同步、保存预检、冲突隔离、只读界面与快捷键守卫均有对应 Vitest 回归测试。
 
 ## 快速开始
 
