@@ -1,0 +1,14 @@
+# Optional SELinux overlay for Fedora / RHEL Podman hosts.
+#
+# Usage:
+#   podman compose -f compose.yaml -f compose.selinux.override.yaml up -d --build
+#
+# Adds the shared `z` relabel suffix (`:ro,z`) to the config.json bind mount so
+# the container can read it under SELinux enforcing mode without relabeling the
+# file privately (`Z`), which would conflict when scaling `backend` to multiple
+# replicas. Keep the base compose.yaml SELinux-agnostic for Docker and
+# non-SELinux hosts.
+services:
+  backend:
+    volumes:
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro,z

@@ -1,6 +1,8 @@
 x-backend-build: &backend-build
   context: .
-  # Compose 规范仍使用 `dockerfile` 字段；指向 Podman 的 Containerfile。
+  # Compose 规范仍使用 `dockerfile` 字段；指向 Containerfile。
+  # Build context ignores live in .dockerignore (read by Docker Compose v2 and
+  # Podman/Buildah alike).
   dockerfile: backend/Containerfile
 
 x-database-url: &database-url postgresql+asyncpg://${POSTGRES_USER:-maapetit}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-maapetit_telemetry}
@@ -13,7 +15,7 @@ x-database-url: &database-url postgresql+asyncpg://${POSTGRES_USER:-maapetit}:${
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-maapetit_telemetry}
@@ -91,9 +93,11 @@ services:
       # create ./config.json as root with mode 0600 the app cannot read it and
       # fails at startup with PermissionError; keep it readable for UID 10001
       # (e.g. `chown 10001 ./config.json && chmod 600 ./config.json`).
-      # `:ro,Z` relabels the bind mount for SELinux-enabled hosts (Podman on
-      # Fedora/RHEL); keep the relabel suffix when using Podman on those hosts.
-      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro,Z
+      # Plain `:ro` keeps the mount portable (Docker and non-SELinux hosts) and
+      # safe when scaling the backend to multiple replicas. On SELinux-enabled
+      # Podman hosts (Fedora/RHEL), layer compose.selinux.override.yaml to add
+      # the shared `z` relabel suffix (`:ro,z`); see README for usage.
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
       - telemetry_storage:/var/lib/maapetit-telemetry
 
 volumes:

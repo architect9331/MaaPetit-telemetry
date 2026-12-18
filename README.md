@@ -9,7 +9,7 @@
 
 面向 [MaaPetit](https://github.com/architect9331/MaaPetit) 开发者的全栈遥测与视觉数据平台：聚合线上遥测指标与运行诊断信息，提供视觉采样清洗、多人协同打标能力，并通过远程 MCP 服务让 AI Agent 参与数据整理与预标注。
 
-当前仓库为 v3 模块化重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`；本地容器构建、测试与部署统一使用 Podman（`backend/Containerfile` + `compose.yaml`）。
+当前仓库为 v3 模块化重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`；容器构建与部署使用 `backend/Containerfile` + `compose.yaml`，同时兼容 Docker Compose v2 与 Podman Compose。
 
 ## 功能概览
 
@@ -47,7 +47,7 @@
 | 后端 | Python 3.12、FastAPI、SQLAlchemy 2.0（异步）、Alembic、Pydantic Settings、Pillow |
 | 数据库 | PostgreSQL 16（生产）；SQLite `aiosqlite`（本地与测试） |
 | 前端 | React 19、TypeScript、Vite 6、Tailwind CSS 4、React Router 7、TanStack Query、ECharts |
-| 部署 | Docker 多阶段构建、Docker Compose（PostgreSQL + 一次性迁移服务 + 后端） |
+| 部署 | 容器多阶段构建（`backend/Containerfile`）、Compose 编排（`compose.yaml`，兼容 Docker Compose v2 与 Podman Compose：PostgreSQL + 一次性迁移服务 + 后端） |
 | CI | GitHub Actions：SQLite 测试、PostgreSQL 16 迁移与测试、前端类型检查与构建 |
 
 前端遵循 Arc 风格视觉规范，支持深色 / 浅色双主题，详见 [DESIGN.md](DESIGN.md)。
@@ -69,7 +69,7 @@
 │   ├── tests/                   # pytest 异步测试套件
 │   ├── config.example.json      # 配置模板
 │   ├── .env.example             # 环境变量模板
-│   └── Containerfile            # Podman 多阶段构建（前端构建 + 后端运行时）
+│   └── Containerfile            # 多阶段构建（前端构建 + 后端运行时），供 Docker / Podman 使用
 ├── frontend/                    # React 前端
 │   └── src/
 │       ├── api/                 # 类型定义与请求封装
@@ -77,8 +77,9 @@
 │       ├── features/            # 业务页面（auth / telemetry / diagnostics / curation / labeling / mcp / admin）
 │       ├── hooks/
 │       └── styles/              # 设计令牌与主题
-├── compose.yaml                 # Podman Compose 编排（postgres / migrate / backend）
-├── .containerignore             # Podman 构建忽略规则
+├── compose.yaml                 # Compose 编排（postgres / migrate / backend），兼容 Docker Compose v2 与 Podman Compose
+├── compose.selinux.override.yaml # SELinux 主机（Fedora / RHEL）可选覆盖：共享 `:ro,z` 标签
+├── .dockerignore                # 构建上下文忽略规则（Docker Compose v2 与 Podman/Buildah 共用）
 ├── DESIGN.md                    # 前端设计规范
 └── LICENSE                      # AGPL-3.0
 ```
@@ -114,7 +115,7 @@
 
 - Python 3.12（`>=3.12,<3.14`）与 [uv](https://docs.astral.sh/uv/)
 - Node.js 22 与 pnpm 10
-- Podman 与 Podman Compose（用于 PostgreSQL 16；`podman compose` 需要可用的 Compose provider，例如单独安装的 `podman-compose`）
+- Docker Compose v2 或 Podman + Compose provider（用于 PostgreSQL 16；`podman compose` 需要可用的 Compose provider，例如单独安装的 `podman-compose`）
 
 ### 1. 准备配置
 
@@ -139,7 +140,7 @@ POSTGRES_PASSWORD=maapetit
 MP_SESSION_SECRET=$(openssl rand -hex 32)
 EOF
 
-podman compose up -d postgres
+podman compose up -d postgres   # 或 docker compose up -d postgres
 
 # 若修改了 .env 中的 POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB，请同步更新
 # config.json 的 database_url（或导出 MP_DATABASE_URL 覆盖），否则迁移会连接认证失败。
@@ -152,7 +153,7 @@ CONFIG_PATH="$PWD/../config.json" uv run --python 3.12 alembic upgrade head
 CONFIG_PATH="$PWD/../config.json" uv run --python 3.12 uvicorn app.main:app --host 127.0.0.1 --port 19426 --reload
 ```
 
-> `podman compose up -d postgres` 只启动数据库容器；请用 `podman compose down` 停止，或保留数据卷以便继续使用。若本地未安装 Compose provider，可改用直接 `podman run` 启动临时 PostgreSQL 容器，并在测试结束后停止、删除该容器。
+> `podman compose up -d postgres`（或 `docker compose up -d postgres`）只启动数据库容器；请用 `podman compose down` / `docker compose down` 停止，或保留数据卷以便继续使用。若本地未安装 Compose provider，可改用直接 `podman run`（或 `docker run`）启动临时 PostgreSQL 容器，并在测试结束后停止、删除该容器。
 
 > 本地开发若沿用模板的 `public_origin=https://telemetry.example.com`，需确保上面已导出 `MP_SESSION_SECRET`；否则请把 `config.json` 的 `public_origin` 改为 `http://127.0.0.1:19426`，以匹配本地前端代理来源。
 
@@ -168,21 +169,27 @@ pnpm dev
 
 开发服务器默认运行在 `http://127.0.0.1:5178`，并将 `/api`、`/auth`、`/mcp`、`/health` 代理至 `http://127.0.0.1:19426`。
 
-## Podman Compose 部署
+## 容器部署（Docker Compose / Podman Compose）
 
-先确认 `podman` 与 Compose provider 可用（例如安装 `podman-compose`，让 `podman compose` 能调用它），然后在仓库根目录执行：
+`compose.yaml` 与 `backend/Containerfile` 兼容 Docker Compose v2 与 Podman Compose。先确认工具可用（Docker Compose v2，或 `podman` 与 Compose provider，例如单独安装的 `podman-compose`，让 `podman compose` 能调用它），然后在仓库根目录执行：
 
 ```bash
+cp backend/.env.example .env                 # 将 POSTGRES_PASSWORD 替换为强密码
+openssl rand -hex 32                         # 生成随机值，填入 .env 的 MP_SESSION_SECRET
 cp backend/config.example.json config.json   # 填写真实配置（同步 database_url 与 .env 的 POSTGRES_*）
-cat > .env <<EOF
-POSTGRES_PASSWORD=maapetit
-MP_SESSION_SECRET=$(openssl rand -hex 32)
-EOF
 
-podman compose up -d --build
+podman compose up -d --build                 # 或：docker compose up -d --build
 ```
 
-`compose.yaml` 使用 `backend/Containerfile` 构建镜像；也可以单独执行 `podman build -f backend/Containerfile -t maapetit-telemetry-backend:local .`。常用运维命令：
+> `.env` 中的 `MP_SESSION_SECRET` 为必填项（`compose.yaml` 通过 `${MP_SESSION_SECRET:?…}` 校验），`backend/.env.example` 已取消注释该行但使用会安全失败（非本地 `public_origin`）的占位值；部署前请替换为 `openssl rand -hex 32` 生成的随机值。`POSTGRES_PASSWORD` 请替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；密码会原样拼入连接串，请使用 URL 安全字符（或自行百分号编码）。
+
+`compose.yaml` 使用 `backend/Containerfile` 构建镜像，基础镜像均完全限定为 `docker.io/library/...`（避免 Fedora / RHEL 上 Podman 非交互解析歧义）。构建上下文忽略规则统一放在 `.dockerignore`（Docker Compose v2 与 Podman/Buildah 都会读取），排除 `.git`、`.github`、`**/.venv`、`**/node_modules`、`frontend/dist`、`backend/tests`、`.env*`、`config.json`、`data`、`*.db`、`*.zip` 等，避免宿主依赖或敏感文件进入镜像，也防止 `COPY frontend ./` 拷入宿主 `node_modules`。也可以单独构建：
+
+```bash
+podman build -f backend/Containerfile -t maapetit-telemetry-backend:local .   # 或：docker build ...
+```
+
+常用运维命令：
 
 ```bash
 podman compose ps
@@ -190,13 +197,19 @@ podman compose logs -f backend
 podman compose down        # 停止并移除容器，保留命名数据卷
 ```
 
-> 公网部署请将 `POSTGRES_PASSWORD` 替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `compose.yaml` 的 `env_file`（`required: false`，可省略）整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
+> **SELinux 主机说明**：`compose.yaml` 默认对 `config.json` 挂载使用 `:ro`，兼容非 SELinux 主机与多副本扩展。若在 Fedora / RHEL 等启用 SELinux 的 Podman 主机上因标签无法读取 `config.json`，叠加 `compose.selinux.override.yaml` 使用共享标签 `:ro,z`（不要使用私有 `:ro,Z`，否则多副本会相互冲突）：
 >
-> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。`compose.yaml` 对该挂载使用 `:ro,Z`，在 Fedora / RHEL 等启用 SELinux 的 Podman 主机上会自动重标标签；`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
+> ```bash
+> podman compose -f compose.yaml -f compose.selinux.override.yaml up -d --build
+> ```
+
+> 公网部署请将 `POSTGRES_PASSWORD` 与 `MP_SESSION_SECRET` 替换为强随机值，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `compose.yaml` 的 `env_file`（`required: false`，可省略）整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
+>
+> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
 
 编排包含三个服务：
 
-- `postgres`：PostgreSQL 16，数据持久化到 `pg_data` 卷。
+- `postgres`：PostgreSQL 16（`docker.io/library/postgres:16-alpine`），数据持久化到 `pg_data` 卷。
 - `migrate`：一次性运行 `alembic upgrade head`，成功后退出。
 - `backend`：基于 `backend/Containerfile` 构建前端静态产物后由 FastAPI 统一托管，监听 `127.0.0.1:19426`，以 UID `10001` 运行，运行时业务数据挂载到 `telemetry_storage` 卷；挂载的 `config.json` 需对该 UID 可读。
 

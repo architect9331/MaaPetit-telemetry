@@ -656,6 +656,58 @@ def test_containerfile_enables_proxy_headers():
     assert "--proxy-headers" in cmd[-1]
 
 
+def test_container_config_podman_compatible_and_ignore_rules_single_source():
+    root = Path(__file__).resolve().parents[2]
+    dockerignore = root / ".dockerignore"
+    assert dockerignore.is_file(), ".dockerignore must exist for Docker Compose v2 and Podman/Buildah"
+    assert not (root / ".containerignore").exists(), "keep a single .dockerignore source"
+    rules = {
+        line.strip()
+        for line in dockerignore.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    for required in (
+        ".git",
+        ".github",
+        "**/__pycache__",
+        "**/.venv",
+        "**/node_modules",
+        "frontend/dist",
+        "**/*.tsbuildinfo",
+        "backend/tests",
+        "**/.pytest_cache",
+        ".env",
+        ".env.*",
+        "config.json",
+        "data",
+        "*.db",
+        "*.zip",
+    ):
+        assert required in rules, f".dockerignore must exclude {required}"
+
+    compose = (root / "compose.yaml").read_text(encoding="utf-8")
+    assert "image: docker.io/library/postgres:16-alpine" in compose
+    assert ":/app/config.json:ro" in compose
+    assert ":ro,Z" not in compose
+    selinux_override = root / "compose.selinux.override.yaml"
+    assert selinux_override.is_file()
+    assert ":/app/config.json:ro,z" in selinux_override.read_text(encoding="utf-8")
+
+    containerfile = (root / "backend" / "Containerfile").read_text(encoding="utf-8")
+    assert "FROM docker.io/library/node:22-alpine AS frontend-build" in containerfile
+    assert "FROM docker.io/library/python:3.12-slim" in containerfile
+    assert "pip install --no-cache-dir uv==" in containerfile
+    sync_lines = [line for line in containerfile.splitlines() if line.startswith("RUN uv sync ")]
+    assert sync_lines and "--no-cache" in sync_lines[0]
+
+    env_example = (root / "backend" / ".env.example").read_text(encoding="utf-8")
+    secret_lines = [
+        line for line in env_example.splitlines() if line.strip().startswith("MP_SESSION_SECRET=")
+    ]
+    assert secret_lines, "MP_SESSION_SECRET must be uncommented for compose.yaml interpolation"
+    assert secret_lines[0].split("=", 1)[1].strip()
+
+
 # --------------------------------------------------------------------------- #
 # M5 follow-up: GlitchTip issue without a project field is rejected (fail closed)
 # --------------------------------------------------------------------------- #
