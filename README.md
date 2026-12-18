@@ -9,7 +9,7 @@
 
 面向 [MaaPetit](https://github.com/architect9331/MaaPetit) 开发者的全栈遥测与视觉数据平台：聚合线上遥测指标与运行诊断信息，提供视觉采样清洗、多人协同打标能力，并通过远程 MCP 服务让 AI Agent 参与数据整理与预标注。
 
-当前仓库为 v3 重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`。
+当前仓库为 v3 模块化重构版本，后端、前端与数据库迁移已统一到 `backend/` 与 `frontend/`；本地容器构建、测试与部署统一使用 Podman（`backend/Containerfile` + `compose.yaml`）。
 
 ## 功能概览
 
@@ -69,7 +69,7 @@
 │   ├── tests/                   # pytest 异步测试套件
 │   ├── config.example.json      # 配置模板
 │   ├── .env.example             # 环境变量模板
-│   └── Dockerfile
+│   └── Containerfile            # Podman 多阶段构建（前端构建 + 后端运行时）
 ├── frontend/                    # React 前端
 │   └── src/
 │       ├── api/                 # 类型定义与请求封装
@@ -77,10 +77,36 @@
 │       ├── features/            # 业务页面（auth / telemetry / diagnostics / curation / labeling / mcp / admin）
 │       ├── hooks/
 │       └── styles/              # 设计令牌与主题
-├── docker-compose.yml
+├── compose.yaml                 # Podman Compose 编排（postgres / migrate / backend）
+├── .containerignore             # Podman 构建忽略规则
 ├── DESIGN.md                    # 前端设计规范
 └── LICENSE                      # AGPL-3.0
 ```
+
+## 模块化架构
+
+### 后端分层
+
+- `app/api/` 只处理协议与鉴权依赖，业务规则集中在 `app/services/`；`core/` 持有配置、RBAC、MCP Scope 与安全校验，`db/` 持有异步 ORM 模型与会话，`mcp/` 负责 MCP 工具与 JSON-RPC 分发。
+- 数据集服务按职责拆分：`services/dataset/datasets.py`（数据集 CRUD / 类别 / 概览）、`items.py`（样本分页、筛选与空闲图领取）、`leases.py`（独占租约与心跳 / 释放）、`mutations.py`（标注写回、审核与并发版本校验）、`locking.py`（行锁与租约辅助逻辑）；公共读写、导出与整理分别保留在 `dataset_common.py`、`dataset_export.py`、`dataset_curation.py`。
+- 标注持久化包含多边形 / 框与 `brush_masks` 位图掩码（RLE 编码，迁移 `0008_annotation_brush_masks`）；写回使用 `base_version` 乐观锁与预期状态校验，冲突返回 409 并区分状态冲突与版本冲突。
+- 架构边界由 `backend/tests/architecture/` 守卫；容器部署中 `migrate` 服务单独执行 `alembic upgrade head`，`backend` 服务设置 `MP_RUN_MIGRATIONS=0`，避免多实例重复迁移。
+
+### 前端工作台分层
+
+`frontend/src/features/labeling/workbench/` 以 `LabelingWorkbenchPage.tsx` 为组合根，按职责拆分：
+
+| 目录 | 职责 |
+| --- | --- |
+| `session/` | 会话 ID、租约状态机（含 `leaseInvalid` 终态）、心跳同步与租约状态 Hook |
+| `dataset/` | 数据集详情查询、缓存键与常量 |
+| `navigation/` | 切图、领取下一张空闲图、通过审核并进入下一张、图片列表与提交审核动作 |
+| `draft/` | 草稿状态、RLE 编解码、保存预检与错误翻译、自动保存、标注写回与版本冲突处理 |
+| `canvas/` | 画布渲染、指针 / 多边形编辑交互、画笔与橡皮绘制、位图缓存与区域几何计算 |
+| `shortcuts/` | 全局键盘快捷键、输入控件 / 弹窗焦点守卫与只读态限制 |
+| `ui/` | 工具栏、右侧标注与图片列表、快捷键弹窗、版本历史、标签选择器与冲突 / 切换确认弹窗 |
+
+模块导入边界由 `workbench/__tests__/importBoundaries.test.ts` 校验；租约同步、保存预检、冲突隔离、只读界面与快捷键守卫均有对应 Vitest 回归测试。
 
 ## 快速开始
 
@@ -88,7 +114,7 @@
 
 - Python 3.12（`>=3.12,<3.14`）与 [uv](https://docs.astral.sh/uv/)
 - Node.js 22 与 pnpm 10
-- Docker 与 Docker Compose（用于 PostgreSQL 16）
+- Podman 与 Podman Compose（用于 PostgreSQL 16；`podman compose` 需要可用的 Compose provider，例如单独安装的 `podman-compose`）
 
 ### 1. 准备配置
 
@@ -113,7 +139,7 @@ POSTGRES_PASSWORD=maapetit
 MP_SESSION_SECRET=$(openssl rand -hex 32)
 EOF
 
-docker compose up -d postgres
+podman compose up -d postgres
 
 # 若修改了 .env 中的 POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB，请同步更新
 # config.json 的 database_url（或导出 MP_DATABASE_URL 覆盖），否则迁移会连接认证失败。
@@ -125,6 +151,8 @@ set -a; source ../.env; set +a
 CONFIG_PATH="$PWD/../config.json" uv run --python 3.12 alembic upgrade head
 CONFIG_PATH="$PWD/../config.json" uv run --python 3.12 uvicorn app.main:app --host 127.0.0.1 --port 19426 --reload
 ```
+
+> `podman compose up -d postgres` 只启动数据库容器；请用 `podman compose down` 停止，或保留数据卷以便继续使用。若本地未安装 Compose provider，可改用直接 `podman run` 启动临时 PostgreSQL 容器，并在测试结束后停止、删除该容器。
 
 > 本地开发若沿用模板的 `public_origin=https://telemetry.example.com`，需确保上面已导出 `MP_SESSION_SECRET`；否则请把 `config.json` 的 `public_origin` 改为 `http://127.0.0.1:19426`，以匹配本地前端代理来源。
 
@@ -140,7 +168,9 @@ pnpm dev
 
 开发服务器默认运行在 `http://127.0.0.1:5178`，并将 `/api`、`/auth`、`/mcp`、`/health` 代理至 `http://127.0.0.1:19426`。
 
-## Docker Compose 部署
+## Podman Compose 部署
+
+先确认 `podman` 与 Compose provider 可用（例如安装 `podman-compose`，让 `podman compose` 能调用它），然后在仓库根目录执行：
 
 ```bash
 cp backend/config.example.json config.json   # 填写真实配置（同步 database_url 与 .env 的 POSTGRES_*）
@@ -149,18 +179,26 @@ POSTGRES_PASSWORD=maapetit
 MP_SESSION_SECRET=$(openssl rand -hex 32)
 EOF
 
-docker compose up -d --build
+podman compose up -d --build
 ```
 
-> 公网部署请将 `POSTGRES_PASSWORD` 替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `docker-compose.yml` 的 `env_file`（`required: false`，可省略）整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
+`compose.yaml` 使用 `backend/Containerfile` 构建镜像；也可以单独执行 `podman build -f backend/Containerfile -t maapetit-telemetry-backend:local .`。常用运维命令：
+
+```bash
+podman compose ps
+podman compose logs -f backend
+podman compose down        # 停止并移除容器，保留命名数据卷
+```
+
+> 公网部署请将 `POSTGRES_PASSWORD` 替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `compose.yaml` 的 `env_file`（`required: false`，可省略）整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
 >
-> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
+> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。`compose.yaml` 对该挂载使用 `:ro,Z`，在 Fedora / RHEL 等启用 SELinux 的 Podman 主机上会自动重标标签；`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
 
 编排包含三个服务：
 
 - `postgres`：PostgreSQL 16，数据持久化到 `pg_data` 卷。
 - `migrate`：一次性运行 `alembic upgrade head`，成功后退出。
-- `backend`：构建前端静态产物后由 FastAPI 统一托管，监听 `127.0.0.1:19426`，以 UID `10001` 运行，运行时业务数据挂载到 `telemetry_storage` 卷；挂载的 `config.json` 需对该 UID 可读。
+- `backend`：基于 `backend/Containerfile` 构建前端静态产物后由 FastAPI 统一托管，监听 `127.0.0.1:19426`，以 UID `10001` 运行，运行时业务数据挂载到 `telemetry_storage` 卷；挂载的 `config.json` 需对该 UID 可读。
 
 启动后访问 `http://127.0.0.1:19426/`（前端）与 `http://127.0.0.1:19426/health`。通过 `CONFIG_PATH` 或 `MP_*` 环境变量可覆盖配置；若代理服务需要传递 `X-Forwarded-*`，请为后端设置合适的 `FORWARDED_ALLOW_IPS`。
 
