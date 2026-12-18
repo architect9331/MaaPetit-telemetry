@@ -78,7 +78,6 @@
 │       ├── hooks/
 │       └── styles/              # 设计令牌与主题
 ├── compose.yaml                 # Compose 编排（postgres / migrate / backend），兼容 Docker Compose v2 与 Podman Compose
-├── compose.selinux.override.yaml # SELinux 主机（Fedora / RHEL）可选覆盖：共享 `:ro,z` 标签
 ├── .dockerignore                # 构建上下文忽略规则（Docker Compose v2 与 Podman/Buildah 共用）
 ├── DESIGN.md                    # 前端设计规范
 └── LICENSE                      # AGPL-3.0
@@ -90,7 +89,7 @@
 
 - Python 3.12（`>=3.12,<3.14`）与 [uv](https://docs.astral.sh/uv/)
 - Node.js 22 与 pnpm 10
-- Docker Compose v2 或 Podman + Compose provider（用于 PostgreSQL 16；`podman compose` 需要可用的 Compose provider，例如单独安装的 `podman-compose`）
+- Docker Compose v2 或 Podman + Compose provider（用于 PostgreSQL 16；`podman compose` 需要可用的 Compose provider，建议 `podman-compose >= 1.2.0`，旧版可能不支持 `env_file` 对象语法或 `service_completed_successfully`）
 
 ### 1. 准备配置
 
@@ -146,7 +145,7 @@ pnpm dev
 
 ## 容器部署（Docker Compose / Podman Compose）
 
-`compose.yaml` 与 `backend/Containerfile` 兼容 Docker Compose v2 与 Podman Compose。先确认工具可用（Docker Compose v2，或 `podman` 与 Compose provider，例如单独安装的 `podman-compose`，让 `podman compose` 能调用它），然后在仓库根目录执行：
+`compose.yaml` 与 `backend/Containerfile` 兼容 Docker Compose v2 与 Podman Compose（`podman-compose >= 1.2.0`）。先确认工具可用（Docker Compose v2，或 `podman` 与较新的 Compose provider，让 `podman compose` 能调用它），然后在仓库根目录执行：
 
 ```bash
 cp backend/.env.example .env                 # 将 POSTGRES_PASSWORD 替换为强密码
@@ -156,9 +155,13 @@ cp backend/config.example.json config.json   # 填写真实配置（同步 datab
 podman compose up -d --build                 # 或：docker compose up -d --build
 ```
 
+> **从旧版 Docker Compose 迁移**：`docker-compose.yml` 已更名为 `compose.yaml`，`backend/Dockerfile` 已更名为 `backend/Containerfile`。Docker Compose v2 只自动加载 `compose.override.yaml`，不会加载旧的 `docker-compose.override.yml`；如存在自定义覆盖文件，请执行 `mv docker-compose.override.yml compose.override.yaml`，并把其中的 `dockerfile: Dockerfile` 更新为 `dockerfile: backend/Containerfile`。
+>
+> **最低 Compose 版本**：`podman-compose < 1.2.0` 对 `env_file` 对象语法与 `service_completed_successfully` 支持不完整，可能导致解析失败；请升级到 `podman-compose >= 1.2.0` 或改用 Docker Compose v2。
+
 > `.env` 中的 `MP_SESSION_SECRET` 为必填项（`compose.yaml` 通过 `${MP_SESSION_SECRET:?…}` 校验），`backend/.env.example` 已取消注释该行但使用会安全失败（非本地 `public_origin`）的占位值；部署前请替换为 `openssl rand -hex 32` 生成的随机值。`POSTGRES_PASSWORD` 请替换为强密码，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；密码会原样拼入连接串，请使用 URL 安全字符（或自行百分号编码）。
 
-`compose.yaml` 使用 `backend/Containerfile` 构建镜像，基础镜像均完全限定为 `docker.io/library/...`（避免 Fedora / RHEL 上 Podman 非交互解析歧义）。构建上下文忽略规则统一放在 `.dockerignore`（Docker Compose v2 与 Podman/Buildah 都会读取），排除 `.git`、`.github`、`**/.venv`、`**/node_modules`、`frontend/dist`、`backend/tests`、`.env*`、`config.json`、`data`、`*.db`、`*.zip` 等，避免宿主依赖或敏感文件进入镜像，也防止 `COPY frontend ./` 拷入宿主 `node_modules`。也可以单独构建：
+`compose.yaml` 使用 `backend/Containerfile` 构建镜像，基础镜像均完全限定为 `docker.io/library/...`（避免 Fedora / RHEL 上 Podman 非交互解析歧义）。构建上下文忽略规则统一放在 `.dockerignore`（Docker Compose v2 与 Podman/Buildah 都会读取），排除 `.git`、`.github`、`**/.venv`、`**/node_modules`、`frontend/dist`、`backend/tests`、`**/.env`、`**/.env.*`、`**/config.json`、`data`、`**/*.db`、`**/*.zip` 等，避免宿主依赖或敏感文件进入镜像，也防止 `COPY frontend ./` 拷入宿主 `node_modules`。也可以单独构建：
 
 ```bash
 podman build -f backend/Containerfile -t maapetit-telemetry-backend:local .   # 或：docker build ...
@@ -172,15 +175,16 @@ podman compose logs -f backend
 podman compose down        # 停止并移除容器，保留命名数据卷
 ```
 
-> **SELinux 主机说明**：`compose.yaml` 默认对 `config.json` 挂载使用 `:ro`，兼容非 SELinux 主机与多副本扩展。若在 Fedora / RHEL 等启用 SELinux 的 Podman 主机上因标签无法读取 `config.json`，叠加 `compose.selinux.override.yaml` 使用共享标签 `:ro,z`（不要使用私有 `:ro,Z`，否则多副本会相互冲突）：
+> **SELinux 主机说明**：`compose.yaml` 默认对 `config.json` 挂载使用 `:ro`，兼容非 SELinux 主机与多副本扩展。若在 Fedora / RHEL 等启用 SELinux 的 Podman 主机上因标签无法读取 `config.json`，在 `.env` 中设置 `CONFIG_MOUNT_OPTS=ro,z` 使用共享标签（不要使用私有 `:ro,Z`，否则多副本会相互冲突）：
 >
 > ```bash
-> podman compose -f compose.yaml -f compose.selinux.override.yaml up -d --build
+> echo 'CONFIG_MOUNT_OPTS=ro,z' >> .env
+> podman compose up -d --build
 > ```
 
-> 公网部署请将 `POSTGRES_PASSWORD` 与 `MP_SESSION_SECRET` 替换为强随机值，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `compose.yaml` 的 `env_file`（`required: false`，可省略）整体传入 `backend` 容器（因此 `.env` 中定义的 `MP_*` 均会生效；未定义的变量不会以空字符串覆盖 `config.json`）。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
+> 公网部署请将 `POSTGRES_PASSWORD` 与 `MP_SESSION_SECRET` 替换为强随机值，并同步修改 `config.json` 的 `database_url` 或通过 `MP_DATABASE_URL` 覆盖；`.env` 位于仓库根目录，用于 Compose 替换 `POSTGRES_*`，同时通过 `compose.yaml` 的 `env_file`（`required: false`，可省略）传入 `backend` 容器。`.env` 中其余 `MP_*` 会经 `env_file` 生效，但 `compose.yaml` 的 `environment` 显式设置的 `MP_HOST`、`MP_PORT`、`MP_DATABASE_URL`、`MP_SESSION_SECRET`、`CONFIG_PATH`、`MP_STATIC_DIR`、`FORWARDED_ALLOW_IPS` 优先级更高；未定义的变量不会以空字符串覆盖 `config.json`。不创建 `.env` 而直接由宿主机 / systemd 环境变量注入 `POSTGRES_*` 与 `MP_*` 同样可启动。若需设置 `MP_CORS_ORIGINS`，请在 `.env` 中写成 JSON 数组格式。
 >
-> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
+> `backend` 容器以非 root UID `10001` 运行，而 `./config.json` 以只读方式挂载进容器：请确保该文件对 UID `10001` 可读（例如 `chown 10001 ./config.json && chmod 600 ./config.json` 或 `chmod 644 ./config.json`），不要保留仅 root 可读的 `0600` 权限，否则后端启动会因读取配置失败报 `PermissionError`。在 rootless Podman 下请使用 `podman unshare chown 10001:10001 ./config.json` 调整映射后的属主。`telemetry_storage` 数据卷已由镜像创建为 UID `10001` 可写。
 
 编排包含三个服务：
 

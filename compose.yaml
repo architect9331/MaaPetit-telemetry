@@ -55,11 +55,12 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    # All MP_* variables defined in .env are passed into the container as-is;
-    # variables not present there are simply not set (so config.json values are
-    # not shadowed by empty-string env overrides). `.env` is optional: operators
-    # may instead provide MP_* / POSTGRES_* through systemd or the host
-    # environment. Explicit environment values below win over env_file. Do not
+    # MP_* variables defined in .env are passed into the container via env_file
+    # unless explicitly set below; explicit `environment` values win over
+    # env_file, while variables omitted from both are not set (so config.json
+    # values are not shadowed by empty-string env overrides). `.env` is optional:
+    # operators may instead provide MP_* / POSTGRES_* through systemd or the host
+    # environment. Do not
     # add `${VAR:-}` defaults for bool/list/config fields (e.g. MP_ENABLE_DOCS,
     # MP_CORS_ORIGINS, MP_AUTO_SYNC_ENABLED) here: Compose substitutes an empty
     # string, which pydantic rejects at startup, and any non-empty default would
@@ -93,11 +94,11 @@ services:
       # create ./config.json as root with mode 0600 the app cannot read it and
       # fails at startup with PermissionError; keep it readable for UID 10001
       # (e.g. `chown 10001 ./config.json && chmod 600 ./config.json`).
-      # Plain `:ro` keeps the mount portable (Docker and non-SELinux hosts) and
+      # Default `:ro` keeps the mount portable (Docker and non-SELinux hosts) and
       # safe when scaling the backend to multiple replicas. On SELinux-enabled
-      # Podman hosts (Fedora/RHEL), layer compose.selinux.override.yaml to add
-      # the shared `z` relabel suffix (`:ro,z`); see README for usage.
-      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
+      # Podman hosts (Fedora/RHEL), set CONFIG_MOUNT_OPTS=ro,z in .env to use the
+      # shared `z` relabel suffix instead of a private `Z` label; see README.
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:${CONFIG_MOUNT_OPTS:-ro}
       - telemetry_storage:/var/lib/maapetit-telemetry
 
 volumes:

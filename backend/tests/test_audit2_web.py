@@ -648,8 +648,16 @@ async def test_buffered_stream_slices_in_fixed_chunks():
     assert all(isinstance(c, bytes) for c in chunks)
 
 
+def _repo_root() -> Path:
+    """Resolve the repository root independent of the test file's directory depth."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / ".dockerignore").is_file():
+            return parent
+    raise AssertionError("repository root with .dockerignore not found")
+
+
 def test_containerfile_enables_proxy_headers():
-    containerfile = Path(__file__).resolve().parents[1] / "Containerfile"
+    containerfile = _repo_root() / "backend" / "Containerfile"
     text = containerfile.read_text(encoding="utf-8")
     cmd = [line for line in text.splitlines() if line.startswith("CMD ")]
     assert cmd, "Containerfile must keep a CMD line"
@@ -657,7 +665,7 @@ def test_containerfile_enables_proxy_headers():
 
 
 def test_container_config_podman_compatible_and_ignore_rules_single_source():
-    root = Path(__file__).resolve().parents[2]
+    root = _repo_root()
     dockerignore = root / ".dockerignore"
     assert dockerignore.is_file(), ".dockerignore must exist for Docker Compose v2 and Podman/Buildah"
     assert not (root / ".containerignore").exists(), "keep a single .dockerignore source"
@@ -676,22 +684,22 @@ def test_container_config_podman_compatible_and_ignore_rules_single_source():
         "**/*.tsbuildinfo",
         "backend/tests",
         "**/.pytest_cache",
-        ".env",
-        ".env.*",
-        "config.json",
+        "**/.env",
+        "**/.env.*",
+        "**/config.json",
         "data",
-        "*.db",
-        "*.zip",
+        "**/*.db",
+        "**/*.zip",
     ):
         assert required in rules, f".dockerignore must exclude {required}"
 
     compose = (root / "compose.yaml").read_text(encoding="utf-8")
     assert "image: docker.io/library/postgres:16-alpine" in compose
-    assert ":/app/config.json:ro" in compose
+    assert ":/app/config.json:${CONFIG_MOUNT_OPTS:-ro}" in compose
     assert ":ro,Z" not in compose
-    selinux_override = root / "compose.selinux.override.yaml"
-    assert selinux_override.is_file()
-    assert ":/app/config.json:ro,z" in selinux_override.read_text(encoding="utf-8")
+    assert not (root / "compose.selinux.override.yaml").exists(), (
+        "use CONFIG_MOUNT_OPTS to avoid duplicate mounts under podman-compose"
+    )
 
     containerfile = (root / "backend" / "Containerfile").read_text(encoding="utf-8")
     assert "FROM docker.io/library/node:22-alpine AS frontend-build" in containerfile
