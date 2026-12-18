@@ -110,7 +110,7 @@ describe('AnnotationPanel existing-row double-click', () => {
       polygons: [{ id: 'poly-1', cls: 0, points: [[0.1, 0.1], [0.8, 0.1], [0.5, 0.8]] }],
       brush_masks: [{ id: 'brush-1', cls: 0, mask: { format: 'rle', width: 4, height: 1, data: 'AAID' } }],
     };
-    const { getAllByRole } = renderPanel({
+    const { getAllByRole, getByText } = renderPanel({
       isSeg: true,
       draft,
       shapesCount: 2,
@@ -118,6 +118,11 @@ describe('AnnotationPanel existing-row double-click', () => {
     });
     const rows = getAllByRole('option');
     expect(rows).toHaveLength(2);
+    // Row summary keeps the class label visible and moves type/count metadata below it.
+    expect(getByText('#1 cat')).toBeTruthy();
+    expect(getByText(/^多边形 · 3点/)).toBeTruthy();
+    expect(getByText('#2 cat')).toBeTruthy();
+    expect(getByText(/^画笔 · /)).toBeTruthy();
 
     fireEvent.doubleClick(rows[0]);
     expect(onOpenShapePicker).toHaveBeenLastCalledWith(

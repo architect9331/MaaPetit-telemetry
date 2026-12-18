@@ -706,7 +706,7 @@ function LabelingWorkbenchInner({ me, datasetId }: { me: MeResponse; datasetId: 
 
         <aside
           ref={imageListHeight.containerRef}
-          className="w-72 shrink-0 border-l border-[var(--border)] bg-[var(--bg-deep)] flex flex-col min-h-0 overflow-hidden"
+          className="w-80 shrink-0 border-l border-[var(--border)] bg-[var(--bg-deep)] flex flex-col min-h-0 overflow-hidden"
         >
           <AnnotationPanel
             dataset={dataset}

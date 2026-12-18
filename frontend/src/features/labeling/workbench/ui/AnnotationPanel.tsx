@@ -234,7 +234,7 @@ export function AnnotationPanel({
                     isSel ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'hover:bg-[var(--surface)]'
                   } ${isHidden ? 'opacity-45' : ''}`}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
                     <button
                       type="button"
                       className="text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer shrink-0"
@@ -263,15 +263,27 @@ export function AnnotationPanel({
                     >
                       <AppIcon name={isLocked ? 'lock' : 'unlock'} />
                     </button>
-                    <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: col.tagBg }} />
-                    <span className="inline-flex items-center gap-1 shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--text-2)]">
-                      <AppIcon name="shapes" className="!w-3.5 !h-3.5" />
-                      多边形
-                    </span>
-                    <span className="truncate font-medium">
-                      #{i + 1} {clsLabelOf(p.cls)} ({p.points.length}点
-                      {area !== null ? ` · ${Math.round(area)}px²` : ''})
-                    </span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: col.tagBg }} />
+                        <span
+                          className="truncate font-medium"
+                          title={`#${i + 1} ${clsLabelOf(p.cls)}`}
+                        >
+                          #{i + 1} {clsLabelOf(p.cls)}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--ink-muted)] min-w-0"
+                        title={`多边形 · ${p.points.length}点${area !== null ? ` · ${Math.round(area)}px²` : ''}`}
+                      >
+                        <AppIcon name="shapes" className="!w-3 !h-3 shrink-0" />
+                        <span className="truncate">
+                          多边形 · {p.points.length}点
+                          {area !== null ? ` · ${Math.round(area)}px²` : ''}
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="intent-actions flex items-center gap-0.5 shrink-0">
@@ -350,7 +362,7 @@ export function AnnotationPanel({
                     isSel ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'hover:bg-[var(--surface)]'
                   } ${isHidden ? 'opacity-45' : ''}`}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
                     <button
                       type="button"
                       className="text-[var(--text-2)] hover:text-[var(--text)] cursor-pointer shrink-0"
@@ -379,14 +391,26 @@ export function AnnotationPanel({
                     >
                       <AppIcon name={isLocked ? 'lock' : 'unlock'} />
                     </button>
-                    <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: col.tagBg }} />
-                    <span className="inline-flex items-center gap-1 shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--text-2)]">
-                      <AppIcon name="brush" className="!w-3.5 !h-3.5" />
-                      画笔
-                    </span>
-                    <span className="truncate font-medium">
-                      #{order} {clsLabelOf(b.cls)} ({pixels !== null ? `${pixels}像素` : `${b.mask.width}×${b.mask.height}`})
-                    </span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: col.tagBg }} />
+                        <span
+                          className="truncate font-medium"
+                          title={`#${order} ${clsLabelOf(b.cls)}`}
+                        >
+                          #{order} {clsLabelOf(b.cls)}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--ink-muted)] min-w-0"
+                        title={`画笔 · ${pixels !== null ? `${pixels} 像素` : `${b.mask.width}×${b.mask.height}`}`}
+                      >
+                        <AppIcon name="brush" className="!w-3 !h-3 shrink-0" />
+                        <span className="truncate">
+                          画笔 · {pixels !== null ? `${pixels} 像素` : `${b.mask.width}×${b.mask.height}`}
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="intent-actions flex items-center gap-0.5 shrink-0">
