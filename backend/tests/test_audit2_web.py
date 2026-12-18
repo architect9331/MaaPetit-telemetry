@@ -648,11 +648,11 @@ async def test_buffered_stream_slices_in_fixed_chunks():
     assert all(isinstance(c, bytes) for c in chunks)
 
 
-def test_dockerfile_enables_proxy_headers():
-    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
-    text = dockerfile.read_text(encoding="utf-8")
+def test_containerfile_enables_proxy_headers():
+    containerfile = Path(__file__).resolve().parents[1] / "Containerfile"
+    text = containerfile.read_text(encoding="utf-8")
     cmd = [line for line in text.splitlines() if line.startswith("CMD ")]
-    assert cmd, "Dockerfile must keep a CMD line"
+    assert cmd, "Containerfile must keep a CMD line"
     assert "--proxy-headers" in cmd[-1]
 
 
