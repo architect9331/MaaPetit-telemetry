@@ -184,6 +184,7 @@ async def api_feedback_list(
     category: str = Query(""),
     module: str = Query(""),
     source: str = Query(""),
+    log_verification: str = Query(""),
     q: str = Query(""),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -195,6 +196,7 @@ async def api_feedback_list(
         category=category,
         module=module,
         source=source,
+        log_verification=log_verification,
         q=q,
         limit=limit,
         offset=offset,
@@ -299,3 +301,30 @@ async def api_feedback_attachment(
         media_type=stream.headers.get("Content-Type", "application/octet-stream"),
         headers=stream.headers,
     )
+
+
+@router.get("/feedback/attest/{code}")
+async def api_feedback_attest_lookup(
+    code: str,
+    user: dict[str, Any] = Depends(require_permission("feedback_read")),
+    fb: FeedbackService = Depends(_feedback),
+) -> JSONResponse:
+    status_code, payload = await fb.get_attestation(code)
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@router.get("/feedback/reconcile/{ticket_id}")
+async def api_feedback_reconcile(
+    ticket_id: str,
+    user: dict[str, Any] = Depends(require_permission("feedback_read")),
+    fb: FeedbackService = Depends(_feedback),
+    bundles: BundlesService = Depends(_bundles),
+    gt: GlitchTipService = Depends(_glitchtip),
+) -> JSONResponse:
+    status_code, payload = await fb.reconcile_ticket(
+        ticket_id,
+        bundles_service=bundles,
+        glitchtip_service=gt,
+        tier_rank=int(user["tier_rank"]),
+    )
+    return JSONResponse(status_code=status_code, content=payload)

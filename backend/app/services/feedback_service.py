@@ -18,6 +18,11 @@ from app.core.security import sanitize_ticket_for_tier
 
 TICKET_ID_RE = re.compile(r"^FB-\d{8}-[A-Z0-9]{4,8}$")
 ATT_ID_RE = re.compile(r"^[a-f0-9]{24,32}$")
+ATTEST_CODE_RE = re.compile(r"^MPA-[A-F0-9]{5}-[A-F0-9]{5}$")
+_RECONCILE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RECONCILE_TTL_SECONDS = 300.0
+_RECONCILE_CACHE_MAX_ITEMS = 1000
+_SAFE_RECONCILE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{6,128}$")
 
 # Upper bound for a proxied attachment. Anything larger is rejected with 413 instead of
 # being silently truncated into a corrupt file.
@@ -314,6 +319,7 @@ class FeedbackService:
         category: str = "",
         module: str = "",
         source: str = "",
+        log_verification: str = "",
         q: str = "",
         limit: int = 50,
         offset: int = 0,
@@ -333,6 +339,11 @@ class FeedbackService:
                 items = [x for x in items if x.get("module") == module]
             if source and source != "all":
                 items = [x for x in items if x.get("source") == source]
+            if log_verification and log_verification != "all":
+                if log_verification == "none":
+                    items = [x for x in items if not x.get("log_verification")]
+                else:
+                    items = [x for x in items if x.get("log_verification") == log_verification]
             if q:
                 ql = q.lower()
                 items = [
@@ -349,7 +360,7 @@ class FeedbackService:
         code, data = await self._request_json(
             "GET",
             "/api/v1/admin/feedbacks",
-            query={"status": status or "all", "category": category, "module": module, "source": source, "q": q, "limit": limit, "offset": offset},
+            query={"status": status or "all", "category": category, "module": module, "source": source, "log_verification": log_verification, "q": q, "limit": limit, "offset": offset},
         )
         if code == 200 and isinstance(data.get("items"), list):
             data["items"] = [sanitize_ticket_for_tier(it, tier_rank) for it in data["items"]]
@@ -439,6 +450,141 @@ class FeedbackService:
                 return 404, {"ok": False, "error": "not_found"}
             return 200, {"ok": True, "deleted": tid}
         return await self._request_json("DELETE", f"/api/v1/admin/feedbacks/{quote(tid)}")
+
+    async def get_attestation(self, code: str) -> tuple[int, dict[str, Any]]:
+        clean = code.strip().upper()
+        if not ATTEST_CODE_RE.match(clean):
+            return 400, {"ok": False, "error": "invalid_attestation_code"}
+        await self._ensure_mock_loaded()
+        if self._mock_data is not None:
+            recs = self._mock_data.get("attestations") or {}
+            rec = recs.get(clean)
+            if not rec:
+                return 404, {"ok": False, "error": "not_found"}
+            return 200, {"ok": True, "available": True, "attestation": rec}
+        return await self._request_json("GET", f"/api/v1/admin/attest/{quote(clean)}")
+
+    async def reconcile_ticket(
+        self,
+        ticket_id: str,
+        *,
+        bundles_service: Any = None,
+        glitchtip_service: Any = None,
+        tier_rank: int = 2,
+    ) -> tuple[int, dict[str, Any]]:
+        """On-demand same-source reconciliation against existing failure bundles & GlitchTip logs."""
+        tid = ticket_id.strip()
+        if not TICKET_ID_RE.match(tid):
+            return 400, {"ok": False, "error": "invalid_ticket_id"}
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _RECONCILE_CACHE.get(tid)
+            if cached is not None and cached[0] > now:
+                return 200, {"ok": True, "cached": True, **cached[1]}
+
+        code, data = await self.get_feedback(tid, tier_rank=tier_rank)
+        if code != 200 or not isinstance(data.get("ticket"), dict):
+            return code, data
+
+        ticket = data["ticket"]
+        meta = ticket.get("verification_meta") if isinstance(ticket.get("verification_meta"), dict) else {}
+        run_id = str(meta.get("run_id") or "").strip()
+        task_id = str(meta.get("task_id") or "").strip()
+        valid_run_id = run_id if _SAFE_RECONCILE_ID_RE.match(run_id) else ""
+        valid_task_id = task_id if _SAFE_RECONCILE_ID_RE.match(task_id) else ""
+        app_version = str(ticket.get("app_version") or meta.get("client_version") or "").strip()
+
+        def _put_cache(payload: dict[str, Any]) -> None:
+            with _CACHE_LOCK:
+                if len(_RECONCILE_CACHE) >= _RECONCILE_CACHE_MAX_ITEMS:
+                    expired = [k for k, (exp, _) in _RECONCILE_CACHE.items() if exp <= now]
+                    for k in expired:
+                        _RECONCILE_CACHE.pop(k, None)
+                    if len(_RECONCILE_CACHE) >= _RECONCILE_CACHE_MAX_ITEMS:
+                        oldest = min(_RECONCILE_CACHE.items(), key=lambda it: it[1][0])[0]
+                        _RECONCILE_CACHE.pop(oldest, None)
+                _RECONCILE_CACHE[tid] = (now + _RECONCILE_TTL_SECONDS, payload)
+
+        if not valid_run_id and not valid_task_id:
+            result = {
+                "ticket_id": tid,
+                "status": "unavailable",
+                "reason": "no_run_or_task_id",
+                "matched_logs": 0,
+                "matched_bundles": 0,
+            }
+            _put_cache(result)
+            return 200, {"ok": True, "cached": False, **result}
+
+        def _norm_ver(v: str) -> str:
+            return v.strip().lower().lstrip("v").split("@")[-1]
+
+        queries = [q for q in (valid_run_id, valid_task_id) if q]
+        matched_logs = 0
+        version_mismatch = False
+        upstream_error = False
+        active_query = queries[0]
+        if glitchtip_service is not None:
+            for candidate in queries:
+                try:
+                    gt_code, gt_payload = await glitchtip_service.search_logs(query=candidate, hours=168, limit=10)
+                except Exception:
+                    upstream_error = True
+                    continue
+                if gt_code == 200 and isinstance(gt_payload, dict):
+                    logs = gt_payload.get("logs") or gt_payload.get("items") or []
+                    if isinstance(logs, list) and logs:
+                        active_query = candidate
+                        matched_logs = len(logs)
+                        if app_version:
+                            norm_ticket_ver = _norm_ver(app_version)
+                            versions = {
+                                _norm_ver(str(entry.get("release") or entry.get("app_version") or ""))
+                                for entry in logs
+                                if isinstance(entry, dict)
+                            }
+                            versions.discard("")
+                            if versions and norm_ticket_ver not in versions:
+                                version_mismatch = True
+                        break
+
+        matched_bundles = 0
+        if bundles_service is not None:
+            try:
+                recent = await bundles_service.alist_recent(limit=40)
+                items = recent.get("items") if isinstance(recent, dict) else []
+                needle = active_query.lower()
+                for b in items or []:
+                    if isinstance(b, dict) and needle in str(b.get("name") or "").lower():
+                        matched_bundles += 1
+            except Exception:
+                upstream_error = True
+
+        if version_mismatch:
+            status = "mismatch"
+            reason = "version_mismatch_with_telemetry"
+        elif matched_logs > 0 or matched_bundles > 0:
+            status = "matched"
+            reason = "telemetry_corroborated"
+        elif upstream_error:
+            status = "unavailable"
+            reason = "upstream_telemetry_error"
+        else:
+            status = "unavailable"
+            reason = "no_matching_telemetry_found"
+
+        result = {
+            "ticket_id": tid,
+            "status": status,
+            "reason": reason,
+            "run_id": valid_run_id,
+            "task_id": valid_task_id,
+            "matched_logs": matched_logs,
+            "matched_bundles": matched_bundles,
+        }
+        if not upstream_error:
+            _put_cache(result)
+        return 200, {"ok": True, "cached": False, **result}
 
     async def attachment_belongs_to_ticket(self, ticket_id: str, att_id: str) -> tuple[bool, int]:
         """Confirm `att_id` is really listed on `ticket_id` (blocks cross-ticket IDOR)."""
