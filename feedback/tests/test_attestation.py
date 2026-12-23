@@ -435,6 +435,15 @@ class TestTicketAggregationAndProxy(unittest.TestCase):
         self.assertEqual(ins.status_override, "not_client_bundle")
         self.assertEqual(ins.reason, "invalid_central_directory")
 
+    def test_payload_with_zip64_signature_bytes_is_still_accepted(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("export-manifest.txt", b"x")
+            zf.writestr("logs/0.log", b"abcPK" + bytes((6, 6)) + b"def")
+        ins = att_mod.inspect_zip_bytes(buf.getvalue())
+        self.assertIsNone(ins.status_override)
+        self.assertNotEqual(ins.reason, "zip64_unsupported")
+
     def test_zip64_locator_is_rejected(self) -> None:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as zf:

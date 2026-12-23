@@ -299,29 +299,34 @@ def _eocd_summary(zip_bytes: bytes) -> tuple[int, int, int] | None:
 
 
 def _has_zip64_directory(zip_bytes: bytes) -> bool:
-    """Reject ZIP64 archives: zipfile would trust their 64-bit counts over the classic EOCD."""
+    """Reject ZIP64 archives: zipfile trusts their 64-bit counts over the classic EOCD.
+
+    zipfile only enters its ZIP64 branch when the locator sits exactly 20 bytes
+    before the chosen EOCD, so a full-file signature scan would wrongly reject
+    bundles whose screenshots or dumps happen to contain those bytes.
+    """
     pos = zip_bytes.rfind(EOCD_SIG)
-    if pos < 0:
+    if pos < 20:
         return False
-    if pos >= 20 and zip_bytes[pos - 20 : pos - 16] == ZIP64_LOCATOR_SIG:
-        return True
-    return zip_bytes.rfind(ZIP64_EOCD_SIG, 0, pos) >= 0
+    return zip_bytes[pos - 20 : pos - 16] == ZIP64_LOCATOR_SIG
 
 
-def _count_central_entries(zip_bytes: bytes, offset_cd: int) -> int | None:
+def _count_central_entries(zip_bytes: bytes, offset_cd: int, directory_bytes: int) -> int | None:
     """Walk central-directory headers without building one object per entry."""
+    end = offset_cd + directory_bytes
+    if offset_cd < 0 or end > len(zip_bytes):
+        return None
     pos = offset_cd
-    limit = len(zip_bytes)
     count = 0
-    while count <= MAX_ZIP_ENTRIES:
-        if pos >= limit or zip_bytes[pos:pos + 4] == EOCD_SIG:
-            break
-        if pos + 46 > limit or zip_bytes[pos:pos + 4] != CENTRAL_SIG:
+    while pos < end:
+        if count > MAX_ZIP_ENTRIES:
+            return count
+        if pos + 46 > end or zip_bytes[pos:pos + 4] != CENTRAL_SIG:
             return None
         name_len, extra_len, comment_len = struct.unpack_from("<HHH", zip_bytes, pos + 28)
         pos += 46 + name_len + extra_len + comment_len
         count += 1
-    return count
+    return count if pos == end else None
 
 
 def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
@@ -354,14 +359,7 @@ def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
             reason="central_directory_too_large",
             entry_count=eocd_count,
         )
-    eocd_pos = zip_bytes.rfind(EOCD_SIG)
-    if directory_offset + directory_bytes != eocd_pos:
-        return ZipInspection(
-            status_override="not_client_bundle",
-            reason="invalid_central_directory",
-            entry_count=0,
-        )
-    scanned = _count_central_entries(zip_bytes, directory_offset)
+    scanned = _count_central_entries(zip_bytes, directory_offset, directory_bytes)
     if scanned is None or scanned != eocd_count or scanned > MAX_ZIP_ENTRIES:
         return ZipInspection(
             status_override="not_client_bundle",
