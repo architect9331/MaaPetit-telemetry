@@ -114,6 +114,15 @@ def load_config(config_path: Path) -> dict:
     data.setdefault("data_dir", str(BASE_DIR / "data"))
     data.setdefault("public_base_url", "https://feedback.maapetit.com")
     data.setdefault("skill_zip_path", str(BASE_DIR / "skill" / "maapetit-feedback.zip"))
+    data.setdefault("trusted_proxies", ["127.0.0.1", "::1"])
+    if not data.get("attest_salt_secret"):
+        # Derive a domain-separated fallback salt so legacy configs never reuse raw admin_token.
+        data["attest_salt_secret"] = hmac.new(
+            str(data["admin_token"]).encode("utf-8"),
+            b"maapetit-attest-ip-salt-v1",
+            hashlib.sha256,
+        ).hexdigest()
+        sys.stderr.write("[config] attest_salt_secret not set; using HMAC-derived fallback salt\n")
     return data
 
 
@@ -418,7 +427,7 @@ class FeedbackStore:
                 row = conn.execute("SELECT * FROM attestations WHERE code = ?", (code,)).fetchone()
                 return dict(row) if row else None
 
-            outcome = att_mod.evaluate_verification(inspection, _lookup, ticket_id=None, now=now)
+            outcome = att_mod.evaluate_verification(inspection, _lookup, ticket_id=None, is_admin_inspect=True, now=now)
         return {
             "verification": outcome.status,
             "verification_label": att_mod.VERIFICATION_LABELS.get(outcome.status, outcome.status),
@@ -427,7 +436,7 @@ class FeedbackStore:
             "total_uncompressed_bytes": inspection.total_uncompressed_bytes,
             "attestation_payload": inspection.attestation,
             "manifest_signals": inspection.manifest_signals,
-            "record": {k: v for k, v in outcome.record.items() if k != "ip_hash"} if outcome.record else None,
+            "record": outcome.public_record(),
         }
 
     @staticmethod
@@ -444,6 +453,10 @@ class FeedbackStore:
                     inspections[idx] = att_mod.inspect_zip_bytes(bytes(data))
                 except Exception as exc:
                     sys.stderr.write(f"[{utc_now_iso()}] zip pre-inspect degraded: {exc!r}\n")
+                    inspections[idx] = att_mod.ZipInspection(
+                        status_override="not_client_bundle",
+                        reason="inspect_error",
+                    )
         return inspections
 
     def _verify_zip_attachment(
@@ -455,7 +468,13 @@ class FeedbackStore:
         now_iso: str,
         precomputed: att_mod.ZipInspection | None = None,
     ) -> att_mod.VerificationOutcome | None:
-        if Path(filename).suffix.lower() != ".zip":
+        suffix = Path(filename).suffix.lower()
+        if suffix != ".zip":
+            if suffix == ".json":
+                return att_mod.VerificationOutcome(
+                    status="unattested",
+                    reason="web_json_export",
+                )
             return None
         try:
             inspection = precomputed if precomputed is not None else att_mod.inspect_zip_bytes(data)
@@ -1002,11 +1021,17 @@ def make_handler(app: FeedbackApp):
             sys.stdout.flush()
 
         def _client_ip(self) -> str:
-            for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
-                val = self.headers.get(hdr)
-                if val:
-                    return val.split(",")[0].strip()
-            return self.client_address[0]
+            peer_ip = self.client_address[0]
+            trusted = set(
+                (getattr(app, "config", None) or {}).get("trusted_proxies")
+                or ("127.0.0.1", "::1")
+            )
+            if peer_ip in trusted:
+                for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+                    val = self.headers.get(hdr)
+                    if val:
+                        return val.split(",")[0].strip()
+            return peer_ip
 
         def _send_json(self, data: dict, status: int = 200) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1181,7 +1206,7 @@ def make_handler(app: FeedbackApp):
                 rec = app.store.get_attestation(code)
                 if not rec:
                     return self._send_json({"ok": False, "error": "Attestation not found"}, 404)
-                return self._send_json({"ok": True, "attestation": rec})
+                return self._send_json({"ok": True, "attestation": att_mod.sanitize_attestation_record(rec)})
 
             if path == "/api/v1/admin/feedbacks":
                 if not self._require_admin():
