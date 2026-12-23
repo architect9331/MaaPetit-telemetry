@@ -201,7 +201,7 @@ async function refresh() {
     tr.innerHTML = `
       <td><code>${esc(item.ticket_id)}</code><div style="font-size:0.76rem;color:#64748b;">${esc(item.created_at.slice(0,16).replace('T',' '))}</div></td>
       <td><b>${esc(item.title)}</b><div style="font-size:0.78rem;color:#64748b;">${esc(item.category_label)} · ${esc(item.module_label)} ${item.app_version ? '· ' + esc(item.app_version) : ''}</div></td>
-      <td>${item.log_verification ? `<span class="badge lv-${esc(item.log_verification)}">${esc(item.log_verification_label || item.log_verification)}</span>` : '<span style="color:#94a3b8;">-</span>'}<div style="font-size:0.74rem;color:#64748b;">${esc(item.source)} · ${item.attachment_count} 附件</div></td>
+      <td>${item.log_verification ? `<span class="badge lv-${esc(item.log_verification)}">${esc(item.log_verification_label || item.log_verification)}</span>${item.log_verification === 'reused' && item.verification_meta && item.verification_meta.reused_from_ticket_id ? `<div style="font-size:0.72rem;color:#1e40af;">已关联至 ${esc(item.verification_meta.reused_from_ticket_id)}</div>` : ''}` : '<span style="color:#94a3b8;">-</span>'}<div style="font-size:0.74rem;color:#64748b;">${esc(item.source)} · ${item.attachment_count} 附件</div></td>
       <td>${item.verification_meta && item.verification_meta.content_status ? `<span class="badge ct-${esc(item.verification_meta.content_status)}">${esc(item.verification_meta.content_status_label || item.verification_meta.content_status)}</span>` : '<span style="color:#94a3b8;">-</span>'}</td>
       <td><span class="badge st-${esc(item.status)}">${esc(item.status_label)}</span></td>
     `;

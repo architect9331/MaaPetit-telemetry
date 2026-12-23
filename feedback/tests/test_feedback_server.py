@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -271,3 +272,56 @@ class FeedbackServerTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFeedbackServerAttestation(unittest.TestCase):
+    def test_admin_attest_strips_ip_hash_and_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(json.dumps({
+                "host": "127.0.0.1",
+                "port": 0,
+                "data_dir": str(Path(tmp) / "data"),
+                "public_base_url": "https://feedback.example.com",
+                "skill_zip_path": str(Path(tmp) / "skill.zip"),
+                "admin_token": "test-admin-token-123456",
+            }), encoding="utf-8")
+            cfg = fb_server.load_config(cfg_path)
+            self.assertIn("attest_salt_secret", cfg)
+            self.assertNotEqual(cfg["attest_salt_secret"], cfg["admin_token"])
+
+            store = fb_server.FeedbackStore(Path(tmp) / "data")
+            code = store.issue_attestation(
+                digest="c" * 64,
+                client_version="1.2.3",
+                integrity_state="official_clean",
+                ip_hash="deadbeef" * 8,
+            )["code"]
+            sanitized = fb_server.att_mod.sanitize_attestation_record(store.get_attestation(code))
+            self.assertIsNotNone(sanitized)
+            self.assertNotIn("ip_hash", sanitized)
+
+            stats = store.admin_stats()
+            self.assertIn("by_verification", stats)
+
+    def test_preinspect_error_caches_failure(self) -> None:
+        with unittest.mock.patch.object(
+            fb_server.att_mod, "inspect_zip_bytes", side_effect=RuntimeError("boom")
+        ):
+            res = fb_server.FeedbackStore._preinspect_zip_files(
+                [{"filename": "logs.zip", "data": b"PK\x03\x04fake"}]
+            )
+        self.assertIn(0, res)
+        self.assertEqual(res[0].status_override, "not_client_bundle")
+        self.assertEqual(res[0].reason, "inspect_error")
+
+    def test_web_json_export_marked_unattested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fb_server.FeedbackStore(Path(tmp) / "data")
+            with store._connect() as conn:
+                outcome = store._verify_zip_attachment(
+                    conn, "FB-TEST-1", "MaaPetit-logs.json", b"{}", fb_server.utc_now_iso()
+                )
+            self.assertIsNotNone(outcome)
+            self.assertEqual(outcome.status, "unattested")
+            self.assertEqual(outcome.reason, "web_json_export")

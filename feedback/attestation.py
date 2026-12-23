@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
+import struct
 import json
 from pathlib import PurePosixPath
 import re
@@ -55,6 +56,13 @@ _TICKET_PRIORITY: dict[str, int] = {
     "unattested": 2,
     "not_client_bundle": 1,
 }
+
+
+def sanitize_attestation_record(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Strip internal/sensitive fields (ip_hash) before returning an attestation record."""
+    if not record:
+        return None
+    return {k: v for k, v in record.items() if k != "ip_hash"}
 
 
 def utc_now(now: datetime | None = None) -> datetime:
@@ -227,6 +235,12 @@ class VerificationOutcome:
     record: dict[str, Any] | None = None
     manifest_signals: dict[str, Any] = field(default_factory=dict)
 
+    def public_record(self) -> dict[str, Any] | None:
+        """Return attestation record with internal fields (ip_hash) stripped."""
+        if not self.record:
+            return None
+        return sanitize_attestation_record(self.record)
+
     def to_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "status": self.status,
@@ -259,8 +273,33 @@ class VerificationOutcome:
         return meta
 
 
+def _eocd_entry_count(zip_bytes: bytes) -> int | None:
+    """Read central directory entry count directly from ZIP EOCD without parsing entries."""
+    tail_len = min(len(zip_bytes), 65557)
+    if tail_len < 22:
+        return None
+    tail = zip_bytes[-tail_len:]
+    end = len(tail)
+    while True:
+        pos = tail.rfind(b"PK\x05\x06", 0, end)
+        if pos < 0:
+            return None
+        if pos + 22 <= len(tail):
+            comment_len = struct.unpack_from("<H", tail, pos + 20)[0]
+            if pos + 22 + comment_len == len(tail):
+                return struct.unpack_from("<H", tail, pos + 10)[0]
+        end = pos
+
+
 def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
     """Safely inspect a candidate ZIP bundle with hard streaming read limits."""
+    eocd_count = _eocd_entry_count(zip_bytes)
+    if eocd_count is not None and eocd_count > MAX_ZIP_ENTRIES:
+        return ZipInspection(
+            status_override="not_client_bundle",
+            reason="too_many_entries",
+            entry_count=eocd_count,
+        )
     try:
         zf_ctx = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
     except Exception:
@@ -384,6 +423,7 @@ def evaluate_verification(
     lookup_record: Callable[[str], dict[str, Any] | None],
     *,
     ticket_id: str | None = None,
+    is_admin_inspect: bool = False,
     now: datetime | None = None,
 ) -> VerificationOutcome:
     """Evaluate bundle verification status strictly following the v2 precedence rules."""
@@ -426,12 +466,13 @@ def evaluate_verification(
 
     if record.get("state") == "used":
         prev_tid = str(record.get("ticket_id") or "")
-        if ticket_id and prev_tid == ticket_id:
+        if (ticket_id and prev_tid == ticket_id) or is_admin_inspect:
             return VerificationOutcome(
                 status="verified",
-                reason="same_ticket_followup",
+                reason="already_used_in_ticket" if is_admin_inspect else "same_ticket_followup",
                 code=raw_code,
                 digest=inspection.computed_digest,
+                reused_from_ticket_id=prev_tid if is_admin_inspect and prev_tid else "",
                 record=record,
                 manifest_signals=inspection.manifest_signals,
             )
@@ -446,10 +487,10 @@ def evaluate_verification(
         )
 
     expires_at = parse_iso(str(record.get("expires_at") or ""))
-    if expires_at is not None and utc_now(now) > expires_at:
+    if expires_at is None or utc_now(now) > expires_at:
         return VerificationOutcome(
             status="expired",
-            reason="code_expired",
+            reason="missing_or_invalid_expiry" if expires_at is None else "code_expired",
             code=raw_code,
             digest=inspection.computed_digest,
             should_mark_used=False,

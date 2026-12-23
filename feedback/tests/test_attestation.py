@@ -351,3 +351,63 @@ class AttestationEndToEndTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAttestationReviewFixes(unittest.TestCase):
+    def test_eocd_entry_limit_rejects_before_infolist(self) -> None:
+        # Build a minimal fake EOCD claiming 201 entries (over MAX_ZIP_ENTRIES=200)
+        import struct
+        fake_eocd = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 201, 201, 0, 0, 0)
+        insp = att_mod.inspect_zip_bytes(fake_eocd)
+        self.assertEqual(insp.status_override, "not_client_bundle")
+        self.assertEqual(insp.reason, "too_many_entries")
+        self.assertEqual(insp.entry_count, 201)
+
+    def test_missing_or_invalid_expires_at_fails_closed(self) -> None:
+        insp = att_mod.ZipInspection(
+            computed_digest="a" * 64,
+            attestation={"code": "MPA-ABCDE-12345", "digest": "a" * 64},
+        )
+        outcome = att_mod.evaluate_verification(
+            insp,
+            lambda _c: {"code": "MPA-ABCDE-12345", "digest": "a" * 64, "state": "issued", "expires_at": ""},
+        )
+        self.assertEqual(outcome.status, "expired")
+        self.assertEqual(outcome.reason, "missing_or_invalid_expiry")
+
+    def test_admin_inspect_treats_used_code_as_verified(self) -> None:
+        insp = att_mod.ZipInspection(
+            computed_digest="b" * 64,
+            attestation={"code": "MPA-ABCDE-56789", "digest": "b" * 64},
+        )
+        rec = {
+            "code": "MPA-ABCDE-56789",
+            "digest": "b" * 64,
+            "state": "used",
+            "ticket_id": "FB-20261223-0001",
+            "ip_hash": "secret-hash",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        outcome = att_mod.evaluate_verification(insp, lambda _c: rec, ticket_id=None, is_admin_inspect=True)
+        self.assertEqual(outcome.status, "verified")
+        self.assertEqual(outcome.reason, "already_used_in_ticket")
+        self.assertEqual(outcome.reused_from_ticket_id, "FB-20261223-0001")
+        pub = outcome.public_record()
+        self.assertIsNotNone(pub)
+        self.assertNotIn("ip_hash", pub)
+
+    def test_non_admin_used_code_without_ticket_id_is_reused(self) -> None:
+        insp = att_mod.ZipInspection(
+            computed_digest="b" * 64,
+            attestation={"code": "MPA-ABCDE-56789", "digest": "b" * 64},
+        )
+        rec = {
+            "code": "MPA-ABCDE-56789",
+            "digest": "b" * 64,
+            "state": "used",
+            "ticket_id": "FB-20261223-0001",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        outcome = att_mod.evaluate_verification(insp, lambda _c: rec, ticket_id=None)
+        self.assertEqual(outcome.status, "reused")
+        self.assertEqual(outcome.reused_from_ticket_id, "FB-20261223-0001")

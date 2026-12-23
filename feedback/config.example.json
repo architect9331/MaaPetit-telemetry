@@ -4,5 +4,7 @@
   "data_dir": "./data",
   "public_base_url": "https://feedback.example.com",
   "skill_zip_path": "./skill/maapetit-feedback.zip",
-  "admin_token": "replace-with-64-hex-random-token"
+  "admin_token": "replace-with-64-hex-random-token",
+  "attest_salt_secret": "replace-with-64-hex-random-salt-secret",
+  "trusted_proxies": ["127.0.0.1", "::1"]
 }

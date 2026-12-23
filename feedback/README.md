@@ -98,3 +98,12 @@ python3 -u server.py ./config.json
 ```bash
 python3 -m unittest discover -s feedback/tests -v
 ```
+
+
+## 日志来源验证（Attestation）
+
+- `POST /api/v1/attest`：客户端导出诊断包时调用，提交 `{digest, client_version, integrity_state}`，换取 24 小时有效的一次性短码写入 `attestation.json`。单 IP 限流 10 次/小时，默认仅当直连来源位于 `trusted_proxies`（默认 `127.0.0.1`、`::1`）时才信任反向代理IP头。
+- `GET /api/v1/admin/attest/<code>`：管理端查询单条凭证记录（自动剔除 `ip_hash`）。
+- `POST /api/v1/admin/attest/inspect`：管理端离线验签诊断包（对已关联工单的 `used` 短码显示 `verified` 而非误判 `reused`）。
+- 配置项：`attest_salt_secret`（用于每日加盐 IP 哈希；未配置时会基于 `admin_token` 做 HMAC 域分离派生并打印启动告警）、`trusted_proxies`（可信反向代理 IP 列表）。
+- 已知边界（安全天花板）：客户端自行计算与上报的任何字段，被篡改或自行编译的客户端均可伪造。本机制用于区分「官方客户端导出的包」与「手工伪造/导出后被修改的包」，并为内容提供旁证对账，**不宣称日志正文绝对为真**。
