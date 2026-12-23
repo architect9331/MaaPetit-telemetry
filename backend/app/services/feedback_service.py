@@ -461,8 +461,12 @@ class FeedbackService:
             rec = recs.get(clean)
             if not rec:
                 return 404, {"ok": False, "error": "not_found"}
-            return 200, {"ok": True, "available": True, "attestation": rec}
-        return await self._request_json("GET", f"/api/v1/admin/attest/{quote(clean)}")
+            return 200, {"ok": True, "available": True, "attestation": {k: v for k, v in rec.items() if k != "ip_hash"}}
+        status, payload = await self._request_json("GET", f"/api/v1/admin/attest/{quote(clean)}")
+        if isinstance(payload, dict) and isinstance(payload.get("attestation"), dict):
+            payload = dict(payload)
+            payload["attestation"] = {k: v for k, v in payload["attestation"].items() if k != "ip_hash"}
+        return status, payload
 
     async def reconcile_ticket(
         self,
@@ -532,6 +536,9 @@ class FeedbackService:
                     upstream_error = True
                     continue
                 if gt_code == 200 and isinstance(gt_payload, dict):
+                    if gt_payload.get("available") is False:
+                        upstream_error = True
+                        continue
                     logs = gt_payload.get("logs") or gt_payload.get("items") or []
                     if isinstance(logs, list) and logs:
                         active_query = candidate
@@ -552,7 +559,7 @@ class FeedbackService:
         if bundles_service is not None:
             try:
                 recent = await bundles_service.alist_recent(limit=40)
-                items = recent.get("items") if isinstance(recent, dict) else []
+                items = recent.get("bundles") if isinstance(recent, dict) else []
                 needle = active_query.lower()
                 for b in items or []:
                     if isinstance(b, dict) and needle in str(b.get("name") or "").lower():
