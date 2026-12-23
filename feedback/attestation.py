@@ -276,7 +276,6 @@ class VerificationOutcome:
 
 EOCD_SIG = b"PK" + bytes((5, 6))
 CENTRAL_SIG = b"PK" + bytes((1, 2))
-ZIP64_EOCD_SIG = b"PK" + bytes((6, 6))
 ZIP64_LOCATOR_SIG = b"PK" + bytes((6, 7))
 
 
@@ -314,7 +313,7 @@ def _has_zip64_directory(zip_bytes: bytes) -> bool:
 def _count_central_entries(zip_bytes: bytes, offset_cd: int, directory_bytes: int) -> int | None:
     """Walk central-directory headers without building one object per entry."""
     end = offset_cd + directory_bytes
-    if offset_cd < 0 or end > len(zip_bytes):
+    if end > len(zip_bytes):
         return None
     pos = offset_cd
     count = 0
