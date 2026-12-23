@@ -561,8 +561,6 @@ class FeedbackStore:
         followup_id: int | None = None,
         zip_inspections: dict[int, att_mod.ZipInspection] | None = None,
     ) -> list[dict]:
-        if len(files) > MAX_FILES_PER_SUBMISSION:
-            raise ValueError(f"单次最多上传 {MAX_FILES_PER_SUBMISSION} 个附件")
         self._validate_attachment_envelope(files)
         prepared = []
         for idx, f in enumerate(files):

@@ -276,6 +276,8 @@ class VerificationOutcome:
 
 EOCD_SIG = b"PK" + bytes((5, 6))
 CENTRAL_SIG = b"PK" + bytes((1, 2))
+ZIP64_EOCD_SIG = b"PK" + bytes((6, 6))
+ZIP64_LOCATOR_SIG = b"PK" + bytes((6, 7))
 
 
 def _eocd_summary(zip_bytes: bytes) -> tuple[int, int, int] | None:
@@ -294,6 +296,16 @@ def _eocd_summary(zip_bytes: bytes) -> tuple[int, int, int] | None:
         struct.unpack_from("<I", zip_bytes, pos + 12)[0],
         struct.unpack_from("<I", zip_bytes, pos + 16)[0],
     )
+
+
+def _has_zip64_directory(zip_bytes: bytes) -> bool:
+    """Reject ZIP64 archives: zipfile would trust their 64-bit counts over the classic EOCD."""
+    pos = zip_bytes.rfind(EOCD_SIG)
+    if pos < 0:
+        return False
+    if pos >= 20 and zip_bytes[pos - 20 : pos - 16] == ZIP64_LOCATOR_SIG:
+        return True
+    return zip_bytes.rfind(ZIP64_EOCD_SIG, 0, pos) >= 0
 
 
 def _count_central_entries(zip_bytes: bytes, offset_cd: int) -> int | None:
@@ -317,6 +329,8 @@ def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
     eocd = _eocd_summary(zip_bytes)
     if eocd is None:
         return ZipInspection(status_override="not_client_bundle", reason="invalid_zip")
+    if _has_zip64_directory(zip_bytes):
+        return ZipInspection(status_override="not_client_bundle", reason="zip64_unsupported")
     eocd_count, directory_bytes, directory_offset = eocd
     if (
         eocd_count == 0xFFFF
@@ -340,8 +354,15 @@ def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
             reason="central_directory_too_large",
             entry_count=eocd_count,
         )
+    eocd_pos = zip_bytes.rfind(EOCD_SIG)
+    if directory_offset + directory_bytes != eocd_pos:
+        return ZipInspection(
+            status_override="not_client_bundle",
+            reason="invalid_central_directory",
+            entry_count=0,
+        )
     scanned = _count_central_entries(zip_bytes, directory_offset)
-    if scanned is None or scanned > MAX_ZIP_ENTRIES:
+    if scanned is None or scanned != eocd_count or scanned > MAX_ZIP_ENTRIES:
         return ZipInspection(
             status_override="not_client_bundle",
             reason="invalid_central_directory",
