@@ -475,7 +475,7 @@ class FeedbackService:
         glitchtip_service: Any = None,
         tier_rank: int = 2,
     ) -> tuple[int, dict[str, Any]]:
-        """On-demand same-source reconciliation against existing failure bundles & GlitchTip logs."""
+        """On-demand same-source reconciliation against GlitchTip log records."""
         tid = ticket_id.strip()
         if not TICKET_ID_RE.match(tid):
             return 400, {"ok": False, "error": "invalid_ticket_id"}

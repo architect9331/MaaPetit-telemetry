@@ -50,8 +50,8 @@ CONTENT_STATUS_LABELS: dict[str, str] = {
 
 # Priority order when aggregating multiple attachments onto a single ticket.
 _TICKET_PRIORITY: dict[str, int] = {
+    "fingerprint_mismatch": 7,
     "verified": 6,
-    "fingerprint_mismatch": 5,
     "expired": 4,
     "reused": 3,
     "unattested": 2,
@@ -274,48 +274,79 @@ class VerificationOutcome:
         return meta
 
 
-def _eocd_summary(zip_bytes: bytes) -> tuple[int, int] | None:
-    """Read declared entry count and central-directory size from the ZIP EOCD.
+EOCD_SIG = b"PK" + bytes((5, 6))
+CENTRAL_SIG = b"PK" + bytes((1, 2))
 
-    Both values gate zipfile.ZipFile, which otherwise builds one ZipInfo per
-    declared entry and can blow past a 256 MiB process budget on a hostile archive.
+
+def _eocd_summary(zip_bytes: bytes) -> tuple[int, int, int] | None:
+    """Return (declared entries, directory size, directory offset) from the last EOCD.
+
+    zipfile's own reader picks the last end-of-central-directory record and does
+    not validate the comment length, so a strict scan here can be bypassed by
+    appending a decoy record. Mirror that choice, then bound the directory with a
+    raw header walk before ever constructing ZipFile.
     """
-    tail_len = min(len(zip_bytes), 65557)
-    if tail_len < 22:
+    pos = zip_bytes.rfind(EOCD_SIG)
+    if pos < 0 or pos + 22 > len(zip_bytes):
         return None
-    tail = zip_bytes[-tail_len:]
-    end = len(tail)
-    while True:
-        pos = tail.rfind(b"PK\x05\x06", 0, end)
-        if pos < 0:
+    return (
+        struct.unpack_from("<H", zip_bytes, pos + 10)[0],
+        struct.unpack_from("<I", zip_bytes, pos + 12)[0],
+        struct.unpack_from("<I", zip_bytes, pos + 16)[0],
+    )
+
+
+def _count_central_entries(zip_bytes: bytes, offset_cd: int) -> int | None:
+    """Walk central-directory headers without building one object per entry."""
+    pos = offset_cd
+    limit = len(zip_bytes)
+    count = 0
+    while count <= MAX_ZIP_ENTRIES:
+        if pos >= limit or zip_bytes[pos:pos + 4] == EOCD_SIG:
+            break
+        if pos + 46 > limit or zip_bytes[pos:pos + 4] != CENTRAL_SIG:
             return None
-        if pos + 22 <= len(tail):
-            comment_len = struct.unpack_from("<H", tail, pos + 20)[0]
-            if pos + 22 + comment_len == len(tail):
-                return (
-                    struct.unpack_from("<H", tail, pos + 10)[0],
-                    struct.unpack_from("<I", tail, pos + 12)[0],
-                )
-        end = pos
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", zip_bytes, pos + 28)
+        pos += 46 + name_len + extra_len + comment_len
+        count += 1
+    return count
 
 
 def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
     """Safely inspect a candidate ZIP bundle with hard streaming read limits."""
     eocd = _eocd_summary(zip_bytes)
-    if eocd is not None:
-        eocd_count, directory_bytes = eocd
-        if eocd_count > MAX_ZIP_ENTRIES:
-            return ZipInspection(
-                status_override="not_client_bundle",
-                reason="too_many_entries",
-                entry_count=eocd_count,
-            )
-        if directory_bytes > MAX_ZIP_CENTRAL_DIRECTORY_BYTES:
-            return ZipInspection(
-                status_override="not_client_bundle",
-                reason="central_directory_too_large",
-                entry_count=eocd_count,
-            )
+    if eocd is None:
+        return ZipInspection(status_override="not_client_bundle", reason="invalid_zip")
+    eocd_count, directory_bytes, directory_offset = eocd
+    if (
+        eocd_count == 0xFFFF
+        or directory_bytes == 0xFFFFFFFF
+        or directory_offset == 0xFFFFFFFF
+    ):
+        return ZipInspection(
+            status_override="not_client_bundle",
+            reason="zip64_unsupported",
+            entry_count=eocd_count,
+        )
+    if eocd_count > MAX_ZIP_ENTRIES:
+        return ZipInspection(
+            status_override="not_client_bundle",
+            reason="too_many_entries",
+            entry_count=eocd_count,
+        )
+    if directory_bytes > MAX_ZIP_CENTRAL_DIRECTORY_BYTES:
+        return ZipInspection(
+            status_override="not_client_bundle",
+            reason="central_directory_too_large",
+            entry_count=eocd_count,
+        )
+    scanned = _count_central_entries(zip_bytes, directory_offset)
+    if scanned is None or scanned > MAX_ZIP_ENTRIES:
+        return ZipInspection(
+            status_override="not_client_bundle",
+            reason="invalid_central_directory",
+            entry_count=scanned or 0,
+        )
     try:
         zf_ctx = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
     except Exception:
@@ -537,4 +568,7 @@ def should_replace_ticket_verification(current: str, candidate: str) -> bool:
         return False
     if not current:
         return True
+    # A tampering signal must never be softened by a later clean attachment.
+    if current == "fingerprint_mismatch":
+        return candidate == "fingerprint_mismatch"
     return _TICKET_PRIORITY.get(candidate, 0) >= _TICKET_PRIORITY.get(current, 0)

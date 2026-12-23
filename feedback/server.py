@@ -105,6 +105,15 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def derive_attest_salt(admin_token: str) -> str:
+    """Domain-separated fallback salt for the per-day IP hash."""
+    return hmac.new(
+        str(admin_token).encode("utf-8"),
+        b"maapetit-attest-ip-salt-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def load_config(config_path: Path) -> dict:
     data = json.loads(config_path.read_text(encoding="utf-8"))
     if not data.get("admin_token"):
@@ -117,11 +126,7 @@ def load_config(config_path: Path) -> dict:
     data.setdefault("trusted_proxies", ["127.0.0.1", "::1"])
     if not data.get("attest_salt_secret"):
         # Derive a domain-separated fallback salt so legacy configs never reuse raw admin_token.
-        data["attest_salt_secret"] = hmac.new(
-            str(data["admin_token"]).encode("utf-8"),
-            b"maapetit-attest-ip-salt-v1",
-            hashlib.sha256,
-        ).hexdigest()
+        data["attest_salt_secret"] = derive_attest_salt(data["admin_token"])
         sys.stderr.write("[config] attest_salt_secret not set; using HMAC-derived fallback salt\n")
     return data
 
@@ -480,7 +485,9 @@ class FeedbackStore:
                 )
             total += size
             if total > MAX_TOTAL_BODY_BYTES:
-                raise ValueError("附件总大小超过上限（32 MB）")
+                raise ValueError(
+                    f"附件总大小超过上限（{MAX_TOTAL_BODY_BYTES // (1024 * 1024)} MB）"
+                )
 
     @staticmethod
     def _preinspect_zip_files(files: list[dict]) -> dict[int, att_mod.ZipInspection]:
@@ -556,20 +563,13 @@ class FeedbackStore:
     ) -> list[dict]:
         if len(files) > MAX_FILES_PER_SUBMISSION:
             raise ValueError(f"单次最多上传 {MAX_FILES_PER_SUBMISSION} 个附件")
-        total = 0
+        self._validate_attachment_envelope(files)
         prepared = []
         for idx, f in enumerate(files):
             data = f["data"]
             size = len(data)
             if size == 0:
                 continue
-            if size > MAX_SINGLE_FILE_BYTES:
-                raise ValueError(
-                    f"附件 `{f['filename']}` 超过单个文件大小上限（{MAX_SINGLE_FILE_BYTES // (1024 * 1024)} MB）"
-                )
-            total += size
-            if total > MAX_TOTAL_BODY_BYTES:
-                raise ValueError("附件总大小超过上限（32 MB）")
             safe_name = sanitize_filename(f["filename"])
             validate_extension(safe_name)
             ctype = f.get("content_type") or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
@@ -785,6 +785,12 @@ class FeedbackStore:
 
         now = utc_now_iso()
         self._validate_attachment_envelope(files)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT lookup_token FROM feedbacks WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            if not row or not hmac.compare_digest(row["lookup_token"], token):
+                return None
         zip_inspections = self._preinspect_zip_files(files)
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -1054,11 +1060,7 @@ class FeedbackApp:
         self.admin_token = config["admin_token"].strip()
         self.attest_salt = str(config.get("attest_salt_secret") or "").strip()
         if not self.attest_salt:
-            self.attest_salt = hmac.new(
-                self.admin_token.encode("utf-8"),
-                b"maapetit-attest-ip-salt-v1",
-                hashlib.sha256,
-            ).hexdigest()
+            self.attest_salt = derive_attest_salt(self.admin_token)
         self.public_base_url = config["public_base_url"].rstrip("/")
         self.skill_zip_path = Path(config["skill_zip_path"])
         self.store = FeedbackStore(Path(config["data_dir"]))

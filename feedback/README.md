@@ -103,7 +103,7 @@ python3 -m unittest discover -s feedback/tests -v
 ## 日志来源验证（Attestation）
 
 - `POST /api/v1/attest`：客户端导出诊断包时调用，提交 `{digest, client_version, integrity_state}`（`integrity_state` 只记录、不作为签发条件），换取 24 小时有效的一次性短码写入 `attestation.json`。限流为单 IP 10 次/小时 + 全局 1000 次/小时。
-- 上传校验：只读根目录 `export-manifest.txt` / `attestation.json`（各 ≤64 KiB），再按实际读取字节流式重算指纹（≤200 条目、≤64 MiB；EOCD 声明的条目数与中央目录大小在解析前先校验）；任何异常降级为 `unattested`，绝不阻断提交。
+- 上传校验：只读根目录 `export-manifest.txt` / `attestation.json`（各 ≤64 KiB），再按实际读取字节流式重算指纹（≤200 条目、≤64 MiB；EOCD 声明的条目数与中央目录大小在解析前先校验）；预检异常降级为 `unattested`，结构不合规按 `not_client_bundle`；任何情况都不阻断提交。
 - 非 ZIP 附件：网页版 `MaaPetit-logs.json` 记 `unattested`，图片等其它附件记 `not_client_bundle`。
 - `GET /api/v1/admin/attest/<code>`：管理端查询单条凭证记录（自动剔除 `ip_hash`）。
 - `POST /api/v1/admin/attest/inspect`：管理端离线验签诊断包（对已关联工单的 `used` 短码显示 `verified` 而非误判 `reused`）。

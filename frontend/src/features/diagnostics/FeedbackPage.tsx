@@ -13,6 +13,7 @@ const VERIFICATION_LABELS: Record<string, string> = {
   expired: '已过期',
   reused: '重复使用',
   unattested: '未验证',
+  none: '无 ZIP 附件',
   not_client_bundle: '非客户端包',
   fingerprint_mismatch: '导出后被改动',
 };
@@ -26,7 +27,20 @@ const VERIFICATION_COLORS: Record<string, { bg: string; fg: string }> = {
   unattested: { bg: '#f1f5f9', fg: '#475569' },
 };
 
-function VerificationBadge({ status }: { status: string }) {
+function verificationMeta(value: unknown): Record<string, any> | null {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof value === 'object' ? (value as Record<string, any>) : null;
+}
+
+function VerificationBadge({ status, label }: { status: string; label?: string }) {
   if (!status) return <span className="text-[var(--ink-muted)]">—</span>;
   const palette = VERIFICATION_COLORS[status] || { bg: '#f1f5f9', fg: '#334155' };
   return (
@@ -34,7 +48,7 @@ function VerificationBadge({ status }: { status: string }) {
       className="inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-medium"
       style={{ background: palette.bg, color: palette.fg }}
     >
-      {VERIFICATION_LABELS[status] || status}
+      {label || VERIFICATION_LABELS[status] || status}
     </span>
   );
 }
@@ -115,8 +129,9 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
               { value: 'verified', label: '已验证' },
               { value: 'fingerprint_mismatch', label: '导出后被改动' },
               { value: 'expired', label: '已过期' },
+              { value: 'unattested', label: '未验证' },
               { value: 'reused', label: '重复使用' },
-              { value: 'none', label: '未验证' },
+              { value: 'none', label: '无 ZIP 附件' },
               { value: 'not_client_bundle', label: '非客户端包' },
             ]}
           />
@@ -152,7 +167,21 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
           {
             key: 'verification',
             label: '来源验证',
-            render: (r) => <VerificationBadge status={String(r.log_verification || '')} />,
+            render: (r) => (
+              <VerificationBadge
+                status={String(r.log_verification || '')}
+                label={String(r.log_verification_label || '')}
+              />
+            ),
+          },
+          {
+            key: 'content',
+            label: '内容',
+            render: (r) => (
+              <span className="text-[var(--ink-muted)]">
+                {String(verificationMeta(r.verification_meta)?.content_status_label || '—')}
+              </span>
+            ),
           },
           { key: 'status', label: '状态', render: (r) => <span>{r.status}</span> },
           {
@@ -203,7 +232,10 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
           <div className="space-y-6">
             <div className="text-[18px] font-semibold">{ticket.title}</div>
             <div className="flex flex-wrap items-center gap-3 text-[13px] text-[var(--ink-muted)]">
-              <VerificationBadge status={String(ticket.log_verification || '')} />
+              <VerificationBadge
+                status={String(ticket.log_verification || '')}
+                label={String(ticket.log_verification_label || '')}
+              />
               {ticket.verification_meta?.content_status_label && (
                 <span>内容：{ticket.verification_meta.content_status_label}</span>
               )}

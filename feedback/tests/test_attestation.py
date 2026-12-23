@@ -411,16 +411,47 @@ class TestAttestationReviewFixes(unittest.TestCase):
         self.assertEqual(outcome.reused_from_ticket_id, "FB-20261223-0001")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestTicketAggregationAndProxy(unittest.TestCase):
-    def test_ticket_priority_ranks_tampering_above_reuse(self) -> None:
-        self.assertGreater(
-            att_mod._TICKET_PRIORITY["fingerprint_mismatch"],
-            att_mod._TICKET_PRIORITY["reused"],
+    def test_tampering_signal_is_not_softened_by_a_clean_attachment(self) -> None:
+        self.assertFalse(
+            att_mod.should_replace_ticket_verification("fingerprint_mismatch", "verified")
         )
+        self.assertTrue(
+            att_mod.should_replace_ticket_verification("verified", "fingerprint_mismatch")
+        )
+
+    def test_central_directory_walk_rejects_forged_entry_count(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("export-manifest.txt", b"x")
+            for i in range(200):
+                zf.writestr("logs/%d.log" % i, b"y")
+        data = bytearray(buf.getvalue())
+        eocd = data.rfind(att_mod.EOCD_SIG)
+        struct.pack_into("<H", data, eocd + 10, 1)
+        ins = att_mod.inspect_zip_bytes(bytes(data))
+        self.assertEqual(ins.status_override, "not_client_bundle")
+        self.assertEqual(ins.reason, "invalid_central_directory")
+
+    def test_zip64_sentinel_is_rejected(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("export-manifest.txt", b"x")
+        data = bytearray(buf.getvalue())
+        eocd = data.rfind(att_mod.EOCD_SIG)
+        struct.pack_into("<H", data, eocd + 10, 0xFFFF)
+        ins = att_mod.inspect_zip_bytes(bytes(data))
+        self.assertEqual(ins.reason, "zip64_unsupported")
+
+    def test_trailing_decoy_eocd_is_rejected(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("export-manifest.txt", b"x")
+        data = bytes(buf.getvalue()) + att_mod.EOCD_SIG + b"\x00" * 18
+        ins = att_mod.inspect_zip_bytes(data)
+        self.assertEqual(ins.status_override, "not_client_bundle")
 
     def test_resolve_client_ip_trusts_only_configured_proxies(self) -> None:
         import server as fb_server
