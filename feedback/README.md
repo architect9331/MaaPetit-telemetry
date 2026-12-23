@@ -102,8 +102,11 @@ python3 -m unittest discover -s feedback/tests -v
 
 ## 日志来源验证（Attestation）
 
-- `POST /api/v1/attest`：客户端导出诊断包时调用，提交 `{digest, client_version, integrity_state}`，换取 24 小时有效的一次性短码写入 `attestation.json`。单 IP 限流 10 次/小时，默认仅当直连来源位于 `trusted_proxies`（默认 `127.0.0.1`、`::1`）时才信任反向代理IP头。
+- `POST /api/v1/attest`：客户端导出诊断包时调用，提交 `{digest, client_version, integrity_state}`（`integrity_state` 只记录、不作为签发条件），换取 24 小时有效的一次性短码写入 `attestation.json`。限流为单 IP 10 次/小时 + 全局 1000 次/小时。
+- 上传校验：只读根目录 `export-manifest.txt` / `attestation.json`（各 ≤64 KiB），再按实际读取字节流式重算指纹（≤200 条目、≤64 MiB；EOCD 声明的条目数与中央目录大小在解析前先校验）；任何异常降级为 `unattested`，绝不阻断提交。
+- 非 ZIP 附件：网页版 `MaaPetit-logs.json` 记 `unattested`，图片等其它附件记 `not_client_bundle`。
 - `GET /api/v1/admin/attest/<code>`：管理端查询单条凭证记录（自动剔除 `ip_hash`）。
 - `POST /api/v1/admin/attest/inspect`：管理端离线验签诊断包（对已关联工单的 `used` 短码显示 `verified` 而非误判 `reused`）。
-- 配置项：`attest_salt_secret`（用于每日加盐 IP 哈希；未配置时会基于 `admin_token` 做 HMAC 域分离派生并打印启动告警）、`trusted_proxies`（可信反向代理 IP 列表）。
+- 配置项：`attest_salt_secret`（每日加盐 IP 哈希；未配置时启动即以 `admin_token` 做 HMAC 域分离派生并告警）、`trusted_proxies`（可信反向代理列表；默认 `127.0.0.1`/`::1`，显式空列表表示谁都不信）。可信代理下只读 `X-Real-IP` 与 `X-Forwarded-For` 的**最后一跳**，不读 `CF-Connecting-IP`。
+- 同源对账只使用 GlitchTip 日志记录（截图包只按内容哈希命名，没有 run/task 元数据，无法与工单关联）。
 - 已知边界（安全天花板）：客户端自行计算与上报的任何字段，被篡改或自行编译的客户端均可伪造。本机制用于区分「官方客户端导出的包」与「手工伪造/导出后被修改的包」，并为内容提供旁证对账，**不宣称日志正文绝对为真**。

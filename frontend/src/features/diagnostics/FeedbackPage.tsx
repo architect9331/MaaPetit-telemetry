@@ -8,8 +8,40 @@ import { AppIcon } from '../../components/Icon';
 import { Select } from '../../components/Select';
 import { SlideOver } from '../../components/SlideOver';
 
+const VERIFICATION_LABELS: Record<string, string> = {
+  verified: '已验证',
+  expired: '已过期',
+  reused: '重复使用',
+  unattested: '未验证',
+  not_client_bundle: '非客户端包',
+  fingerprint_mismatch: '导出后被改动',
+};
+
+const VERIFICATION_COLORS: Record<string, { bg: string; fg: string }> = {
+  verified: { bg: '#dcfce7', fg: '#166534' },
+  expired: { bg: '#fef3c7', fg: '#92400e' },
+  reused: { bg: '#dbeafe', fg: '#1e40af' },
+  fingerprint_mismatch: { bg: '#fee2e2', fg: '#991b1b' },
+  not_client_bundle: { bg: '#f1f5f9', fg: '#334155' },
+  unattested: { bg: '#f1f5f9', fg: '#475569' },
+};
+
+function VerificationBadge({ status }: { status: string }) {
+  if (!status) return <span className="text-[var(--ink-muted)]">—</span>;
+  const palette = VERIFICATION_COLORS[status] || { bg: '#f1f5f9', fg: '#334155' };
+  return (
+    <span
+      className="inline-flex items-center rounded-full px-2 py-0.5 text-[12px] font-medium"
+      style={{ background: palette.bg, color: palette.fg }}
+    >
+      {VERIFICATION_LABELS[status] || status}
+    </span>
+  );
+}
+
 export function FeedbackPage({ me }: { me: MeResponse }) {
   const [status, setStatus] = useState('all');
+  const [verification, setVerification] = useState('all');
   const [q, setQ] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
@@ -22,8 +54,8 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
   const debouncedQ = useDebouncedValue(q, 300);
 
   const listQ = useQuery({
-    queryKey: ['feedback-list', status, debouncedQ],
-    queryFn: () => api.feedbackList(status, debouncedQ),
+    queryKey: ['feedback-list', status, debouncedQ, verification],
+    queryFn: () => api.feedbackList(status, debouncedQ, verification === 'all' ? '' : verification),
   });
 
   const detailQ = useQuery({
@@ -74,6 +106,20 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
               </button>
             ))}
           </div>
+          <Select
+            value={verification}
+            onChange={setVerification}
+            ariaLabel="来源验证"
+            options={[
+              { value: 'all', label: '全部来源' },
+              { value: 'verified', label: '已验证' },
+              { value: 'fingerprint_mismatch', label: '导出后被改动' },
+              { value: 'expired', label: '已过期' },
+              { value: 'reused', label: '重复使用' },
+              { value: 'none', label: '未验证' },
+              { value: 'not_client_bundle', label: '非客户端包' },
+            ]}
+          />
           <input
             type="search"
             className="mp-input w-56"
@@ -103,6 +149,11 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
           { key: 'id', label: '工单号', render: (r) => <span className="mono text-[var(--ink-muted)]">{r.ticket_id}</span> },
           { key: 'title', label: '标题', render: (r) => <span className="font-medium">{r.title}</span> },
           { key: 'module', label: '模块', render: (r) => <span className="text-[var(--ink-muted)]">{r.module || '—'}</span> },
+          {
+            key: 'verification',
+            label: '来源验证',
+            render: (r) => <VerificationBadge status={String(r.log_verification || '')} />,
+          },
           { key: 'status', label: '状态', render: (r) => <span>{r.status}</span> },
           {
             key: 'actions',
@@ -151,6 +202,15 @@ export function FeedbackPage({ me }: { me: MeResponse }) {
         {ticket && (
           <div className="space-y-6">
             <div className="text-[18px] font-semibold">{ticket.title}</div>
+            <div className="flex flex-wrap items-center gap-3 text-[13px] text-[var(--ink-muted)]">
+              <VerificationBadge status={String(ticket.log_verification || '')} />
+              {ticket.verification_meta?.content_status_label && (
+                <span>内容：{ticket.verification_meta.content_status_label}</span>
+              )}
+              {ticket.verification_meta?.run_id && (
+                <span className="mono">Run {ticket.verification_meta.run_id}</span>
+              )}
+            </div>
             <div className="bg-[var(--surface)] rounded-[12px] p-4 text-[14px] whitespace-pre-wrap">
               {ticket.description || ticket.description_preview || '—'}
             </div>

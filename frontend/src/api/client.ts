@@ -177,8 +177,11 @@ export const api = {
     ),
 
   feedbackStats: () => request<Record<string, any>>('/api/feedback/stats'),
-  feedbackList: (status = 'all', q = '') =>
-    request<Record<string, any>>(`/api/feedback/list?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}`),
+  feedbackList: (status = 'all', q = '', logVerification = '') =>
+    request<Record<string, any>>(
+      `/api/feedback/list?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}` +
+        `&log_verification=${encodeURIComponent(logVerification)}`,
+    ),
   feedbackGet: (ticketId: string) => request<Record<string, any>>(`/api/feedback/item/${encodeURIComponent(ticketId)}`),
   feedbackPatch: (ticketId: string, body: Record<string, any>) =>
     request<Record<string, any>>(`/api/feedback/item/${encodeURIComponent(ticketId)}`, {

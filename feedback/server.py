@@ -126,6 +126,29 @@ def load_config(config_path: Path) -> dict:
     return data
 
 
+DEFAULT_TRUSTED_PROXIES = ("127.0.0.1", "::1")
+
+
+def resolve_client_ip(peer_ip: str, headers, config: dict) -> str:
+    """Resolve the client address, trusting proxy headers only from trusted peers.
+
+    Only headers our own reverse proxy overwrites are read: X-Real-IP, then the
+    last hop of X-Forwarded-For ($proxy_add_x_forwarded_for appends the peer).
+    An explicit empty trusted_proxies list means "trust no proxy".
+    """
+    raw = config.get("trusted_proxies")
+    trusted = set(raw) if isinstance(raw, (list, tuple)) else set(DEFAULT_TRUSTED_PROXIES)
+    if peer_ip not in trusted:
+        return peer_ip
+    real_ip = (headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        return real_ip
+    forwarded = headers.get("X-Forwarded-For") or ""
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return peer_ip
+
+
 def sanitize_filename(name: str) -> str:
     base = Path(name or "attachment.bin").name.strip()
     base = SAFE_FILENAME_RE.sub("_", base).strip("._")
@@ -440,6 +463,26 @@ class FeedbackStore:
         }
 
     @staticmethod
+    def _validate_attachment_envelope(files: list[dict]) -> None:
+        """Cheap size/count checks, so hostile uploads never reach ZIP inspection."""
+        if len(files) > MAX_FILES_PER_SUBMISSION:
+            raise ValueError(f"单次最多上传 {MAX_FILES_PER_SUBMISSION} 个附件")
+        total = 0
+        for f in files:
+            data = f.get("data") or b""
+            size = len(data)
+            if size == 0:
+                continue
+            if size > MAX_SINGLE_FILE_BYTES:
+                raise ValueError(
+                    f"附件 `{f.get('filename')}` 超过单个文件大小上限"
+                    f"（{MAX_SINGLE_FILE_BYTES // (1024 * 1024)} MB）"
+                )
+            total += size
+            if total > MAX_TOTAL_BODY_BYTES:
+                raise ValueError("附件总大小超过上限（32 MB）")
+
+    @staticmethod
     def _preinspect_zip_files(files: list[dict]) -> dict[int, att_mod.ZipInspection]:
         """Run CPU/IO-intensive streaming ZIP inspection BEFORE acquiring self._lock."""
         inspections: dict[int, att_mod.ZipInspection] = {}
@@ -454,7 +497,7 @@ class FeedbackStore:
                 except Exception as exc:
                     sys.stderr.write(f"[{utc_now_iso()}] zip pre-inspect degraded: {exc!r}\n")
                     inspections[idx] = att_mod.ZipInspection(
-                        status_override="not_client_bundle",
+                        status_override="unattested",
                         reason="inspect_error",
                     )
         return inspections
@@ -475,7 +518,10 @@ class FeedbackStore:
                     status="unattested",
                     reason="web_json_export",
                 )
-            return None
+            return att_mod.VerificationOutcome(
+                status="not_client_bundle",
+                reason="non_zip_attachment",
+            )
         try:
             inspection = precomputed if precomputed is not None else att_mod.inspect_zip_bytes(data)
 
@@ -626,6 +672,7 @@ class FeedbackStore:
         now = utc_now_iso()
         lookup_token = secrets.token_urlsafe(12)
 
+        self._validate_attachment_envelope(files)
         zip_inspections = self._preinspect_zip_files(files)
         with self._lock, self._connect() as conn:
             ticket_id = self._gen_ticket_id(conn)
@@ -737,6 +784,7 @@ class FeedbackStore:
             msg = msg[:10000]
 
         now = utc_now_iso()
+        self._validate_attachment_envelope(files)
         zip_inspections = self._preinspect_zip_files(files)
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -1004,6 +1052,13 @@ class FeedbackApp:
     def __init__(self, config: dict) -> None:
         self.config = config
         self.admin_token = config["admin_token"].strip()
+        self.attest_salt = str(config.get("attest_salt_secret") or "").strip()
+        if not self.attest_salt:
+            self.attest_salt = hmac.new(
+                self.admin_token.encode("utf-8"),
+                b"maapetit-attest-ip-salt-v1",
+                hashlib.sha256,
+            ).hexdigest()
         self.public_base_url = config["public_base_url"].rstrip("/")
         self.skill_zip_path = Path(config["skill_zip_path"])
         self.store = FeedbackStore(Path(config["data_dir"]))
@@ -1021,17 +1076,11 @@ def make_handler(app: FeedbackApp):
             sys.stdout.flush()
 
         def _client_ip(self) -> str:
-            peer_ip = self.client_address[0]
-            trusted = set(
-                (getattr(app, "config", None) or {}).get("trusted_proxies")
-                or ("127.0.0.1", "::1")
+            return resolve_client_ip(
+                self.client_address[0],
+                self.headers,
+                getattr(app, "config", None) or {},
             )
-            if peer_ip in trusted:
-                for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
-                    val = self.headers.get(hdr)
-                    if val:
-                        return val.split(",")[0].strip()
-            return peer_ip
 
         def _send_json(self, data: dict, status: int = 200) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1281,7 +1330,7 @@ def make_handler(app: FeedbackApp):
                         digest=str(body.get("digest") or ""),
                         client_version=str(body.get("client_version") or ""),
                         integrity_state=str(body.get("integrity_state") or ""),
-                        ip_hash=att_mod.hash_ip(ip, str((getattr(app, "config", None) or {}).get("attest_salt_secret") or app.admin_token)),
+                        ip_hash=att_mod.hash_ip(ip, app.attest_salt),
                     )
                 except ValueError as e:
                     return self._send_json({"ok": False, "error": str(e)}, 400)

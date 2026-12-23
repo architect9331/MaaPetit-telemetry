@@ -349,8 +349,6 @@ class AttestationEndToEndTests(unittest.TestCase):
         self.assertIsNone(self.app.store.get_attestation(issued["code"]))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestAttestationReviewFixes(unittest.TestCase):
@@ -411,3 +409,48 @@ class TestAttestationReviewFixes(unittest.TestCase):
         outcome = att_mod.evaluate_verification(insp, lambda _c: rec, ticket_id=None)
         self.assertEqual(outcome.status, "reused")
         self.assertEqual(outcome.reused_from_ticket_id, "FB-20261223-0001")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestTicketAggregationAndProxy(unittest.TestCase):
+    def test_ticket_priority_ranks_tampering_above_reuse(self) -> None:
+        self.assertGreater(
+            att_mod._TICKET_PRIORITY["fingerprint_mismatch"],
+            att_mod._TICKET_PRIORITY["reused"],
+        )
+
+    def test_resolve_client_ip_trusts_only_configured_proxies(self) -> None:
+        import server as fb_server
+
+        cfg = {"trusted_proxies": ["127.0.0.1"]}
+        headers = {"CF-Connecting-IP": "1.2.3.4"}
+        self.assertEqual(
+            fb_server.resolve_client_ip("203.0.113.9", headers, cfg), "203.0.113.9"
+        )
+        self.assertEqual(
+            fb_server.resolve_client_ip(
+                "127.0.0.1",
+                {"X-Real-IP": "198.51.100.7", "X-Forwarded-For": "10.0.0.1, 198.51.100.8"},
+                cfg,
+            ),
+            "198.51.100.7",
+        )
+        self.assertEqual(
+            fb_server.resolve_client_ip(
+                "127.0.0.1", {"X-Forwarded-For": "10.0.0.1, 198.51.100.9"}, cfg
+            ),
+            "198.51.100.9",
+        )
+        self.assertEqual(
+            fb_server.resolve_client_ip(
+                "127.0.0.1", {"CF-Connecting-IP": "1.2.3.4"}, {"trusted_proxies": []}
+            ),
+            "127.0.0.1",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

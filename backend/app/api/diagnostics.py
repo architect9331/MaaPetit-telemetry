@@ -318,12 +318,10 @@ async def api_feedback_reconcile(
     ticket_id: str,
     user: dict[str, Any] = Depends(require_permission("feedback_read")),
     fb: FeedbackService = Depends(_feedback),
-    bundles: BundlesService = Depends(_bundles),
     gt: GlitchTipService = Depends(_glitchtip),
 ) -> JSONResponse:
     status_code, payload = await fb.reconcile_ticket(
         ticket_id,
-        bundles_service=bundles,
         glitchtip_service=gt,
         tier_rank=int(user["tier_rank"]),
     )

@@ -23,6 +23,7 @@ ATTESTATION_RETENTION_SECONDS = 7 * 24 * 3600
 
 MAX_ZIP_ENTRIES = 200
 MAX_ZIP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB hard actual read limit
+MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 256 * 1024  # bounds zipfile memory before parsing
 MAX_CONTROL_ENTRY_BYTES = 64 * 1024  # 64 KiB for export-manifest.txt / attestation.json
 STREAM_CHUNK_BYTES = 64 * 1024
 
@@ -50,9 +51,9 @@ CONTENT_STATUS_LABELS: dict[str, str] = {
 # Priority order when aggregating multiple attachments onto a single ticket.
 _TICKET_PRIORITY: dict[str, int] = {
     "verified": 6,
-    "expired": 5,
-    "reused": 4,
-    "fingerprint_mismatch": 3,
+    "fingerprint_mismatch": 5,
+    "expired": 4,
+    "reused": 3,
     "unattested": 2,
     "not_client_bundle": 1,
 }
@@ -120,7 +121,7 @@ def compute_bundle_digest(entries: list[tuple[str, str]]) -> str:
     """Deterministic bundle fingerprint shared across Rust client and Python server.
 
     Rules:
-    - Normalize `\` -> `/` and strip leading `./` or `/`
+    - Normalize backslashes to `/` and strip leading `./` or `/`
     - Skip empty names, directory entries ending with `/`, and `attestation.json`
     - Sort file entries by UTF-8 bytes of their archive path (`/` separator)
     - Feed `<name>\\n<sha256_lower>\\n` per entry into SHA-256
@@ -273,8 +274,12 @@ class VerificationOutcome:
         return meta
 
 
-def _eocd_entry_count(zip_bytes: bytes) -> int | None:
-    """Read central directory entry count directly from ZIP EOCD without parsing entries."""
+def _eocd_summary(zip_bytes: bytes) -> tuple[int, int] | None:
+    """Read declared entry count and central-directory size from the ZIP EOCD.
+
+    Both values gate zipfile.ZipFile, which otherwise builds one ZipInfo per
+    declared entry and can blow past a 256 MiB process budget on a hostile archive.
+    """
     tail_len = min(len(zip_bytes), 65557)
     if tail_len < 22:
         return None
@@ -287,19 +292,30 @@ def _eocd_entry_count(zip_bytes: bytes) -> int | None:
         if pos + 22 <= len(tail):
             comment_len = struct.unpack_from("<H", tail, pos + 20)[0]
             if pos + 22 + comment_len == len(tail):
-                return struct.unpack_from("<H", tail, pos + 10)[0]
+                return (
+                    struct.unpack_from("<H", tail, pos + 10)[0],
+                    struct.unpack_from("<I", tail, pos + 12)[0],
+                )
         end = pos
 
 
 def inspect_zip_bytes(zip_bytes: bytes) -> ZipInspection:
     """Safely inspect a candidate ZIP bundle with hard streaming read limits."""
-    eocd_count = _eocd_entry_count(zip_bytes)
-    if eocd_count is not None and eocd_count > MAX_ZIP_ENTRIES:
-        return ZipInspection(
-            status_override="not_client_bundle",
-            reason="too_many_entries",
-            entry_count=eocd_count,
-        )
+    eocd = _eocd_summary(zip_bytes)
+    if eocd is not None:
+        eocd_count, directory_bytes = eocd
+        if eocd_count > MAX_ZIP_ENTRIES:
+            return ZipInspection(
+                status_override="not_client_bundle",
+                reason="too_many_entries",
+                entry_count=eocd_count,
+            )
+        if directory_bytes > MAX_ZIP_CENTRAL_DIRECTORY_BYTES:
+            return ZipInspection(
+                status_override="not_client_bundle",
+                reason="central_directory_too_large",
+                entry_count=eocd_count,
+            )
     try:
         zf_ctx = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
     except Exception:

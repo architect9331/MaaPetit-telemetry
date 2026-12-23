@@ -270,8 +270,6 @@ class FeedbackServerTestCase(unittest.TestCase):
         self.assertIn("<REDACTED>", sanitized)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestFeedbackServerAttestation(unittest.TestCase):
@@ -312,7 +310,7 @@ class TestFeedbackServerAttestation(unittest.TestCase):
                 [{"filename": "logs.zip", "data": b"PK\x03\x04fake"}]
             )
         self.assertIn(0, res)
-        self.assertEqual(res[0].status_override, "not_client_bundle")
+        self.assertEqual(res[0].status_override, "unattested")
         self.assertEqual(res[0].reason, "inspect_error")
 
     def test_web_json_export_marked_unattested(self) -> None:
@@ -325,3 +323,7 @@ class TestFeedbackServerAttestation(unittest.TestCase):
             self.assertIsNotNone(outcome)
             self.assertEqual(outcome.status, "unattested")
             self.assertEqual(outcome.reason, "web_json_export")
+
+
+if __name__ == "__main__":
+    unittest.main()

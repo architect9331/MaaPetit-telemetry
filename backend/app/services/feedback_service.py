@@ -22,7 +22,7 @@ ATTEST_CODE_RE = re.compile(r"^MPA-[A-F0-9]{5}-[A-F0-9]{5}$")
 _RECONCILE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _RECONCILE_TTL_SECONDS = 300.0
 _RECONCILE_CACHE_MAX_ITEMS = 1000
-_SAFE_RECONCILE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{6,128}$")
+_SAFE_RECONCILE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{4,128}$")
 
 # Upper bound for a proxied attachment. Anything larger is rejected with 413 instead of
 # being silently truncated into a corrupt file.
@@ -472,7 +472,6 @@ class FeedbackService:
         self,
         ticket_id: str,
         *,
-        bundles_service: Any = None,
         glitchtip_service: Any = None,
         tier_rank: int = 2,
     ) -> tuple[int, dict[str, Any]]:
@@ -515,7 +514,6 @@ class FeedbackService:
                 "status": "unavailable",
                 "reason": "no_run_or_task_id",
                 "matched_logs": 0,
-                "matched_bundles": 0,
             }
             _put_cache(result)
             return 200, {"ok": True, "cached": False, **result}
@@ -555,22 +553,12 @@ class FeedbackService:
                                 version_mismatch = True
                         break
 
-        matched_bundles = 0
-        if bundles_service is not None:
-            try:
-                recent = await bundles_service.alist_recent(limit=40)
-                items = recent.get("bundles") if isinstance(recent, dict) else []
-                needle = active_query.lower()
-                for b in items or []:
-                    if isinstance(b, dict) and needle in str(b.get("name") or "").lower():
-                        matched_bundles += 1
-            except Exception:
-                upstream_error = True
-
+        # Screenshot bundles are content-hash names with no run/task metadata, so they
+        # cannot be correlated to a ticket. Only GlitchTip log records participate.
         if version_mismatch:
             status = "mismatch"
             reason = "version_mismatch_with_telemetry"
-        elif matched_logs > 0 or matched_bundles > 0:
+        elif matched_logs > 0:
             status = "matched"
             reason = "telemetry_corroborated"
         elif upstream_error:
@@ -587,7 +575,6 @@ class FeedbackService:
             "run_id": valid_run_id,
             "task_id": valid_task_id,
             "matched_logs": matched_logs,
-            "matched_bundles": matched_bundles,
         }
         if not upstream_error:
             _put_cache(result)
