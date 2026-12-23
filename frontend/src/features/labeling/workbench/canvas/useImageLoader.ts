@@ -1,7 +1,26 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useEffectEvent, useRef } from 'react';
 import type { RefObject } from 'react';
 import type { DatasetItem } from '../../../../api/types';
 import type { WorkbenchState } from '../session/useWorkbenchState';
+
+function loadImage(token: string, priority: 'low' | 'high') {
+  const image = new Image();
+  image.crossOrigin = 'use-credentials';
+  image.fetchPriority = priority;
+  image.src = `/api/datasets/file/${encodeURIComponent(token)}`;
+  // A speculative failure stays silent until a foreground retry fails.
+  const ready = image.decode().then(
+    () => image,
+    () => null,
+  );
+  return { token, image, ready };
+}
+
+type ImageLoad = ReturnType<typeof loadImage>;
+
+function discard(load?: ImageLoad) {
+  load?.image.removeAttribute('src');
+}
 
 /**
  * Loads the active item's image and optional server-rasterized mask. Depends on token strings
@@ -12,20 +31,48 @@ export function useImageLoader({
   state,
   canvasRef,
   canvasWrapRef,
+  datasetId,
   activeItem,
+  nextItem,
 }: {
-  state: Pick<WorkbenchState, 'setImgRes' | 'setImgLoadState' | 'imgReloadKey' | 'setCanvasTick'>;
+  state: Pick<WorkbenchState, 'statusFilter' | 'listScope' | 'setImgRes' | 'setImgLoadState' | 'imgReloadKey' | 'setCanvasTick'>;
   canvasRef: RefObject<HTMLCanvasElement | null>;
   canvasWrapRef: RefObject<HTMLDivElement | null>;
+  datasetId: string;
   activeItem: DatasetItem | undefined;
+  nextItem: DatasetItem | undefined;
 }) {
   const { setImgRes, setImgLoadState, imgReloadKey, setCanvasTick } = state;
   const imgRef = useRef<HTMLImageElement | null>(null);
   const maskImgRef = useRef<HTMLImageElement | null>(null);
 
+  const pending = useRef<{ image: ImageLoad; mask?: ImageLoad } | null>(null);
+  const nextImageToken = nextItem?.image_token;
+  const nextMaskToken = nextItem?.mask_token;
+
   const activeItemIdForImage = activeItem?.id ?? null;
   const activeImageToken = activeItem?.image_token ?? null;
   const activeMaskToken = activeItem?.mask_token ?? null;
+
+  // A filtered list can drop the approved row before claim-next returns.
+  // Keep the candidate through that gap, but never across a change of scope.
+  useEffect(() => () => {
+    discard(pending.current?.image);
+    discard(pending.current?.mask);
+    pending.current = null;
+  }, [datasetId, state.statusFilter, state.listScope]);
+
+  const preloadNext = useEffectEvent(() => {
+    if (!imgRef.current || !nextImageToken) return;
+    const previous = pending.current;
+    if (previous && previous.image.token === nextImageToken && previous.mask?.token === nextMaskToken) return;
+    discard(previous?.image);
+    discard(previous?.mask);
+    pending.current = {
+      image: loadImage(nextImageToken, 'low'),
+      mask: nextMaskToken ? loadImage(nextMaskToken, 'low') : undefined,
+    };
+  });
 
   useEffect(() => {
     imgRef.current = null;
@@ -46,43 +93,47 @@ export function useImageLoader({
     setCanvasTick((v) => v + 1);
 
     let cancelled = false;
-    const img = new Image();
-    img.crossOrigin = 'use-credentials';
-    img.onload = () => {
+    const candidate = pending.current;
+    pending.current = null;
+
+    async function activate(token: string, preload?: ImageLoad) {
+      if (preload?.token === token) {
+        const image = await preload.ready;
+        if (image || cancelled) return image;
+      } else {
+        discard(preload);
+      }
+      return loadImage(token, 'high').ready;
+    }
+
+    void activate(activeImageToken, candidate?.image).then((img) => {
       if (cancelled) return;
       imgRef.current = img;
-      setImgRes({ w: img.naturalWidth, h: img.naturalHeight });
-      setImgLoadState('ready');
+      if (img) {
+        setImgRes({ w: img.naturalWidth, h: img.naturalHeight });
+        preloadNext();
+      }
+      setImgLoadState(img ? 'ready' : 'error');
       setCanvasTick((v) => v + 1);
-    };
-    img.onerror = () => {
-      if (cancelled) return;
-      imgRef.current = null;
-      setImgRes({ w: 0, h: 0 });
-      setImgLoadState('error');
-      setCanvasTick((v) => v + 1);
-    };
-    img.src = `/api/datasets/file/${encodeURIComponent(activeImageToken)}`;
-
+    });
     if (activeMaskToken) {
-      const mimg = new Image();
-      mimg.crossOrigin = 'use-credentials';
-      mimg.onload = () => {
-        if (cancelled) return;
-        maskImgRef.current = mimg;
+      void activate(activeMaskToken, candidate?.mask).then((mask) => {
+        if (cancelled || !mask) return;
+        maskImgRef.current = mask;
         setCanvasTick((v) => v + 1);
-      };
-      mimg.onerror = () => {
-        if (cancelled) return;
-        maskImgRef.current = null;
-        setCanvasTick((v) => v + 1);
-      };
-      mimg.src = `/api/datasets/file/${encodeURIComponent(activeMaskToken)}`;
+      });
+    } else {
+      discard(candidate?.mask);
     }
     return () => {
       cancelled = true;
     };
   }, [activeImageToken, activeMaskToken, activeItemIdForImage, imgReloadKey, canvasRef, setCanvasTick, setImgLoadState, setImgRes]);
+
+  // Polling may change the next item without changing the current image.
+  useEffect(() => {
+    preloadNext();
+  }, [datasetId, state.statusFilter, state.listScope, nextImageToken, nextMaskToken]);
 
   useEffect(() => {
     const wrap = canvasWrapRef.current;

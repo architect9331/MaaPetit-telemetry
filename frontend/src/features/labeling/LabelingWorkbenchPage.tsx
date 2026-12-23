@@ -205,7 +205,14 @@ export function LabelingWorkbenchPage({ me }: { me: MeResponse }) {
 
   useAutosave({ runtime, session, me, qc, notify, setIsDirty: state.setIsDirty, handleSubmitError });
 
-  const { imgRef, maskImgRef } = useImageLoader({ state, canvasRef, canvasWrapRef, activeItem });
+  const { imgRef, maskImgRef } = useImageLoader({
+    datasetId,
+    state,
+    canvasRef,
+    canvasWrapRef,
+    activeItem,
+    nextItem: currentIdx >= 0 ? items[currentIdx + 1] : undefined,
+  });
   useCanvasViewport({ state, canvasRef, imgRef, activeItemId: activeItem?.id ?? null });
 
   const editing = useShapeEditing({ state, runtime, canvasRef, imgRef, isSeg, readOnly, canvasReady });
