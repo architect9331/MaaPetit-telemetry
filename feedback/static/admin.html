@@ -32,6 +32,14 @@
   .st-triaging { background:#dbeafe; color:#1e40af; }
   .st-need_info { background:#ffedd5; color:#9a3412; }
   .st-issue_created, .st-resolved { background:#dcfce7; color:#166534; }
+  .lv-verified, .ct-ok { background:#dcfce7; color:#166534; }
+  .lv-expired { background:#fef3c7; color:#92400e; }
+  .lv-reused { background:#dbeafe; color:#1e40af; }
+  .lv-unattested, .ct-unmanaged { background:#f1f5f9; color:#475569; }
+  .lv-not_client_bundle { background:#e2e8f0; color:#334155; }
+  .lv-fingerprint_mismatch { background:#ffedd5; color:#9a3412; }
+  .ct-externally_modified { background:#fee2e2; color:#991b1b; }
+  .tools-bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; background:#fff; border:1px solid var(--border); border-radius:10px; padding:10px 14px; margin-bottom:14px; font-size:0.86rem; }
   .panel { background:#fff; border:1px solid var(--border); border-radius:10px; padding:16px; position:sticky; top:14px; max-height:calc(100vh - 28px); overflow-y:auto; }
   .panel pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:10px; border-radius:7px; border:1px solid var(--border); font-size:0.84rem; max-height:240px; overflow:auto; }
   .att-grid { display:flex; flex-direction:column; gap:8px; margin:8px 0; }
@@ -82,14 +90,32 @@
       <option value="web">网页表单</option>
       <option value="api">API</option>
     </select>
+    <select id="fVer" onchange="refresh()">
+      <option value="all">全部验证状态</option>
+      <option value="verified">已验证</option>
+      <option value="expired">已过期</option>
+      <option value="reused">重复使用</option>
+      <option value="unattested">未验证</option>
+      <option value="not_client_bundle">非客户端导出包</option>
+      <option value="fingerprint_mismatch">导出后被改动</option>
+      <option value="none">无 ZIP 附件</option>
+    </select>
     <input id="fQ" placeholder="搜索编号/标题/内容/联系" onkeydown="if(event.key==='Enter')refresh()">
     <button onclick="refresh()">刷新</button>
   </div>
 
+  <div class="tools-bar">
+    <b>短码查询：</b>
+    <input id="attestCodeInput" placeholder="MPA-XXXXX-XXXXX" style="width:180px;">
+    <button class="sec" onclick="lookupAttestCode()">查询</button>
+    <b style="margin-left:8px;">ZIP 验真解码：</b>
+    <input id="inspectZipFile" type="file" accept=".zip" onchange="inspectZipUpload(this)">
+    <span id="attestToolResult" style="color:#334155;"></span>
+  </div>
   <div class="layout">
     <div>
       <table>
-        <thead><tr><th>编号 / 时间</th><th>标题 / 模块</th><th>来源</th><th>附件</th><th>状态</th></tr></thead>
+        <thead><tr><th>编号 / 时间</th><th>标题 / 模块</th><th>来源验证</th><th>内容状态</th><th>状态</th></tr></thead>
         <tbody id="tbody"></tbody>
       </table>
     </div>
@@ -157,6 +183,7 @@ async function refresh() {
     status: document.getElementById('fStatus').value,
     category: document.getElementById('fCat').value,
     source: document.getElementById('fSrc').value,
+    log_verification: document.getElementById('fVer').value,
     q: document.getElementById('fQ').value.trim(),
     limit: '100',
   });
@@ -174,8 +201,8 @@ async function refresh() {
     tr.innerHTML = `
       <td><code>${esc(item.ticket_id)}</code><div style="font-size:0.76rem;color:#64748b;">${esc(item.created_at.slice(0,16).replace('T',' '))}</div></td>
       <td><b>${esc(item.title)}</b><div style="font-size:0.78rem;color:#64748b;">${esc(item.category_label)} · ${esc(item.module_label)} ${item.app_version ? '· ' + esc(item.app_version) : ''}</div></td>
-      <td>${esc(item.source)}</td>
-      <td>${item.attachment_count}</td>
+      <td>${item.log_verification ? `<span class="badge lv-${esc(item.log_verification)}">${esc(item.log_verification_label || item.log_verification)}</span>` : '<span style="color:#94a3b8;">-</span>'}<div style="font-size:0.74rem;color:#64748b;">${esc(item.source)} · ${item.attachment_count} 附件</div></td>
+      <td>${item.verification_meta && item.verification_meta.content_status ? `<span class="badge ct-${esc(item.verification_meta.content_status)}">${esc(item.verification_meta.content_status_label || item.verification_meta.content_status)}</span>` : '<span style="color:#94a3b8;">-</span>'}</td>
       <td><span class="badge st-${esc(item.status)}">${esc(item.status_label)}</span></td>
     `;
     tbody.appendChild(tr);
@@ -281,6 +308,46 @@ async function delTicket(tid) {
 }
 
 if (token) showMain(); else logout();
+
+async function lookupAttestCode() {
+  const code = document.getElementById('attestCodeInput').value.trim().toUpperCase();
+  const out = document.getElementById('attestToolResult');
+  if (!code) { out.textContent = '请输入短码'; return; }
+  out.textContent = '查询中...';
+  try {
+    const r = await (await api('/api/v1/admin/attest/' + encodeURIComponent(code))).json();
+    if (!r.ok) { out.textContent = '未找到该短码'; return; }
+    const a = r.attestation;
+    out.textContent = `${a.code} | 状态:${a.state} | 版本:${a.client_version || '-'} | 完整性:${a.integrity_state || '-'} | 工单:${a.ticket_id || '-'} | 过期:${a.expires_at}`;
+  } catch (e) {
+    out.textContent = '查询失败: ' + e.message;
+  }
+}
+
+async function inspectZipUpload(input) {
+  const file = input.files && input.files[0];
+  const out = document.getElementById('attestToolResult');
+  if (!file) return;
+  out.textContent = '解析中...';
+  try {
+    const resp = await api('/api/v1/admin/attest/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: await file.arrayBuffer(),
+    });
+    const r = await resp.json();
+    if (!r.ok) { out.textContent = '解析失败: ' + (r.error || ''); return; }
+    const ins = r.inspection;
+    const code = (ins.meta && ins.meta.code) || '-';
+    const content = (ins.manifest_signals && ins.manifest_signals.content_status_label) || '-';
+    out.textContent = `来源:${ins.verification_label} (${ins.verification}) | 内容:${content} | 短码:${code} | 条目:${ins.entry_count}`;
+  } catch (e) {
+    out.textContent = '解析失败: ' + e.message;
+  } finally {
+    input.value = '';
+  }
+}
+
 </script>
 </body>
 </html>

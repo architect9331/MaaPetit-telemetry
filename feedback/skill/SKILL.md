@@ -100,3 +100,8 @@ curl -sS -X POST "https://feedback.maapetit.com/api/v1/feedback/<ticket_id>/foll
   -F "message=补充说明" \
   -F "files=@/path/to/extra.png"
 ```
+
+
+## 日志包完整性提示
+
+- 请直接上传客户端「导出日志」生成的原始 `.zip` 文件，不要解压后重新打包或修改 `attestation.json` / `export-manifest.txt`，以保留客户端来源验证状态。
