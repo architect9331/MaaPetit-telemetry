@@ -31,6 +31,11 @@ import urllib.parse
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+import attestation as att_mod
+
 ALLOWED_CATEGORIES = {
     "bug": "Bug 报错",
     "feature": "功能建议",
@@ -84,6 +89,16 @@ SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
 MAX_FILES_PER_SUBMISSION = 6
 MAX_SINGLE_FILE_BYTES = 26 * 1024 * 1024  # 26 MiB (fits MaaPetit 24.5 MB log export zip)
 MAX_TOTAL_BODY_BYTES = 34 * 1024 * 1024  # 34 MiB
+
+
+def _safe_json_dict(raw: object) -> dict:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 
 def utc_now_iso() -> str:
@@ -307,8 +322,32 @@ class FeedbackStore:
                     FOREIGN KEY(ticket_id) REFERENCES feedbacks(ticket_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_followups_ticket ON followups(ticket_id);
+
+                CREATE TABLE IF NOT EXISTS attestations (
+                    code TEXT PRIMARY KEY,
+                    digest TEXT NOT NULL,
+                    client_version TEXT NOT NULL DEFAULT '',
+                    integrity_state TEXT NOT NULL DEFAULT '',
+                    ip_hash TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'issued',
+                    ticket_id TEXT NOT NULL DEFAULT '',
+                    used_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_attestations_created ON attestations(created_at);
                 """
             )
+            self._ensure_column(conn, "feedbacks", "log_verification", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "feedbacks", "verification_meta", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "attachments", "log_verification", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "attachments", "verification_meta", "TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def _gen_ticket_id(self, conn: sqlite3.Connection) -> str:
         day = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -323,18 +362,138 @@ class FeedbackStore:
                 return tid
         return f"FB-{day}-{secrets.token_hex(3).upper()}"
 
+    def issue_attestation(
+        self,
+        digest: str,
+        client_version: str,
+        integrity_state: str,
+        ip_hash: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict:
+        clean_digest = (digest or "").strip().lower()
+        if not att_mod.DIGEST_RE.match(clean_digest):
+            raise ValueError("Invalid bundle digest")
+        ver = (client_version or "").strip()[:64]
+        integrity = (integrity_state or "").strip()[:64]
+        now_dt = att_mod.utc_now(now)
+        now_iso = att_mod.format_iso(now_dt)
+        expires_iso = att_mod.compute_expires_at(now_dt)
+        cutoff_iso = att_mod.compute_retention_cutoff(now_dt)
+
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM attestations WHERE created_at < ?", (cutoff_iso,))
+            code = ""
+            for _ in range(10):
+                candidate = att_mod.generate_code()
+                if not conn.execute("SELECT 1 FROM attestations WHERE code = ?", (candidate,)).fetchone():
+                    code = candidate
+                    break
+            if not code:
+                raise RuntimeError("Failed to allocate attestation code")
+            conn.execute(
+                """
+                INSERT INTO attestations (
+                    code, digest, client_version, integrity_state, ip_hash,
+                    state, ticket_id, used_at, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, 'issued', '', '', ?, ?)
+                """,
+                (code, clean_digest, ver, integrity, ip_hash[:64], now_iso, expires_iso),
+            )
+            conn.commit()
+        return {"code": code, "issued_at": now_iso, "expires_at": expires_iso}
+
+    def get_attestation(self, code: str) -> dict | None:
+        clean = (code or "").strip().upper()
+        if not att_mod.CODE_RE.match(clean):
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM attestations WHERE code = ?", (clean,)).fetchone()
+        return dict(row) if row else None
+
+    def inspect_zip_admin(self, zip_bytes: bytes, *, now: datetime | None = None) -> dict:
+        inspection = att_mod.inspect_zip_bytes(zip_bytes)
+        with self._connect() as conn:
+            def _lookup(code: str) -> dict | None:
+                row = conn.execute("SELECT * FROM attestations WHERE code = ?", (code,)).fetchone()
+                return dict(row) if row else None
+
+            outcome = att_mod.evaluate_verification(inspection, _lookup, ticket_id=None, now=now)
+        return {
+            "verification": outcome.status,
+            "verification_label": att_mod.VERIFICATION_LABELS.get(outcome.status, outcome.status),
+            "meta": outcome.to_meta(),
+            "entry_count": inspection.entry_count,
+            "total_uncompressed_bytes": inspection.total_uncompressed_bytes,
+            "attestation_payload": inspection.attestation,
+            "manifest_signals": inspection.manifest_signals,
+            "record": {k: v for k, v in outcome.record.items() if k != "ip_hash"} if outcome.record else None,
+        }
+
+    @staticmethod
+    def _preinspect_zip_files(files: list[dict]) -> dict[int, att_mod.ZipInspection]:
+        """Run CPU/IO-intensive streaming ZIP inspection BEFORE acquiring self._lock."""
+        inspections: dict[int, att_mod.ZipInspection] = {}
+        for idx, f in enumerate(files):
+            filename = sanitize_filename(str(f.get("filename") or "attachment"))
+            if Path(filename).suffix.lower() != ".zip":
+                continue
+            data = f.get("data")
+            if isinstance(data, (bytes, bytearray)) and len(data) > 0:
+                try:
+                    inspections[idx] = att_mod.inspect_zip_bytes(bytes(data))
+                except Exception as exc:
+                    sys.stderr.write(f"[{utc_now_iso()}] zip pre-inspect degraded: {exc!r}\n")
+        return inspections
+
+    def _verify_zip_attachment(
+        self,
+        conn: sqlite3.Connection,
+        ticket_id: str,
+        filename: str,
+        data: bytes,
+        now_iso: str,
+        precomputed: att_mod.ZipInspection | None = None,
+    ) -> att_mod.VerificationOutcome | None:
+        if Path(filename).suffix.lower() != ".zip":
+            return None
+        try:
+            inspection = precomputed if precomputed is not None else att_mod.inspect_zip_bytes(data)
+
+            def _lookup(code: str) -> dict | None:
+                row = conn.execute("SELECT * FROM attestations WHERE code = ?", (code,)).fetchone()
+                return dict(row) if row else None
+
+            outcome = att_mod.evaluate_verification(inspection, _lookup, ticket_id=ticket_id)
+            if outcome.should_mark_used and outcome.code:
+                cur = conn.execute(
+                    """
+                    UPDATE attestations
+                    SET state = 'used', ticket_id = ?, used_at = ?
+                    WHERE code = ? AND state = 'issued'
+                    """,
+                    (ticket_id, now_iso, outcome.code),
+                )
+                if cur.rowcount == 0:
+                    outcome = att_mod.evaluate_verification(inspection, _lookup, ticket_id=ticket_id)
+            return outcome
+        except Exception as exc:
+            sys.stderr.write(f"[{utc_now_iso()}] zip verification degraded: {exc!r}\n")
+            return att_mod.VerificationOutcome(status="unattested", reason="verification_error")
+
     def _save_attachments(
         self,
         conn: sqlite3.Connection,
         ticket_id: str,
         files: list[dict],
         followup_id: int | None = None,
+        zip_inspections: dict[int, att_mod.ZipInspection] | None = None,
     ) -> list[dict]:
         if len(files) > MAX_FILES_PER_SUBMISSION:
             raise ValueError(f"单次最多上传 {MAX_FILES_PER_SUBMISSION} 个附件")
         total = 0
         prepared = []
-        for f in files:
+        for idx, f in enumerate(files):
             data = f["data"]
             size = len(data)
             if size == 0:
@@ -351,7 +510,7 @@ class FeedbackStore:
             ctype = f.get("content_type") or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
             sha = hashlib.sha256(data).hexdigest()
             att_id = secrets.token_hex(12)
-            prepared.append((att_id, safe_name, ctype, size, sha, data))
+            prepared.append((idx, att_id, safe_name, ctype, size, sha, data))
 
         saved = []
         if not prepared:
@@ -359,30 +518,53 @@ class FeedbackStore:
         tdir = self.attachments_dir / ticket_id
         tdir.mkdir(parents=True, exist_ok=True)
         now = utc_now_iso()
-        for att_id, safe_name, ctype, size, sha, data in prepared:
+        outcomes: list[att_mod.VerificationOutcome] = []
+        for idx, att_id, safe_name, ctype, size, sha, data in prepared:
             relpath = f"{ticket_id}/{att_id}_{safe_name}"
             full_path = (self.attachments_dir / relpath).resolve()
             if self.attachments_dir.resolve() not in full_path.parents:
                 raise ValueError("Invalid attachment path")
             full_path.write_bytes(data)
+            pre = zip_inspections.get(idx) if zip_inspections else None
+            outcome = self._verify_zip_attachment(conn, ticket_id, safe_name, data, now, precomputed=pre)
+            log_ver = outcome.status if outcome else ""
+            ver_meta_dict = outcome.to_meta() if outcome else {}
+            ver_meta_str = json.dumps(ver_meta_dict, ensure_ascii=False) if ver_meta_dict else ""
+            if outcome:
+                outcomes.append(outcome)
             conn.execute(
                 """
                 INSERT INTO attachments
-                (id, ticket_id, followup_id, orig_filename, stored_relpath, content_type, size_bytes, sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, ticket_id, followup_id, orig_filename, stored_relpath, content_type, size_bytes, sha256, created_at, log_verification, verification_meta)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (att_id, ticket_id, followup_id, safe_name, relpath, ctype, size, sha, now),
+                (att_id, ticket_id, followup_id, safe_name, relpath, ctype, size, sha, now, log_ver, ver_meta_str),
             )
-            saved.append(
-                {
-                    "id": att_id,
-                    "filename": safe_name,
-                    "content_type": ctype,
-                    "size_bytes": size,
-                    "sha256": sha,
-                    "created_at": now,
-                }
-            )
+            att_item = {
+                "id": att_id,
+                "filename": safe_name,
+                "content_type": ctype,
+                "size_bytes": size,
+                "sha256": sha,
+                "created_at": now,
+            }
+            if log_ver:
+                att_item["log_verification"] = log_ver
+                att_item["log_verification_label"] = att_mod.VERIFICATION_LABELS.get(log_ver, log_ver)
+                att_item["verification_meta"] = ver_meta_dict
+            saved.append(att_item)
+        if outcomes:
+            ticket_ver, ticket_meta = att_mod.pick_ticket_verification(outcomes)
+            if ticket_ver:
+                existing = conn.execute(
+                    "SELECT log_verification FROM feedbacks WHERE ticket_id = ?", (ticket_id,)
+                ).fetchone()
+                cur_ver = existing["log_verification"] if existing else ""
+                if att_mod.should_replace_ticket_verification(cur_ver, ticket_ver):
+                    conn.execute(
+                        "UPDATE feedbacks SET log_verification = ?, verification_meta = ? WHERE ticket_id = ?",
+                        (ticket_ver, json.dumps(ticket_meta, ensure_ascii=False), ticket_id),
+                    )
         return saved
 
     def create_feedback(self, payload: dict, files: list[dict], client_ip: str) -> dict:
@@ -425,6 +607,7 @@ class FeedbackStore:
         now = utc_now_iso()
         lookup_token = secrets.token_urlsafe(12)
 
+        zip_inspections = self._preinspect_zip_files(files)
         with self._lock, self._connect() as conn:
             ticket_id = self._gen_ticket_id(conn)
             conn.execute(
@@ -459,7 +642,7 @@ class FeedbackStore:
                     now,
                 ),
             )
-            saved_atts = self._save_attachments(conn, ticket_id, files)
+            saved_atts = self._save_attachments(conn, ticket_id, files, zip_inspections=zip_inspections)
             conn.commit()
 
         return {
@@ -535,6 +718,7 @@ class FeedbackStore:
             msg = msg[:10000]
 
         now = utc_now_iso()
+        zip_inspections = self._preinspect_zip_files(files)
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT lookup_token, status FROM feedbacks WHERE ticket_id = ?", (ticket_id,)
@@ -546,7 +730,7 @@ class FeedbackStore:
                 (ticket_id, msg or "(上传了补充附件)", now),
             )
             fup_id = cur.lastrowid
-            saved_atts = self._save_attachments(conn, ticket_id, files, followup_id=fup_id)
+            saved_atts = self._save_attachments(conn, ticket_id, files, followup_id=fup_id, zip_inspections=zip_inspections)
             new_status = "pending" if row["status"] == "need_info" else row["status"]
             conn.execute(
                 "UPDATE feedbacks SET status = ?, updated_at = ? WHERE ticket_id = ?",
@@ -584,12 +768,19 @@ class FeedbackStore:
             att_row = conn.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM attachments"
             ).fetchone()
+            by_verification = {
+                (r["log_verification"] or "none"): r["cnt"]
+                for r in conn.execute(
+                    "SELECT log_verification, COUNT(*) AS cnt FROM feedbacks GROUP BY log_verification"
+                ).fetchall()
+            }
             total = sum(by_status.values())
         return {
             "total": total,
             "by_status": by_status,
             "by_category": by_category,
             "by_source": by_source,
+            "by_verification": by_verification,
             "attachments_count": att_row["cnt"],
             "attachments_bytes": att_row["bytes"],
         }
@@ -600,6 +791,7 @@ class FeedbackStore:
         category: str | None = None,
         module: str | None = None,
         source: str | None = None,
+        log_verification: str | None = None,
         q: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -623,6 +815,12 @@ class FeedbackStore:
         if source and source != "all":
             clauses.append("f.source = ?")
             params.append(source)
+        if log_verification and log_verification != "all":
+            if log_verification == "none":
+                clauses.append("f.log_verification = ''")
+            else:
+                clauses.append("f.log_verification = ?")
+                params.append(log_verification)
         if q:
             like = f"%{q.strip()}%"
             clauses.append(
@@ -644,7 +842,7 @@ class FeedbackStore:
                     f.ticket_id, f.category, f.module, f.title, f.app_version,
                     f.os_info, f.display_info, f.contact, f.source,
                     f.status, f.priority, f.github_issue_url, f.github_issue_number,
-                    f.public_reply, f.maintainer_note, f.created_at, f.updated_at,
+                    f.public_reply, f.maintainer_note, f.log_verification, f.verification_meta, f.created_at, f.updated_at,
                     substr(f.description, 1, 240) AS description_preview,
                     (SELECT COUNT(*) FROM attachments a WHERE a.ticket_id = f.ticket_id) AS attachment_count,
                     (SELECT COUNT(*) FROM followups fu WHERE fu.ticket_id = f.ticket_id) AS followup_count
@@ -662,6 +860,9 @@ class FeedbackStore:
             item["category_label"] = ALLOWED_CATEGORIES.get(item["category"], item["category"])
             item["module_label"] = ALLOWED_MODULES.get(item["module"], item["module"])
             item["status_label"] = ALLOWED_STATUSES.get(item["status"], item["status"])
+            lv = item.get("log_verification") or ""
+            item["log_verification_label"] = att_mod.VERIFICATION_LABELS.get(lv, lv) if lv else ""
+            item["verification_meta"] = _safe_json_dict(item.get("verification_meta"))
             items.append(item)
 
         return {"total": total, "limit": limit, "offset": offset, "items": items}
@@ -677,7 +878,7 @@ class FeedbackStore:
                 return None
             atts = conn.execute(
                 """
-                SELECT id, followup_id, orig_filename, content_type, size_bytes, sha256, created_at
+                SELECT id, followup_id, orig_filename, content_type, size_bytes, sha256, created_at, log_verification, verification_meta
                 FROM attachments WHERE ticket_id = ? ORDER BY created_at ASC
                 """,
                 (ticket_id,),
@@ -690,6 +891,9 @@ class FeedbackStore:
         data["category_label"] = ALLOWED_CATEGORIES.get(data["category"], data["category"])
         data["module_label"] = ALLOWED_MODULES.get(data["module"], data["module"])
         data["status_label"] = ALLOWED_STATUSES.get(data["status"], data["status"])
+        lv = data.get("log_verification") or ""
+        data["log_verification_label"] = att_mod.VERIFICATION_LABELS.get(lv, lv) if lv else ""
+        data["verification_meta"] = _safe_json_dict(data.get("verification_meta"))
         data["attachments"] = [
             {
                 "id": a["id"],
@@ -699,6 +903,9 @@ class FeedbackStore:
                 "size_bytes": a["size_bytes"],
                 "sha256": a["sha256"],
                 "created_at": a["created_at"],
+                "log_verification": a["log_verification"] or "",
+                "log_verification_label": att_mod.VERIFICATION_LABELS.get(a["log_verification"], a["log_verification"]) if a["log_verification"] else "",
+                "verification_meta": _safe_json_dict(a["verification_meta"]),
             }
             for a in atts
         ]
@@ -942,6 +1149,7 @@ def make_handler(app: FeedbackApp):
                         "categories": ALLOWED_CATEGORIES,
                         "modules": ALLOWED_MODULES,
                         "statuses": ALLOWED_STATUSES,
+                        "verification_labels": att_mod.VERIFICATION_LABELS,
                         "limits": {
                             "max_files": MAX_FILES_PER_SUBMISSION,
                             "max_single_file_bytes": MAX_SINGLE_FILE_BYTES,
@@ -966,6 +1174,15 @@ def make_handler(app: FeedbackApp):
                     return
                 return self._send_json({"ok": True, "stats": app.store.admin_stats()})
 
+            if path.startswith("/api/v1/admin/attest/"):
+                if not self._require_admin():
+                    return
+                code = path[len("/api/v1/admin/attest/") :].strip("/")
+                rec = app.store.get_attestation(code)
+                if not rec:
+                    return self._send_json({"ok": False, "error": "Attestation not found"}, 404)
+                return self._send_json({"ok": True, "attestation": rec})
+
             if path == "/api/v1/admin/feedbacks":
                 if not self._require_admin():
                     return
@@ -974,6 +1191,7 @@ def make_handler(app: FeedbackApp):
                     category=(qs.get("category") or [None])[0],
                     module=(qs.get("module") or [None])[0],
                     source=(qs.get("source") or [None])[0],
+                    log_verification=(qs.get("log_verification") or [None])[0],
                     q=(qs.get("q") or [None])[0],
                     limit=int((qs.get("limit") or ["50"])[0]),
                     offset=int((qs.get("offset") or ["0"])[0]),
@@ -1023,6 +1241,51 @@ def make_handler(app: FeedbackApp):
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             ip = self._client_ip()
+
+            if path == "/api/v1/attest":
+                if not app.limiter.check_and_hit(f"att1h:{ip}", 10, 3600) or not app.limiter.check_and_hit(
+                    "att1h:global", 1000, 3600
+                ):
+                    return self._send_json({"ok": False, "error": "请求过于频繁，请稍后再试"}, 429)
+                try:
+                    raw = self._read_body(16 * 1024)
+                    body = json.loads(raw.decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("JSON body must be an object")
+                    issued = app.store.issue_attestation(
+                        digest=str(body.get("digest") or ""),
+                        client_version=str(body.get("client_version") or ""),
+                        integrity_state=str(body.get("integrity_state") or ""),
+                        ip_hash=att_mod.hash_ip(ip, str((getattr(app, "config", None) or {}).get("attest_salt_secret") or app.admin_token)),
+                    )
+                except ValueError as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    sys.stderr.write(f"[{utc_now_iso()}] issue_attestation error: {e!r}\n")
+                    return self._send_json({"ok": False, "error": "签发失败"}, 500)
+                return self._send_json({"ok": True, **issued}, HTTPStatus.CREATED)
+
+            if path == "/api/v1/admin/attest/inspect":
+                if not self._require_admin():
+                    return
+                try:
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if ctype.startswith("application/zip") or ctype.startswith("application/octet-stream"):
+                        zip_bytes = self._read_body(MAX_SINGLE_FILE_BYTES)
+                    else:
+                        _, files = self._parse_submission()
+                        if not files:
+                            raise ValueError("请上传待核验的 ZIP 文件")
+                        zip_bytes = files[0]["data"]
+                    if len(zip_bytes) > MAX_SINGLE_FILE_BYTES:
+                        raise ValueError("ZIP 文件超过上限")
+                    result = app.store.inspect_zip_admin(zip_bytes)
+                except ValueError as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    sys.stderr.write(f"[{utc_now_iso()}] inspect_zip_admin error: {e!r}\n")
+                    return self._send_json({"ok": False, "error": "解析失败"}, 500)
+                return self._send_json({"ok": True, "inspection": result})
 
             if path == "/api/v1/feedback":
                 if not app.limiter.check_and_hit(f"sub10m:{ip}", 8, 600) or not app.limiter.check_and_hit(
