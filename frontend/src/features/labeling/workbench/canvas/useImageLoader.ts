@@ -47,8 +47,8 @@ export function useImageLoader({
   const maskImgRef = useRef<HTMLImageElement | null>(null);
 
   const pending = useRef<{ image: ImageLoad; mask?: ImageLoad } | null>(null);
-  const nextImageToken = nextItem?.image_token;
-  const nextMaskToken = nextItem?.mask_token;
+  const nextImageToken = nextItem?.image_token || undefined;
+  const nextMaskToken = nextItem?.mask_token || undefined;
 
   const activeItemIdForImage = activeItem?.id ?? null;
   const activeImageToken = activeItem?.image_token ?? null;
